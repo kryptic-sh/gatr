@@ -149,6 +149,25 @@ jobs:
           tool: nextest
       - run: cargo nextest run --all-features --locked --no-fail-fast
       - run: cargo test --doc --all-features --locked
+      # PowerShell mangled agent-lock.ps1's arguments (it ate `--` and read
+      # 007 as the number 7); a native exe must get both as typed. The command
+      # is cmd.exe copied as `--what.exe` (`/d` skips AutoRun): were the `--`
+      # lost, gatr would take `--what /d` as its own option and try to run a
+      # program named `/c`, which cannot exist, and fail with 127.
+      - name: gatr job from pwsh passes its arguments unchanged
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = Join-Path $env:RUNNER_TEMP 'gatr-pwsh-argv-bin'
+          New-Item -ItemType Directory -Force -Path $bin | Out-Null
+          Copy-Item -LiteralPath $env:ComSpec -Destination (Join-Path $bin '--what.exe')
+          $env:PATH = "$bin;$env:PATH"
+          $env:GATR_DIR = Join-Path $env:RUNNER_TEMP 'gatr-pwsh-argv'
+          $out = & ./target/debug/gatr.exe job -- --what /d /c echo 007
+          if ($LASTEXITCODE -ne 0) { throw "gatr job exited $LASTEXITCODE" }
+          $seen = "$out".Trim()
+          if ($seen -ne '007') { throw "the command saw '$seen', not '007'" }
+          Write-Output "the command saw '$seen'"
 
   ci-result:
     name: CI result

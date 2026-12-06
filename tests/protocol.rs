@@ -1,0 +1,1443 @@
+//! The lock protocol end to end: the built `gatr` against a temporary state
+//! directory with a short `GATR_POLL`. The commands it wraps are this test
+//! binary itself, re-run as [`helper`] in a role named by environment
+//! variables, so the suite needs no shell and runs unchanged on Windows.
+//!
+//! Ported from the dotfiles' `.github/scripts/test-agent-lock.sh`, case by
+//! case (`case_X` there):
+//!
+//! | bash case                          | here                                                  |
+//! | ---------------------------------- | ----------------------------------------------------- |
+//! | jobs_run_together                  | `jobs_run_together`                                   |
+//! | job_waits_for_perf                 | `job_waits_for_perf`                                  |
+//! | perf_waits_for_job                 | `perf_waits_for_job`                                  |
+//! | perf_excludes_perf                 | `perf_excludes_perf`                                  |
+//! | killed_job_is_cleaned              | `killed_job_frees_its_lock_at_once` (1)               |
+//! | host_is_display_only               | `liveness_is_the_lock_not_the_pid` (2)                |
+//! | live_job_past_expiry_is_kept       | `liveness_is_the_lock_not_the_pid` (2, 3)             |
+//! | pid_reuse_reads_dead               | `liveness_is_the_lock_not_the_pid` (2)                |
+//! | unknown_liveness_is_alive          | `liveness_is_the_lock_not_the_pid` (2)                |
+//! | lost_lock_is_reported              | `lapsed_measurement_is_bypassed_and_lost` (4)         |
+//! | drain_outlasts_expiry              | `expiry_counts_from_the_end_of_the_drain` (4)         |
+//! | lost_during_drain                  | `lost_during_drain`, `lapsed_drain_measures_nothing`  |
+//! | killed_perf_is_removed             | `killed_perf_frees_its_lock_at_once` (1)              |
+//! | perf_acquire_killed_mid_drain      | `perf_acquire_killed_mid_drain`                       |
+//! | drain_limit                        | `drain_limit`                                         |
+//! | perf_acquire_unprinted_id          | `perf_acquire_unprinted_id` (5)                       |
+//! | exit_status_and_release            | `exit_status_and_release`                             |
+//! | sigterm_releases                   | `sigterm_is_forwarded_and_releases` (Unix; 6)         |
+//! | sigint_releases                    | `sigint_to_the_group_releases` (Unix)                 |
+//! | nested_job_in_job                  | `nested_job_in_job`                                   |
+//! | nested_job_in_perf                 | `nested_job_in_perf`                                  |
+//! | perf_in_job_is_refused             | `perf_in_job_is_refused`                              |
+//! | perf_extend_keeps_owner            | `perf_extend_keeps_owner` (4)                         |
+//! | perf_extend_write_failure          | `perf_extend_write_failure`                           |
+//! | fresh_state_dir                    | `fresh_state_dir`                                     |
+//! | stale_mutex                        | none (7)                                              |
+//! | clean_removes_old_tmp              | `clean_removes_old_tmp`                               |
+//! | iso_times                          | `times_are_utc_iso8601` (8)                           |
+//! | status_counts_stale                | `status_counts_stale`                                 |
+//! | status_reads_well                  | `status_reads_well` (adds `--json`)                   |
+//! | mode_*, low_compute_*              | phase 04                                              |
+//!
+//! 1. A killed wrapper's lock is freed by the kernel: the next measurement
+//!    runs without waiting, and `clean` removes the files.
+//! 2. No pid liveness any more: an entry whose lock is held is kept whatever
+//!    its pid, host or age say, and one whose lock is free is removed.
+//! 3. Jobs have no expiry (`job --expires` is a usage error, in tests/cli.rs).
+//! 4. Expiry no longer lets anyone take a lock: a measurement past its
+//!    deadline is bypassed by jobs, and says LOST (exit 3) when it notices.
+//! 5. The unprintable stdout is a pipe whose reader has gone, on every OS,
+//!    rather than `/dev/full` or a closed descriptor.
+//! 6. SIGTERM is now passed on to the command, so the job ends at once
+//!    (status 143) instead of waiting for its command.
+//! 7. No `mkdir` mutex any more; the one mutex left (`perf.lock`) is a kernel
+//!    lock, freed when its holder dies, which the killed-holder cases cover.
+//! 8. Times are UTC (`...Z`), not local time with an offset; the date
+//!    arithmetic has known-value unit tests in `src/time.rs`.
+//!
+//! New: `stopped_measurer_past_its_deadline_lets_jobs_through` (Unix),
+//! `two_measurements_never_overlap_even_when_one_lapsed`,
+//! `perf_release_waits_for_the_holder`, `lapsed_holder_lets_go`,
+//! `perf_release_of_a_perf_is_refused`,
+//! `perf_acquire_passes_options_that_look_like_options`,
+//! `env_ids_are_honoured_only_when_live`, `missing_command_exits_127`.
+
+use std::cell::RefCell;
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use gatr::exit;
+use serde_json::Value;
+
+/// Bounds a wait that should end.
+const TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a negative check watches, once a positive sign (a waiting line
+/// in a log) says the thing it watches has had its chance.
+const QUIET: Duration = Duration::from_secs(2);
+/// `GATR_POLL` for every run, in seconds.
+const POLL: &str = "0.05";
+const TICK: Duration = Duration::from_millis(20);
+
+const ROLE: &str = "GATR_TEST_ROLE";
+const DIR: &str = "GATR_TEST_M";
+const NAME: &str = "GATR_TEST_NAME";
+const BIN: &str = "GATR_TEST_BIN";
+/// The arguments that make this test binary run [`helper`] alone.
+const HELPER_ARGS: [&str; 4] = ["helper", "--exact", "--nocapture", "--quiet"];
+
+/// Not a test: the command the other tests wrap, when `GATR_TEST_ROLE` says
+/// which. Without it, it returns at once.
+///
+/// - `gate`: create `M/NAME.started`, wait for `M/NAME.go` (or `M/ALL.go`, or
+///   `M` to be removed), exit with the number in `M/NAME.exit` (0 without
+///   one).
+/// - `count`: write to `M/NAME.count` how many jobs are registered.
+/// - `nested`: `gate`, then run `gatr job -- <count NAME>`.
+/// - `env`: write `GATR_JOB_ID` and `GATR_PERF_ID` to `M/NAME.env`.
+#[test]
+fn helper() {
+    let Some(role) = env::var_os(ROLE) else {
+        return;
+    };
+    let m = PathBuf::from(env::var_os(DIR).expect("GATR_TEST_M"));
+    let name = env::var(NAME).expect("GATR_TEST_NAME");
+    let code = match role.to_str() {
+        Some("gate") => gate(&m, &name),
+        Some("count") => {
+            let n = count_locks(Path::new(&env::var_os("GATR_DIR").unwrap()));
+            fs::write(m.join(format!("{name}.count")), n.to_string()).unwrap();
+            0
+        }
+        Some("nested") => match gate(&m, &name) {
+            0 => {
+                let status = Command::new(env::var_os(BIN).unwrap())
+                    .args(["job", "--what", "inner", "--"])
+                    .arg(env::current_exe().unwrap())
+                    .args(HELPER_ARGS)
+                    .env(ROLE, "count")
+                    .status()
+                    .unwrap();
+                status.code().unwrap_or(1)
+            }
+            code => code,
+        },
+        Some("env") => {
+            let get = |k| env::var(k).unwrap_or_default();
+            let text = format!("{}\n{}\n", get("GATR_JOB_ID"), get("GATR_PERF_ID"));
+            fs::write(m.join(format!("{name}.env")), text).unwrap();
+            0
+        }
+        other => panic!("unknown helper role {other:?}"),
+    };
+    std::process::exit(code);
+}
+
+fn gate(m: &Path, name: &str) -> i32 {
+    File::create(m.join(format!("{name}.started"))).unwrap();
+    // A case that ended removes `M`, possibly before this saw `ALL.go`.
+    while !m.join(format!("{name}.go")).exists() && !m.join("ALL.go").exists() && m.exists() {
+        thread::sleep(TICK);
+    }
+    fs::read_to_string(m.join(format!("{name}.exit")))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Registered jobs: `jobs/*.lock`, not counting temporary files.
+fn count_locks(state: &Path) -> usize {
+    fs::read_dir(state.join("jobs")).map_or(0, |dir| {
+        dir.filter_map(Result::ok)
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.ends_with(".lock") && !name.starts_with('.')
+            })
+            .count()
+    })
+}
+
+#[cfg(unix)]
+fn code(status: ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().expect("a code or a signal"))
+}
+
+#[cfg(windows)]
+fn code(status: ExitStatus) -> i32 {
+    status.code().expect("an exit code")
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// One case's world: a temporary home and state directory, its marker
+/// directory `M`, and the `gatr` processes it started.
+struct Env {
+    _tmp: tempfile::TempDir,
+    home: PathBuf,
+    m: PathBuf,
+    state: PathBuf,
+    children: RefCell<Vec<(String, Child)>>,
+    /// Processes this case stopped and has not resumed (Unix).
+    #[cfg(unix)]
+    stopped: RefCell<Vec<u32>>,
+}
+
+impl Env {
+    fn new() -> Env {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_owned();
+        let m = home.join("m");
+        fs::create_dir_all(&m).unwrap();
+        Env {
+            state: home.join("state"),
+            m,
+            home,
+            _tmp: tmp,
+            children: RefCell::new(Vec::new()),
+            #[cfg(unix)]
+            stopped: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// `gatr`, isolated in this case's directories.
+    fn gatr(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gatr"));
+        cmd.env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("XDG_CACHE_HOME", self.home.join("cache"))
+            .env("LOCALAPPDATA", self.home.join("local"))
+            .env("GATR_DIR", &self.state)
+            .env("GATR_POLL", POLL)
+            .env(DIR, &self.m)
+            .env(BIN, env!("CARGO_BIN_EXE_gatr"))
+            .env_remove("GATR_JOB_ID")
+            .env_remove("GATR_PERF_ID")
+            .env_remove(ROLE)
+            .env_remove(NAME)
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    /// `gatr ARGS` followed by the helper in `role` as `name`.
+    fn gatr_helper(&self, args: &[&str], role: &str, name: &str) -> Command {
+        let mut cmd = self.gatr();
+        cmd.args(args)
+            .arg(env::current_exe().unwrap())
+            .args(HELPER_ARGS)
+            .env(ROLE, role)
+            .env(NAME, name);
+        cmd
+    }
+
+    fn log_path(&self, name: &str) -> PathBuf {
+        self.m.join(format!("{name}.log"))
+    }
+
+    fn log(&self, name: &str) -> String {
+        fs::read_to_string(self.log_path(name)).unwrap_or_default()
+    }
+
+    fn logged(&self, name: &str, text: &str) -> bool {
+        self.log(name).contains(text)
+    }
+
+    /// Start `cmd` with its output in `M/NAME.log`; returns its handle.
+    fn spawn(&self, name: &str, mut cmd: Command) -> usize {
+        let log = File::create(self.log_path(name)).unwrap();
+        cmd.stdout(log.try_clone().unwrap()).stderr(log);
+        let child = cmd.spawn().unwrap();
+        let mut children = self.children.borrow_mut();
+        children.push((name.to_owned(), child));
+        children.len() - 1
+    }
+
+    /// `gatr ARGS -- <gate GATE>` in the background, logging as `GATE`.
+    fn bg_gate(&self, args: &[&str], gate: &str) -> usize {
+        self.spawn(gate, self.gatr_helper(args, "gate", gate))
+    }
+
+    /// A background `gatr`'s pid, for the Unix signal cases.
+    #[cfg(unix)]
+    fn pid(&self, idx: usize) -> u32 {
+        self.children.borrow()[idx].1.id()
+    }
+
+    /// Wait for a background `gatr` to exit and return its status.
+    fn wait(&self, idx: usize) -> i32 {
+        let end = Instant::now() + TIMEOUT;
+        loop {
+            {
+                let mut children = self.children.borrow_mut();
+                let (name, child) = &mut children[idx];
+                if let Some(status) = child.try_wait().unwrap() {
+                    return code(status);
+                }
+                if Instant::now() > end {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let name = name.clone();
+                    drop(children);
+                    panic!(
+                        "{name} still running after {TIMEOUT:?}; log:\n{}",
+                        self.log(&name)
+                    );
+                }
+            }
+            thread::sleep(TICK);
+        }
+    }
+
+    /// Kill a background `gatr` outright (SIGKILL, or TerminateProcess).
+    fn kill(&self, idx: usize) {
+        let mut children = self.children.borrow_mut();
+        let child = &mut children[idx].1;
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    /// Run `cmd` to its end, its output in `M/NAME.log`; returns its status.
+    fn run(&self, name: &str, cmd: Command) -> i32 {
+        let idx = self.spawn(name, cmd);
+        self.wait(idx)
+    }
+
+    /// Run `gatr ARGS`, logging as `name`.
+    fn run_gatr(&self, name: &str, args: &[&str]) -> i32 {
+        let mut cmd = self.gatr();
+        cmd.args(args);
+        self.run(name, cmd)
+    }
+
+    /// `gatr ARGS`' status and stdout, its stderr in `M/NAME.log`.
+    fn output(&self, name: &str, args: &[&str]) -> (i32, String) {
+        let mut cmd = self.gatr();
+        cmd.args(args)
+            .stdout(Stdio::piped())
+            .stderr(File::create(self.log_path(name)).unwrap());
+        let out = cmd.output().unwrap();
+        (code(out.status), String::from_utf8(out.stdout).unwrap())
+    }
+
+    /// `gatr perf-acquire ARGS`, which must succeed; returns the id.
+    fn acquire(&self, args: &[&str]) -> String {
+        let mut all = vec!["perf-acquire"];
+        all.extend_from_slice(args);
+        let (status, out) = self.output("acquire", &all);
+        assert_eq!(status, 0, "perf-acquire: {}", self.log("acquire"));
+        let id = out.trim().to_owned();
+        assert!(!id.is_empty(), "perf-acquire printed no id");
+        id
+    }
+
+    fn status(&self) -> String {
+        let (code, out) = self.output("status", &["status"]);
+        assert_eq!(code, 0, "status: {}", self.log("status"));
+        out
+    }
+
+    fn status_json(&self) -> Value {
+        let (code, out) = self.output("status", &["status", "--json"]);
+        assert_eq!(code, 0, "status --json: {}", self.log("status"));
+        serde_json::from_str(&out).unwrap()
+    }
+
+    fn touch(&self, file: &str) {
+        File::create(self.m.join(file)).unwrap();
+    }
+
+    /// Let gate `name` exit.
+    fn release(&self, name: &str) {
+        self.touch(&format!("{name}.go"));
+    }
+
+    fn started(&self, name: &str) -> bool {
+        self.m.join(format!("{name}.started")).exists()
+    }
+
+    fn jobs_count(&self) -> usize {
+        count_locks(&self.state)
+    }
+
+    /// Whether no measurement holds `gate`, asked as a job would.
+    fn gate_free(&self) -> bool {
+        File::open(self.state.join("gate")).map_or(true, |f| f.try_lock_shared().is_ok())
+    }
+
+    fn perf_json(&self) -> Option<Value> {
+        let text = fs::read_to_string(self.state.join("perf.json")).ok()?;
+        Some(serde_json::from_str(&text).unwrap())
+    }
+
+    /// Rewrite one field of `perf.json`, under the same mutex gatr takes.
+    fn set_perf(&self, field: &str, value: Value) {
+        let mutex = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.state.join("perf.lock"))
+            .unwrap();
+        mutex.lock().unwrap();
+        let mut record = self.perf_json().expect("a perf record");
+        record[field] = value;
+        let tmp = self.state.join(".perf.json.test");
+        fs::write(&tmp, serde_json::to_vec(&record).unwrap()).unwrap();
+        fs::rename(&tmp, self.state.join("perf.json")).unwrap();
+    }
+
+    /// The path of the job description whose `what` is `what`.
+    fn job_json(&self, what: &str) -> PathBuf {
+        fs::read_dir(self.state.join("jobs"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                p.extension().is_some_and(|x| x == "json")
+                    && fs::read_to_string(p)
+                        .ok()
+                        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                        .is_some_and(|v| v["what"] == what)
+            })
+            .unwrap_or_else(|| panic!("no job doing {what}"))
+    }
+
+    fn set_job(&self, what: &str, field: &str, value: Value) {
+        let path = self.job_json(what);
+        let mut record: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        record[field] = value;
+        fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    }
+
+    fn wait_until(&self, what: &str, cond: impl Fn() -> bool) {
+        let end = Instant::now() + TIMEOUT;
+        while !cond() {
+            assert!(
+                Instant::now() < end,
+                "timed out after {TIMEOUT:?} waiting until {what}"
+            );
+            thread::sleep(TICK);
+        }
+    }
+
+    /// SIGSTOP `pid`, remembering it so that a failing case still resumes
+    /// and ends it.
+    #[cfg(unix)]
+    fn stop(&self, pid: u32) {
+        self.stopped.borrow_mut().push(pid);
+        signal(pid, rustix::process::Signal::STOP);
+    }
+
+    /// SIGCONT `pid`, stopped by [`stop`](Self::stop).
+    #[cfg(unix)]
+    fn cont(&self, pid: u32) {
+        signal(pid, rustix::process::Signal::CONT);
+        self.stopped.borrow_mut().retain(|p| *p != pid);
+    }
+
+    /// Check that a killed process's locks are free: at once on Unix, where
+    /// the kernel frees them as the process dies; on Windows within
+    /// [`TIMEOUT`], as it frees them only after a delay that "depends upon
+    /// available system resources" (`LockFileEx` documentation).
+    fn freed(&self, what: &str, cond: impl Fn() -> bool) {
+        if cfg!(windows) {
+            self.wait_until(what, cond);
+        } else {
+            assert!(cond(), "not at once: {what}");
+        }
+    }
+
+    /// How many job entries `status --json` calls stale.
+    fn stale_jobs(&self) -> usize {
+        self.status_json()["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|j| j["state"] == "stale")
+            .count()
+    }
+
+    /// Watch for [`QUIET`] that `cond` stays false.
+    fn stays_false(&self, what: &str, cond: impl Fn() -> bool) {
+        let end = Instant::now() + QUIET;
+        while Instant::now() < end {
+            assert!(!cond(), "{what}");
+            thread::sleep(TICK);
+        }
+    }
+}
+
+impl Drop for Env {
+    /// Stop what a case left running: the `gatr` processes it started, the
+    /// helpers they ran (which a killed `gatr` leaves behind), and a
+    /// `perf-acquire` holder, which is detached and outlives them all.
+    fn drop(&mut self) {
+        self.touch("ALL.go");
+        // A process a failed case left stopped: resume it, then end it, so
+        // nothing it holds outlives the case. Only pids this case stopped.
+        #[cfg(unix)]
+        for pid in self.stopped.get_mut().drain(..) {
+            for sig in [rustix::process::Signal::CONT, rustix::process::Signal::KILL] {
+                if let Some(pid) = i32::try_from(pid)
+                    .ok()
+                    .and_then(rustix::process::Pid::from_raw)
+                {
+                    let _ = rustix::process::kill_process(pid, sig);
+                }
+            }
+        }
+        for (_, child) in self.children.get_mut().iter_mut() {
+            if child.try_wait().ok().flatten().is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        if let Some(record) = self.perf_json()
+            && record["kind"] == "perf-acquire"
+            && let Some(id) = record["id"].as_str()
+        {
+            let _ = self.gatr().args(["perf-release", id]).output();
+        }
+    }
+}
+
+#[test]
+fn jobs_run_together() {
+    let e = Env::new();
+    let a = e.bg_gate(&["job", "--what", "a", "--"], "a");
+    let b = e.bg_gate(&["job", "--what", "b", "--"], "b");
+    e.wait_until("both jobs are inside their command", || {
+        e.started("a") && e.started("b")
+    });
+    assert_eq!(e.jobs_count(), 2, "jobs registered while two run");
+    e.release("a");
+    e.release("b");
+    assert_eq!(e.wait(a), 0);
+    assert_eq!(e.wait(b), 0);
+    assert_eq!(e.jobs_count(), 0, "job files left after both ended");
+}
+
+#[test]
+fn job_waits_for_perf() {
+    let e = Env::new();
+    let id = e.acquire(&["--what", "held"]);
+    let j = e.bg_gate(&["job", "--"], "j");
+    e.wait_until("the job says it waits for the perf lock", || {
+        e.logged("j", "waiting: perf lock held")
+    });
+    assert!(
+        e.logged("j", "jobs go ahead after"),
+        "the job does not say when it stops waiting: {}",
+        e.log("j")
+    );
+    e.stays_false("the job started while the perf lock was held", || {
+        e.started("j")
+    });
+    assert_eq!(
+        e.run_gatr("release", &["perf-release", &id]),
+        0,
+        "{}",
+        e.log("release")
+    );
+    e.wait_until("the job starts after the release", || e.started("j"));
+    e.release("j");
+    assert_eq!(e.wait(j), 0);
+}
+
+#[test]
+fn perf_waits_for_job() {
+    let e = Env::new();
+    let j = e.bg_gate(&["job", "--"], "j");
+    e.wait_until("the job is running", || e.started("j"));
+    let p = e.bg_gate(&["perf", "--"], "p");
+    e.wait_until("the measurement says it waits for the job", || {
+        e.logged("p", "waiting for 1 running job")
+    });
+    e.stays_false("the measurement ran while a job was running", || {
+        e.started("p")
+    });
+    e.release("j");
+    assert_eq!(e.wait(j), 0);
+    e.wait_until("the measurement runs once the job is done", || {
+        e.started("p")
+    });
+    e.release("p");
+    assert_eq!(e.wait(p), 0);
+    assert!(
+        e.gate_free(),
+        "the lock is held after the measurement ended"
+    );
+    assert!(
+        e.perf_json().is_none(),
+        "perf.json left after the measurement"
+    );
+}
+
+#[test]
+fn perf_excludes_perf() {
+    let e = Env::new();
+    let a = e.bg_gate(&["perf", "--"], "a");
+    e.wait_until("the first measurement runs", || e.started("a"));
+    let b = e.bg_gate(&["perf", "--"], "b");
+    e.wait_until("the second measurement says it waits", || {
+        e.logged("b", "waiting: perf lock held")
+    });
+    e.stays_false("two measurements ran at once", || e.started("b"));
+    e.release("a");
+    assert_eq!(e.wait(a), 0);
+    e.wait_until("the second measurement runs after the first", || {
+        e.started("b")
+    });
+    e.release("b");
+    assert_eq!(e.wait(b), 0);
+}
+
+#[test]
+fn killed_job_frees_its_lock_at_once() {
+    let e = Env::new();
+    let j = e.bg_gate(&["job", "--"], "j");
+    e.wait_until("the job is running", || e.started("j"));
+    e.kill(j);
+    e.release("j");
+    assert_eq!(
+        e.jobs_count(),
+        1,
+        "the killed job's files are not there to clean"
+    );
+    e.freed("the killed job's entry lock is free", || {
+        e.stale_jobs() == 1
+    });
+    assert_eq!(e.run_gatr("clean", &["clean"]), 0, "{}", e.log("clean"));
+    assert_eq!(e.jobs_count(), 0, "clean kept the files of a killed job");
+    assert!(
+        e.logged("clean", "removed the entry of ended job"),
+        "{}",
+        e.log("clean")
+    );
+
+    let k = e.bg_gate(&["job", "--"], "k");
+    e.wait_until("the second job is running", || e.started("k"));
+    e.kill(k);
+    e.release("k");
+    e.freed("the second killed job's entry lock is free", || {
+        e.stale_jobs() == 1
+    });
+    e.release("p");
+    let p = e.bg_gate(&["perf", "--"], "p");
+    assert_eq!(e.wait(p), 0, "{}", e.log("p"));
+    assert!(
+        !e.logged("p", "waiting for"),
+        "the measurement waited for a killed job: {}",
+        e.log("p")
+    );
+    assert_eq!(
+        e.jobs_count(),
+        0,
+        "the measurement did not remove the killed job's files"
+    );
+}
+
+#[test]
+fn liveness_is_the_lock_not_the_pid() {
+    let e = Env::new();
+    let j = e.bg_gate(&["job", "--what", "j", "--"], "j");
+    let k = e.bg_gate(&["job", "--what", "k", "--"], "k");
+    e.wait_until("both jobs are running", || e.started("j") && e.started("k"));
+    e.kill(k);
+    e.release("k");
+    e.freed("the killed job's entry lock is free", || {
+        e.stale_jobs() == 1
+    });
+    // The live job looks dead in every way but its lock; the dead one looks
+    // alive in every way but its lock.
+    e.set_job("j", "pid", Value::from(u32::MAX));
+    e.set_job("j", "host", Value::from("elsewhere"));
+    e.set_job("j", "started", Value::from(1));
+    e.set_job("k", "pid", Value::from(std::process::id()));
+    let live = e.job_json("j");
+    let dead = e.job_json("k");
+    let status = e.status();
+    assert!(status.contains("jobs: 1 running, 1 stale"), "{status}");
+    assert_eq!(e.run_gatr("clean", &["clean"]), 0, "{}", e.log("clean"));
+    assert!(
+        live.exists(),
+        "clean removed a running job whose pid and host look dead"
+    );
+    assert!(!dead.exists(), "clean kept an ended job whose pid is alive");
+    e.release("j");
+    assert_eq!(e.wait(j), 0);
+}
+
+#[test]
+fn lapsed_measurement_is_bypassed_and_lost() {
+    let e = Env::new();
+    let p = e.bg_gate(&["perf", "--"], "p");
+    e.wait_until("the measurement is running", || e.started("p"));
+    let id = e.perf_json().unwrap()["id"].as_str().unwrap().to_owned();
+    e.set_perf("expires", Value::from(1));
+    e.release("j");
+    let j = e.bg_gate(&["job", "--"], "j");
+    assert_eq!(e.wait(j), 0, "{}", e.log("j"));
+    assert!(e.logged("j", "bypassing"), "{}", e.log("j"));
+    assert_eq!(
+        e.run_gatr("extend", &["perf-extend", &id]),
+        i32::from(exit::LOST),
+        "perf-extend of a lapsed lock: {}",
+        e.log("extend")
+    );
+    assert!(e.logged("extend", "LOST"), "{}", e.log("extend"));
+    e.release("p");
+    assert_eq!(e.wait(p), i32::from(exit::LOST), "{}", e.log("p"));
+    assert!(e.logged("p", "busy machine"), "{}", e.log("p"));
+    assert!(e.gate_free());
+}
+
+#[test]
+fn expiry_counts_from_the_end_of_the_drain() {
+    let e = Env::new();
+    let j = e.bg_gate(&["job", "--"], "j");
+    e.wait_until("the job is running", || e.started("j"));
+    let p = e.bg_gate(&["perf", "--expires", "0", "--"], "p");
+    e.wait_until("the measurement says it waits for the job", || {
+        e.logged("p", "waiting for 1 running job")
+    });
+    let k = e.bg_gate(&["job", "--"], "k");
+    e.wait_until("a new job says it waits for the perf lock", || {
+        e.logged("k", "waiting: perf lock held")
+    });
+    assert!(e.logged("k", "it gives up at"), "{}", e.log("k"));
+    e.stays_false("a job got in while a measurement drained", || {
+        e.started("k")
+    });
+    let t = now();
+    e.release("j");
+    assert_eq!(e.wait(j), 0);
+    e.wait_until("the measurement runs", || e.started("p"));
+    let expires = e.perf_json().unwrap()["expires"].as_u64().unwrap();
+    assert!(
+        expires >= t,
+        "the expiry {expires} was not counted from the end of the drain ({t})"
+    );
+    e.stays_false("a job got in during the measurement", || e.started("k"));
+    e.release("p");
+    assert_eq!(e.wait(p), 0, "{}", e.log("p"));
+    e.wait_until("the waiting job runs after the measurement", || {
+        e.started("k")
+    });
+    e.release("k");
+    assert_eq!(e.wait(k), 0);
+}
+
+#[test]
+fn lost_during_drain() {
+    let e = Env::new();
+    let j = e.bg_gate(&["job", "--"], "j");
+    e.wait_until("the job is running", || e.started("j"));
+    let p = e.bg_gate(&["perf", "--"], "p");
+    e.wait_until("the measurement says it waits for the job", || {
+        e.logged("p", "waiting for 1 running job")
+    });
+    e.set_perf("id", Value::from("someone-else"));
+    e.release("j");
+    assert_eq!(e.wait(j), 0);
+    assert_eq!(e.wait(p), i32::from(exit::LOST), "{}", e.log("p"));
+    assert!(
+        !e.started("p"),
+        "the measurement ran on a lock it no longer held"
+    );
+}
+
+#[test]
+fn lapsed_drain_measures_nothing() {
+    let e = Env::new();
+    let j = e.bg_gate(&["job", "--"], "j");
+    e.wait_until("the job is running", || e.started("j"));
+    let p = e.bg_gate(&["perf", "--"], "p");
+    e.wait_until("the measurement says it waits for the job", || {
+        e.logged("p", "waiting for 1 running job")
+    });
+    e.set_perf("drain_until", Value::from(1));
+    assert_eq!(e.wait(p), i32::from(exit::LOST), "{}", e.log("p"));
+    assert!(!e.started("p"), "a lapsed measurement ran");
+    assert!(e.logged("p", "nothing was measured"), "{}", e.log("p"));
+    e.release("j");
+    assert_eq!(e.wait(j), 0);
+}
+
+#[test]
+fn killed_perf_frees_its_lock_at_once() {
+    let e = Env::new();
+    let p = e.bg_gate(&["perf", "--"], "p");
+    e.wait_until("the measurement is running", || e.started("p"));
+    e.kill(p);
+    e.release("p");
+    e.freed("the killed measurement's lock is free", || e.gate_free());
+    e.release("j");
+    let j = e.bg_gate(&["job", "--"], "j");
+    assert_eq!(e.wait(j), 0, "{}", e.log("j"));
+    assert!(
+        !e.logged("j", "waiting"),
+        "the job waited for a killed measurement: {}",
+        e.log("j")
+    );
+    assert!(e.status().contains("perf: free"));
+    assert!(
+        e.perf_json().is_some(),
+        "the killed measurement left no record to clean"
+    );
+    assert_eq!(e.run_gatr("clean", &["clean"]), 0, "{}", e.log("clean"));
+    assert!(
+        e.perf_json().is_none(),
+        "clean kept a dead measurement's record"
+    );
+}
+
+#[test]
+fn perf_acquire_killed_mid_drain() {
+    let e = Env::new();
+    let j = e.bg_gate(&["job", "--"], "j");
+    e.wait_until("the job is running", || e.started("j"));
+    let mut cmd = e.gatr();
+    cmd.arg("perf-acquire");
+    let a = e.spawn("a", cmd);
+    e.wait_until("perf-acquire says it waits for the job", || {
+        e.logged("a", "waiting for 1 running job")
+    });
+    e.kill(a);
+    e.wait_until("the holder lets go", || e.gate_free());
+    e.release("k");
+    let k = e.bg_gate(&["job", "--"], "k");
+    assert_eq!(e.wait(k), 0, "{}", e.log("k"));
+    e.release("j");
+    assert_eq!(e.wait(j), 0);
+}
+
+#[test]
+fn drain_limit() {
+    let e = Env::new();
+    let j = e.bg_gate(&["job", "--what", "a watcher", "--"], "j");
+    e.wait_until("the job is running", || e.started("j"));
+    e.release("pr");
+    let p = e.spawn(
+        "p",
+        e.gatr_helper(&["perf", "--drain", "0", "--"], "gate", "pr"),
+    );
+    assert_eq!(e.wait(p), i32::from(exit::DRAIN), "{}", e.log("p"));
+    assert!(
+        !e.started("pr"),
+        "a measurement ran though its jobs never drained"
+    );
+    assert!(e.gate_free(), "a measurement that gave up kept the lock");
+    assert!(
+        e.logged("p", "giving up") && e.logged("p", ": a watcher"),
+        "no list of the jobs still running: {}",
+        e.log("p")
+    );
+    let (status, out) = e.output("a", &["perf-acquire", "--drain", "0"]);
+    assert_eq!(status, i32::from(exit::DRAIN), "{}", e.log("a"));
+    assert!(
+        out.is_empty(),
+        "perf-acquire printed an id though it gave up: {out}"
+    );
+    assert!(e.logged("a", "giving up"), "{}", e.log("a"));
+    e.wait_until("perf-acquire that gave up lets go", || e.gate_free());
+    assert_eq!(
+        e.run_gatr("k", &["job", "--drain", "1", "--", "x"]),
+        i32::from(exit::USAGE)
+    );
+    e.release("k2");
+    let k = e.bg_gate(&["job", "--"], "k2");
+    assert_eq!(e.wait(k), 0, "{}", e.log("k2"));
+    e.release("j");
+    assert_eq!(e.wait(j), 0);
+}
+
+#[test]
+fn perf_acquire_unprinted_id() {
+    let e = Env::new();
+    let mut cmd = e.gatr();
+    cmd.arg("perf-acquire")
+        .stdout(Stdio::piped())
+        .stderr(File::create(e.log_path("a")).unwrap());
+    let mut child = cmd.spawn().unwrap();
+    // A stdout whose reader has gone: the id cannot be printed.
+    drop(child.stdout.take());
+    let status = code(child.wait().unwrap());
+    assert_eq!(status, i32::from(exit::USAGE), "{}", e.log("a"));
+    assert!(
+        e.logged("a", "cannot print the perf lock id"),
+        "{}",
+        e.log("a")
+    );
+    assert!(
+        e.gate_free(),
+        "perf-acquire kept a lock whose id it could not print"
+    );
+    assert!(
+        e.perf_json().is_none(),
+        "the abandoned holder did not remove its record"
+    );
+}
+
+#[test]
+fn exit_status_and_release() {
+    let e = Env::new();
+    fs::write(e.m.join("j.exit"), "3").unwrap();
+    e.release("j");
+    let j = e.bg_gate(&["job", "--"], "j");
+    assert_eq!(e.wait(j), 3);
+    assert_eq!(e.jobs_count(), 0, "a failing job left its files");
+    fs::write(e.m.join("p.exit"), "4").unwrap();
+    e.release("p");
+    let p = e.bg_gate(&["perf", "--"], "p");
+    assert_eq!(e.wait(p), 4);
+    assert!(e.gate_free(), "a failing measurement kept the lock");
+    assert!(
+        e.perf_json().is_none(),
+        "a failing measurement left its record"
+    );
+}
+
+#[test]
+fn missing_command_exits_127() {
+    let e = Env::new();
+    assert_eq!(
+        e.run_gatr("j", &["job", "--", "gatr-test-no-such-command"]),
+        127
+    );
+    assert!(
+        e.logged("j", "cannot run gatr-test-no-such-command"),
+        "{}",
+        e.log("j")
+    );
+    assert_eq!(e.jobs_count(), 0);
+    assert_eq!(
+        e.run_gatr("p", &["perf", "--", "gatr-test-no-such-command"]),
+        127
+    );
+    assert!(e.gate_free());
+}
+
+#[cfg(unix)]
+fn signal(pid: u32, sig: rustix::process::Signal) {
+    let pid = rustix::process::Pid::from_raw(pid.try_into().unwrap()).unwrap();
+    rustix::process::kill_process(pid, sig).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_is_forwarded_and_releases() {
+    let e = Env::new();
+    let j = e.bg_gate(&["job", "--"], "j");
+    e.wait_until("the job is running", || e.started("j"));
+    signal(e.pid(j), rustix::process::Signal::TERM);
+    assert_eq!(e.wait(j), 143, "{}", e.log("j"));
+    assert_eq!(e.jobs_count(), 0, "a terminated job left its files");
+}
+
+#[cfg(unix)]
+#[test]
+fn sigint_to_the_group_releases() {
+    use std::os::unix::process::CommandExt;
+    let e = Env::new();
+    let mut cmd = e.gatr_helper(&["perf", "--"], "gate", "p");
+    // Its own group, as a terminal's foreground job has: the interrupt goes
+    // to gatr and its command alike.
+    cmd.process_group(0);
+    let p = e.spawn("p", cmd);
+    e.wait_until("the measurement is running", || e.started("p"));
+    let group = rustix::process::Pid::from_raw(e.pid(p).try_into().unwrap()).unwrap();
+    rustix::process::kill_process_group(group, rustix::process::Signal::INT).unwrap();
+    assert_eq!(e.wait(p), 130, "{}", e.log("p"));
+    assert!(e.gate_free(), "an interrupted measurement kept the lock");
+    assert!(
+        e.perf_json().is_none(),
+        "an interrupted measurement left its record"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn stopped_measurer_past_its_deadline_lets_jobs_through() {
+    let e = Env::new();
+
+    // Stopped while it drains.
+    let j = e.bg_gate(&["job", "--"], "j");
+    e.wait_until("the job is running", || e.started("j"));
+    let p = e.bg_gate(&["perf", "--"], "p");
+    e.wait_until("the measurement says it waits for the job", || {
+        e.logged("p", "waiting for 1 running job")
+    });
+    e.stop(e.pid(p));
+    e.set_perf("drain_until", Value::from(1));
+    e.release("k");
+    let k = e.bg_gate(&["job", "--"], "k");
+    assert_eq!(e.wait(k), 0, "{}", e.log("k"));
+    assert!(e.logged("k", "bypassing"), "{}", e.log("k"));
+    e.cont(e.pid(p));
+    assert_eq!(e.wait(p), i32::from(exit::LOST), "{}", e.log("p"));
+    assert!(!e.started("p"), "a lapsed measurement ran");
+    e.release("j");
+    assert_eq!(e.wait(j), 0);
+
+    // Stopped while it measures.
+    let q = e.bg_gate(&["perf", "--"], "q");
+    e.wait_until("the second measurement runs", || e.started("q"));
+    e.stop(e.pid(q));
+    e.set_perf("expires", Value::from(1));
+    e.release("l");
+    let l = e.bg_gate(&["job", "--"], "l");
+    assert_eq!(e.wait(l), 0, "{}", e.log("l"));
+    assert!(e.logged("l", "bypassing"), "{}", e.log("l"));
+    e.cont(e.pid(q));
+    e.release("q");
+    assert_eq!(e.wait(q), i32::from(exit::LOST), "{}", e.log("q"));
+
+    // A stopped holder, lapsed and then released: the release cannot reach
+    // it, and jobs still go past it.
+    let id = e.acquire(&[]);
+    let holder = u32::try_from(e.perf_json().unwrap()["pid"].as_u64().unwrap()).unwrap();
+    e.stop(holder);
+    e.set_perf("expires", Value::from(1));
+    assert_eq!(
+        e.run_gatr("release", &["perf-release", &id]),
+        i32::from(exit::LOST),
+        "{}",
+        e.log("release")
+    );
+    e.release("m");
+    let m = e.bg_gate(&["job", "--"], "m");
+    assert_eq!(e.wait(m), 0, "{}", e.log("m"));
+    assert!(e.logged("m", "bypassing"), "{}", e.log("m"));
+    e.cont(holder);
+    e.wait_until("the resumed holder lets go", || e.gate_free());
+}
+
+#[test]
+fn two_measurements_never_overlap_even_when_one_lapsed() {
+    let e = Env::new();
+    let a = e.bg_gate(&["perf", "--"], "a");
+    e.wait_until("the first measurement runs", || e.started("a"));
+    e.set_perf("expires", Value::from(1));
+    let b = e.bg_gate(&["perf", "--"], "b");
+    e.wait_until("the second measurement says it waits", || {
+        e.logged("b", "waiting: perf lock held")
+    });
+    e.stays_false("a measurement ran beside a lapsed one", || e.started("b"));
+    e.release("a");
+    assert_eq!(e.wait(a), i32::from(exit::LOST), "{}", e.log("a"));
+    e.wait_until("the second measurement runs after the first exits", || {
+        e.started("b")
+    });
+    e.release("b");
+    assert_eq!(e.wait(b), 0, "{}", e.log("b"));
+}
+
+#[test]
+fn perf_release_waits_for_the_holder() {
+    let e = Env::new();
+    let id = e.acquire(&[]);
+    assert!(
+        !e.gate_free(),
+        "perf-acquire returned before its holder held the lock"
+    );
+    assert_eq!(
+        e.run_gatr("release", &["perf-release", &id]),
+        0,
+        "{}",
+        e.log("release")
+    );
+    // No waiting here: the release returned, so the lock is free now.
+    assert!(
+        e.gate_free(),
+        "perf-release returned while its holder still held the lock"
+    );
+    assert!(
+        e.perf_json().is_none(),
+        "perf-release returned before the record was removed"
+    );
+    assert_eq!(
+        e.run_gatr("again", &["perf-release", &id]),
+        i32::from(exit::LOST),
+        "a second release: {}",
+        e.log("again")
+    );
+}
+
+#[test]
+fn perf_acquire_passes_options_that_look_like_options() {
+    let e = Env::new();
+    let id = e.acquire(&["--what=-O3", "--expires=7"]);
+    let record = e.perf_json().unwrap();
+    assert_eq!(record["what"], "-O3", "the holder lost --what");
+    assert_eq!(record["expires_min"], 7, "the holder lost --expires");
+    assert_eq!(
+        e.run_gatr("release", &["perf-release", &id]),
+        0,
+        "{}",
+        e.log("release")
+    );
+}
+
+#[test]
+fn lapsed_holder_lets_go() {
+    let e = Env::new();
+    let id = e.acquire(&[]);
+    e.set_perf("expires", Value::from(1));
+    e.wait_until("the lapsed holder lets go", || e.gate_free());
+    assert_eq!(
+        e.run_gatr("release", &["perf-release", &id]),
+        i32::from(exit::LOST),
+        "{}",
+        e.log("release")
+    );
+}
+
+#[test]
+fn perf_release_of_a_perf_is_refused() {
+    let e = Env::new();
+    let p = e.bg_gate(&["perf", "--"], "p");
+    e.wait_until("the measurement is running", || e.started("p"));
+    let id = e.perf_json().unwrap()["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        e.run_gatr("release", &["perf-release", &id]),
+        i32::from(exit::USAGE),
+        "{}",
+        e.log("release")
+    );
+    assert!(!e.gate_free(), "perf-release let go of a `gatr perf` lock");
+    e.release("p");
+    assert_eq!(e.wait(p), 0, "{}", e.log("p"));
+}
+
+#[test]
+fn nested_job_in_job() {
+    let e = Env::new();
+    let o = e.spawn(
+        "o",
+        e.gatr_helper(&["job", "--what", "outer", "--"], "nested", "o"),
+    );
+    e.wait_until("the outer job is running", || e.started("o"));
+    // A measurement now waits on the outer job, holding the lock: an inner
+    // job that waited for it would never run.
+    e.release("pr");
+    let p = e.spawn("p", e.gatr_helper(&["perf", "--"], "gate", "pr"));
+    e.wait_until("the measurement holds the lock", || e.perf_json().is_some());
+    e.release("o");
+    assert_eq!(e.wait(o), 0, "{}", e.log("o"));
+    let count = fs::read_to_string(e.m.join("o.count")).unwrap_or_default();
+    assert_eq!(count, "1", "jobs registered inside a nested job");
+    assert_eq!(e.wait(p), 0, "{}", e.log("p"));
+    assert!(e.started("pr"), "the measurement did not run");
+}
+
+#[test]
+fn nested_job_in_perf() {
+    let e = Env::new();
+    e.release("i");
+    let p = e.spawn("p", e.gatr_helper(&["perf", "--"], "nested", "i"));
+    assert_eq!(e.wait(p), 0, "{}", e.log("p"));
+    let count = fs::read_to_string(e.m.join("i.count")).unwrap_or_default();
+    assert_eq!(count, "0", "jobs registered by a job inside a measurement");
+}
+
+#[test]
+fn perf_in_job_is_refused() {
+    let e = Env::new();
+    let status = e.run_gatr(
+        "j",
+        &["job", "--", env!("CARGO_BIN_EXE_gatr"), "perf", "--", "x"],
+    );
+    assert_eq!(status, i32::from(exit::USAGE), "{}", e.log("j"));
+    assert!(
+        e.logged("j", "would wait for that job forever"),
+        "{}",
+        e.log("j")
+    );
+}
+
+#[test]
+fn env_ids_are_honoured_only_when_live() {
+    let e = Env::new();
+    // A held lock outside `jobs/`, where `jobs/../escape.lock` would lead an
+    // id that is not checked before it is joined into a path.
+    fs::create_dir_all(e.state.join("jobs")).unwrap();
+    let escape = File::create(e.state.join("escape.lock")).unwrap();
+    escape.lock().unwrap();
+    for (var, value) in [
+        ("GATR_JOB_ID", "20200101T000000Z-gone-1-00000000"),
+        ("GATR_JOB_ID", "../escape"),
+        ("GATR_PERF_ID", "nobody"),
+    ] {
+        let mut cmd = e.gatr_helper(&["job", "--"], "count", "n");
+        cmd.env(var, value);
+        assert_eq!(e.run("n", cmd), 0, "{var}={value}: {}", e.log("n"));
+        let count = fs::read_to_string(e.m.join("n.count")).unwrap();
+        assert_eq!(
+            count, "1",
+            "{var}={value} naming nothing live kept the job from registering"
+        );
+    }
+    drop(escape);
+    let cmd = e.gatr_helper(&["job", "--"], "env", "v");
+    assert_eq!(e.run("v", cmd), 0, "{}", e.log("v"));
+    let seen = fs::read_to_string(e.m.join("v.env")).unwrap();
+    let job_id = seen.lines().next().unwrap();
+    assert!(
+        job_id.contains('-'),
+        "the command did not get its job id: {seen:?}"
+    );
+}
+
+#[test]
+fn perf_extend_keeps_owner() {
+    let e = Env::new();
+    let p = e.bg_gate(&["perf", "--"], "p");
+    e.wait_until("the measurement is running", || e.started("p"));
+    let without_expiry = |mut v: Value| {
+        v.as_object_mut().unwrap().remove("expires");
+        v
+    };
+    let before = e.perf_json().unwrap();
+    let id = before["id"].as_str().unwrap().to_owned();
+    let t = now();
+    assert_eq!(
+        e.run_gatr("extend", &["perf-extend", &id, "--expires", "90"]),
+        0,
+        "{}",
+        e.log("extend")
+    );
+    let after = e.perf_json().unwrap();
+    assert_eq!(
+        without_expiry(before),
+        without_expiry(after.clone()),
+        "perf-extend changed more than the expiry"
+    );
+    assert!(
+        after["expires"].as_u64().unwrap() >= t + 90 * 60,
+        "perf-extend did not move the expiry to 90 minutes from now"
+    );
+    e.release("p");
+    assert_eq!(e.wait(p), 0);
+}
+
+#[test]
+fn perf_extend_write_failure() {
+    let e = Env::new();
+    let id = e.acquire(&[]);
+    let before = fs::read_to_string(e.state.join("perf.json")).unwrap();
+    let blocker = e.state.join(".perf.json.tmp");
+    fs::create_dir(&blocker).unwrap();
+    let status = e.run_gatr("extend", &["perf-extend", &id, "--expires", "90"]);
+    fs::remove_dir(&blocker).unwrap();
+    assert_eq!(status, i32::from(exit::USAGE), "{}", e.log("extend"));
+    let after = fs::read_to_string(e.state.join("perf.json")).unwrap();
+    assert_eq!(before, after, "a failed perf-extend changed the record");
+    assert_eq!(
+        e.run_gatr("release", &["perf-release", &id]),
+        0,
+        "{}",
+        e.log("release")
+    );
+}
+
+#[test]
+fn fresh_state_dir() {
+    let e = Env::new();
+    let fresh = e.m.join("fresh");
+    let with_fresh = |args: &[&str]| {
+        let mut cmd = e.gatr();
+        cmd.args(args).env("GATR_DIR", &fresh);
+        cmd
+    };
+    assert_eq!(e.run("c", with_fresh(&["clean"])), 0, "{}", e.log("c"));
+    assert!(!fresh.exists(), "clean created the state dir");
+    let out = with_fresh(&["status"]).output().unwrap();
+    assert_eq!(code(out.status), 0);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("perf: free") && text.contains("jobs: 0 running, 0 stale"),
+        "{text}"
+    );
+    assert!(!fresh.exists(), "status created the state dir");
+    assert_eq!(
+        e.run("r", with_fresh(&["perf-release", "nobody"])),
+        i32::from(exit::LOST),
+        "{}",
+        e.log("r")
+    );
+}
+
+#[test]
+fn clean_removes_old_tmp() {
+    let e = Env::new();
+    let jobs = e.state.join("jobs");
+    fs::create_dir_all(&jobs).unwrap();
+    let old = [e.state.join(".old.json.tmp"), jobs.join(".x.lock.tmp")];
+    let new = e.state.join(".new.json.tmp");
+    let long_ago = SystemTime::now() - Duration::from_secs(3600);
+    for path in &old {
+        File::create(path).unwrap().set_modified(long_ago).unwrap();
+    }
+    File::create(&new).unwrap();
+    // Old, but locked: a job stuck between locking its entry and renaming it
+    // into place.
+    let held_path = jobs.join(".held.lock.tmp");
+    let held = File::create(&held_path).unwrap();
+    held.set_modified(long_ago).unwrap();
+    held.lock().unwrap();
+    assert_eq!(e.run_gatr("clean", &["clean"]), 0, "{}", e.log("clean"));
+    assert!(
+        held_path.exists(),
+        "clean removed a temporary file whose lock is held"
+    );
+    drop(held);
+    for path in &old {
+        assert!(
+            !path.exists(),
+            "clean kept the old temporary file {}",
+            path.display()
+        );
+    }
+    assert!(
+        new.exists(),
+        "clean removed a temporary file a writer may still rename"
+    );
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ`.
+fn is_iso_utc(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 20
+        && b.iter().enumerate().all(|(i, c)| match i {
+            4 | 7 => *c == b'-',
+            10 => *c == b'T',
+            13 | 16 => *c == b':',
+            19 => *c == b'Z',
+            _ => c.is_ascii_digit(),
+        })
+}
+
+#[test]
+fn times_are_utc_iso8601() {
+    let e = Env::new();
+    let before = now();
+    let id = e.acquire(&["--expires", "5"]);
+    let after = now();
+    let status = e.status();
+    let since = status
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("since "))
+        .unwrap_or_else(|| panic!("no since line: {status}"));
+    let started = &since[..20.min(since.len())];
+    assert!(is_iso_utc(started), "since {since:?} is not UTC ISO 8601");
+    let until = since
+        .split("until ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no until: {since}"));
+    assert!(
+        is_iso_utc(&until[..20]),
+        "until {until:?} is not UTC ISO 8601"
+    );
+    let json = e.status_json();
+    let record = &json["perf"]["record"];
+    let started_secs = record["started"].as_u64().unwrap();
+    assert!(
+        (before..=after).contains(&started_secs),
+        "started {started_secs} not in [{before}, {after}]"
+    );
+    let expires = record["expires"].as_u64().unwrap();
+    assert!(expires >= started_secs + 5 * 60 && expires <= after + 5 * 60);
+    assert_eq!(
+        e.run_gatr("release", &["perf-release", &id]),
+        0,
+        "{}",
+        e.log("release")
+    );
+}
+
+#[test]
+fn status_counts_stale() {
+    let e = Env::new();
+    let j = e.bg_gate(&["job", "--"], "j");
+    let k = e.bg_gate(&["job", "--"], "k");
+    e.wait_until("both jobs are running", || e.started("j") && e.started("k"));
+    e.kill(k);
+    e.release("k");
+    e.freed("the killed job's entry lock is free", || {
+        e.stale_jobs() == 1
+    });
+    let status = e.status();
+    assert!(
+        status.contains("jobs: 1 running, 1 stale"),
+        "status does not count the live and the stale job apart: {status}"
+    );
+    assert_eq!(e.jobs_count(), 2, "status removed an entry");
+    e.release("j");
+    assert_eq!(e.wait(j), 0);
+}
+
+#[test]
+fn status_reads_well() {
+    let e = Env::new();
+    let j = e.bg_gate(&["job", "--what", "build the thing", "--"], "j");
+    e.wait_until("the job is running", || e.started("j"));
+    let status = e.status();
+    for want in [
+        "mode: normal",
+        "perf: free",
+        "jobs: 1 running",
+        ": build the thing",
+        "helper --exact",
+    ] {
+        assert!(
+            status.contains(want),
+            "status with a job lacks {want:?}: {status}"
+        );
+    }
+    assert!(
+        !status.contains("STALE"),
+        "status calls a running job stale: {status}"
+    );
+    let json = e.status_json();
+    assert_eq!(json["mode"], "normal");
+    assert_eq!(json["perf"]["state"], "free");
+    assert_eq!(json["jobs"][0]["state"], "running");
+    assert_eq!(json["jobs"][0]["record"]["what"], "build the thing");
+    e.release("j");
+    assert_eq!(e.wait(j), 0);
+
+    let id = e.acquire(&["--what", "bench the thing"]);
+    let status = e.status();
+    for want in [
+        "perf: held by".to_owned(),
+        format!("({id},"),
+        ": bench the thing".to_owned(),
+        "jobs: 0 running".to_owned(),
+    ] {
+        assert!(
+            status.contains(&want),
+            "status with a measurement lacks {want:?}: {status}"
+        );
+    }
+    let json = e.status_json();
+    assert_eq!(json["perf"]["state"], "measuring");
+    assert_eq!(json["perf"]["record"]["id"], id.as_str());
+    assert_eq!(json["jobs"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        e.run_gatr("release", &["perf-release", &id]),
+        0,
+        "{}",
+        e.log("release")
+    );
+}

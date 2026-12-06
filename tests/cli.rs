@@ -90,18 +90,9 @@ fn usage_errors_exit_with_usage_status() {
 }
 
 #[test]
-fn unimplemented_subcommands_say_so_and_exit_with_usage_status() {
+fn mode_says_it_is_not_implemented_and_exits_with_usage_status() {
     let home = tempfile::tempdir().unwrap();
-    for (sub, args) in [
-        ("job", &["job", "cargo", "test", "--release"][..]),
-        ("perf", &["perf", "--drain", "5", "--", "true"]),
-        ("perf-acquire", &["perf-acquire", "--what", "bench"]),
-        ("perf-extend", &["perf-extend", "id", "--expires", "10"]),
-        ("perf-release", &["perf-release", "id"]),
-        ("status", &["status"]),
-        ("clean", &["clean"]),
-        ("mode", &["mode", "gaming"]),
-    ] {
+    for args in [&["mode"][..], &["mode", "gaming"], &["mode", "normal"]] {
         let out = gatr(home.path(), args);
         assert_eq!(
             out.status.code(),
@@ -111,7 +102,7 @@ fn unimplemented_subcommands_say_so_and_exit_with_usage_status() {
         );
         assert_eq!(
             stderr(&out).trim(),
-            format!("gatr: {sub} is not implemented in this build")
+            "gatr: mode is not implemented in this build"
         );
     }
 }

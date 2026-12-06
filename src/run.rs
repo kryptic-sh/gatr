@@ -1,0 +1,95 @@
+//! Running the wrapped command and reporting its status.
+
+use std::ffi::OsString;
+use std::io;
+use std::process::Command;
+
+use crate::exit;
+use crate::log::log;
+use crate::sys;
+
+/// The status a shell gives a command it could not start: 127 when it does
+/// not exist, 126 otherwise.
+fn spawn_failure(argv: &[OsString], err: &io::Error) -> i32 {
+    log!("cannot run {}: {err}", argv[0].to_string_lossy());
+    if err.kind() == io::ErrorKind::NotFound {
+        127
+    } else {
+        126
+    }
+}
+
+fn command(argv: &[OsString]) -> Command {
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    cmd
+}
+
+/// Run `argv` with `var` set to `id` in its environment, in this process's
+/// process group, and return its exit status (128+N for signal N on Unix).
+///
+/// While it runs, the terminal's interrupt does not end `gatr` and a
+/// termination request is passed on to the command (see [`sys::SignalGuard`]),
+/// so `gatr` always outlives the command and cleans up after it.
+///
+/// The caller keeps holding its locks for the whole run: in phase 02 the
+/// `gatr` process is what holds a job's entry, so a SIGKILLed `gatr` frees it
+/// while the command runs on.
+pub fn run(argv: &[OsString], var: &str, id: &str) -> i32 {
+    let guard = match sys::SignalGuard::install() {
+        Ok(guard) => guard,
+        Err(err) => {
+            log!("cannot install signal handlers: {err}");
+            return exit::USAGE.into();
+        }
+    };
+    let mut cmd = command(argv);
+    cmd.env(var, id);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => return spawn_failure(argv, &err),
+    };
+    guard.set_child(child.id());
+    // Forwarding stops once the command has exited and before it is reaped,
+    // so a late signal can never reach a process that reused its pid.
+    if let Err(err) = guard.wait_exited(child.id()) {
+        log!("cannot wait for {}: {err}", argv[0].to_string_lossy());
+    }
+    let status = child.wait();
+    drop(guard);
+    match status {
+        Ok(status) => sys::exit_code(status),
+        Err(err) => {
+            log!("cannot wait for {}: {err}", argv[0].to_string_lossy());
+            exit::USAGE.into()
+        }
+    }
+}
+
+/// Run `argv` as it is, already covered by an enclosing job or measurement:
+/// `exec` on Unix, so nothing of `gatr` is left in between.
+#[cfg(unix)]
+pub fn run_direct(argv: &[OsString]) -> i32 {
+    use std::os::unix::process::CommandExt;
+    let err = command(argv).exec();
+    spawn_failure(argv, &err)
+}
+
+/// Run `argv` as it is, already covered by an enclosing job or measurement:
+/// spawn it and return its status, as Windows has no `exec`.
+#[cfg(windows)]
+pub fn run_direct(argv: &[OsString]) -> i32 {
+    let guard = match sys::SignalGuard::install() {
+        Ok(guard) => guard,
+        Err(err) => {
+            log!("cannot install a console control handler: {err}");
+            return exit::USAGE.into();
+        }
+    };
+    let status = command(argv).status();
+    drop(guard);
+    match status {
+        Ok(status) => sys::exit_code(status),
+        Err(err) => spawn_failure(argv, &err),
+    }
+}

@@ -4,28 +4,8 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser};
-use gatr::cli::{Cli, Command, write_completions, write_man};
+use gatr::cli::{Cli, write_completions, write_man};
 use gatr::exit;
-
-/// Report that `sub` has no implementation in this build, as a usage-class
-/// failure.
-fn not_implemented(sub: &str) -> ExitCode {
-    let _ = writeln!(io::stderr(), "gatr: {sub} is not implemented in this build");
-    ExitCode::from(exit::USAGE)
-}
-
-fn run_subcommand(cmd: Command) -> ExitCode {
-    match cmd {
-        Command::Job { .. } => not_implemented("job"),
-        Command::Perf { .. } => not_implemented("perf"),
-        Command::PerfAcquire { .. } => not_implemented("perf-acquire"),
-        Command::PerfExtend { .. } => not_implemented("perf-extend"),
-        Command::PerfRelease { .. } => not_implemented("perf-release"),
-        Command::Status => not_implemented("status"),
-        Command::Clean => not_implemented("clean"),
-        Command::Mode { .. } => not_implemented("mode"),
-    }
-}
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -52,7 +32,9 @@ fn main() -> ExitCode {
     }
 
     match cli.command {
-        Some(cmd) => run_subcommand(cmd),
+        // `process::exit` rather than `ExitCode`, which holds only 8 bits: a
+        // Windows command's status is 32. Everything is dropped by now.
+        Some(cmd) => std::process::exit(gatr::run(cmd)),
         None => Cli::command()
             .error(
                 clap::error::ErrorKind::MissingSubcommand,

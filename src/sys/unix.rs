@@ -1,0 +1,203 @@
+//! Unix: `setsid` for the holder, `sigaction` handlers while a command runs.
+//!
+//! Verified on Linux; macOS only by CI.
+
+use std::io;
+use std::os::raw::c_int;
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Command, ExitStatus};
+use std::sync::atomic::{AtomicI32, Ordering};
+
+/// The running command's pid while it may be signalled: set once it has
+/// started, cleared once it has exited and before it is reaped, so the pid
+/// always names that command (alive, or a zombie that still holds the pid).
+/// 0 otherwise.
+static CHILD: AtomicI32 = AtomicI32::new(0);
+/// A signal to forward that arrived before the command started, or 0.
+static PENDING: AtomicI32 = AtomicI32::new(0);
+
+/// Signals `gatr` survives while its command runs: the terminal sends them to
+/// the whole process group, so the command gets them itself.
+const SURVIVED: [c_int; 2] = [libc::SIGINT, libc::SIGQUIT];
+/// Signals `gatr` passes on to its command: they are sent to `gatr` alone
+/// (a harness's timeout, a closed terminal).
+const FORWARDED: [c_int; 2] = [libc::SIGTERM, libc::SIGHUP];
+
+extern "C" fn survive(_: c_int) {}
+
+/// This thread's `errno`.
+fn errno_location() -> *mut c_int {
+    // SAFETY: each returns a pointer to the calling thread's errno, valid for
+    // the thread's life, and is async-signal-safe.
+    unsafe {
+        #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
+        let location = libc::__errno_location();
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        let location = libc::__error();
+        #[cfg(any(target_os = "android", target_os = "netbsd", target_os = "openbsd"))]
+        let location = libc::__errno();
+        location
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "android",
+    target_os = "netbsd",
+    target_os = "openbsd"
+)))]
+compile_error!("gatr does not know where errno lives on this OS");
+
+extern "C" fn forward(sig: c_int) {
+    let pid = CHILD.load(Ordering::SeqCst);
+    if pid > 0 {
+        let errno = errno_location();
+        // SAFETY: kill(2) is async-signal-safe. `pid` is the command this
+        // process spawned, alive or a zombie not yet reaped (see CHILD), so
+        // it names no other process. errno is saved and put back, so the
+        // interrupted code never sees kill's.
+        unsafe {
+            let saved = *errno;
+            libc::kill(pid, sig);
+            *errno = saved;
+        }
+    } else {
+        PENDING.store(sig, Ordering::SeqCst);
+    }
+}
+
+/// Install `handler` for `sig` unless the signal is ignored, returning the
+/// action it replaced, or `None` when it was left alone.
+///
+/// An ignored signal stays ignored, so the command inherits that as it would
+/// have without gatr (`nohup` relies on it); a handler is reset to the
+/// default by `exec`, which is why gatr uses handlers and never `SIG_IGN`.
+fn install(sig: c_int, handler: extern "C" fn(c_int)) -> io::Result<Option<libc::sigaction>> {
+    // SAFETY: sigaction is plain old data, valid when zeroed; the libc calls
+    // get valid pointers to locals, and both handlers are async-signal-safe
+    // (`survive` does nothing; `forward` only touches atomics and errno, and
+    // calls kill).
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(sig, std::ptr::null(), &mut old) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if old.sa_sigaction == libc::SIG_IGN {
+            return Ok(None);
+        }
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = handler as *const () as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut action.sa_mask);
+        if libc::sigaction(sig, &action, std::ptr::null_mut()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(old))
+    }
+}
+
+/// Signal handling for the time a command runs: SIGINT and SIGQUIT do not end
+/// `gatr` (the command gets them from the terminal too, and `gatr` then
+/// reports its status), and SIGTERM and SIGHUP are passed on to the command.
+/// Dropping it puts the previous actions back.
+pub struct SignalGuard {
+    restore: Vec<(c_int, libc::sigaction)>,
+}
+
+impl SignalGuard {
+    /// Install the handlers. Call before spawning the command, then
+    /// [`set_child`](Self::set_child) once it runs, so that a forwarded
+    /// signal arriving in between is not lost.
+    pub fn install() -> io::Result<SignalGuard> {
+        CHILD.store(0, Ordering::SeqCst);
+        PENDING.store(0, Ordering::SeqCst);
+        let mut guard = SignalGuard {
+            restore: Vec::new(),
+        };
+        for (sigs, handler) in [
+            (SURVIVED, survive as extern "C" fn(c_int)),
+            (FORWARDED, forward),
+        ] {
+            for sig in sigs {
+                if let Some(old) = install(sig, handler)? {
+                    guard.restore.push((sig, old));
+                }
+            }
+        }
+        Ok(guard)
+    }
+
+    /// The command is running as `pid`: forward to it from now on, and pass
+    /// on a signal that arrived before it started.
+    pub fn set_child(&self, pid: u32) {
+        let Ok(pid) = i32::try_from(pid) else {
+            return;
+        };
+        CHILD.store(pid, Ordering::SeqCst);
+        let pending = PENDING.swap(0, Ordering::SeqCst);
+        if pending != 0
+            && let (Some(pid), Some(sig)) = (
+                rustix::process::Pid::from_raw(pid),
+                rustix::process::Signal::from_named_raw(pending),
+            )
+        {
+            // The command may have exited already; nothing left to tell.
+            let _ = rustix::process::kill_process(pid, sig);
+        }
+    }
+
+    /// Wait until the command `pid` has exited, without reaping it, then
+    /// stop forwarding: from here its pid may be reaped and reused. The
+    /// caller reaps it next (`Child::wait`).
+    pub fn wait_exited(&self, pid: u32) -> io::Result<()> {
+        let pid = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            .ok_or_else(|| io::Error::other("not a pid"))?;
+        let options =
+            rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT;
+        let waited = loop {
+            match rustix::process::waitid(rustix::process::WaitId::Pid(pid), options) {
+                Err(rustix::io::Errno::INTR) => {}
+                other => break other,
+            }
+        };
+        CHILD.store(0, Ordering::SeqCst);
+        waited.map(drop).map_err(io::Error::from)
+    }
+}
+
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        for (sig, old) in &self.restore {
+            // SAFETY: `old` is the action sigaction returned for `sig`.
+            unsafe {
+                libc::sigaction(*sig, old, std::ptr::null_mut());
+            }
+        }
+        CHILD.store(0, Ordering::SeqCst);
+    }
+}
+
+/// Leave the caller's session and process group, so that the terminal's
+/// signals and a harness killing its command's group do not reach the
+/// `perf-acquire` holder.
+pub fn detach_self() -> io::Result<()> {
+    rustix::process::setsid().map(drop).map_err(io::Error::from)
+}
+
+/// Prepare the holder's command; on Unix it detaches itself.
+pub fn detach_command(_cmd: &mut Command) {}
+
+/// A command's exit status as a shell reports it: its code, or 128 plus the
+/// signal that ended it.
+pub fn exit_code(status: ExitStatus) -> i32 {
+    status
+        .code()
+        .or_else(|| status.signal().map(|sig| 128 + sig))
+        .unwrap_or(crate::exit::USAGE.into())
+}

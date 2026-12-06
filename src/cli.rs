@@ -67,9 +67,10 @@ pub enum Command {
         #[command(flatten)]
         opts: MeasureOpts,
     },
-    /// Move the expiry of a lock taken with `perf-acquire`.
+    /// Move the expiry of a measurement's lock (`perf` or `perf-acquire`).
     PerfExtend {
-        /// The id `perf-acquire` printed.
+        /// The measurement's id: the one `perf-acquire` printed, or
+        /// `GATR_PERF_ID` inside `gatr perf`.
         id: String,
 
         /// Minutes from now until the lock expires.
@@ -81,8 +82,13 @@ pub enum Command {
         /// The id `perf-acquire` printed.
         id: String,
     },
-    /// Show who holds the measurement lock and which jobs are running.
-    Status,
+    /// Show the compute mode, who holds the measurement lock, and which jobs
+    /// are running.
+    Status {
+        /// Print one JSON object instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove entries left by processes that died.
     Clean,
     /// Show the compute mode, or switch it.
@@ -91,7 +97,16 @@ pub enum Command {
         #[arg(value_enum)]
         mode: Option<ModeArg>,
     },
+    /// Internal: the detached process that holds a `perf-acquire` lock.
+    #[command(name = HOLD_SUBCOMMAND, hide = true)]
+    Hold {
+        #[command(flatten)]
+        opts: MeasureOpts,
+    },
 }
+
+/// The hidden subcommand `perf-acquire` re-runs `gatr` with to hold its lock.
+pub const HOLD_SUBCOMMAND: &str = "__hold";
 
 /// Options shared by the measurements, `perf` and `perf-acquire`.
 #[derive(Debug, Clone, Args)]
@@ -341,6 +356,31 @@ mod tests {
             panic!("expected perf-release");
         };
         assert_eq!(id, "abc");
+    }
+
+    #[test]
+    fn status_takes_json() {
+        assert!(matches!(
+            parse(&["status"]).unwrap(),
+            Command::Status { json: false }
+        ));
+        assert!(matches!(
+            parse(&["status", "--json"]).unwrap(),
+            Command::Status { json: true }
+        ));
+    }
+
+    #[test]
+    fn the_holder_subcommand_is_hidden() {
+        let cmd = Cli::command();
+        let hold = cmd
+            .find_subcommand(HOLD_SUBCOMMAND)
+            .expect("the holder subcommand exists");
+        assert!(hold.is_hide_set());
+        let Command::Hold { opts } = parse(&[HOLD_SUBCOMMAND, "--drain", "3"]).unwrap() else {
+            panic!("expected the holder");
+        };
+        assert_eq!(opts.drain, Some(3));
     }
 
     #[test]
