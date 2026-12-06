@@ -1,0 +1,26 @@
+[package]
+name = "gatr"
+version = "0.1.0"
+edition = "2024"
+description = "Machine-wide readers/writer lock between heavy agent work and performance measurements"
+license = "MIT"
+repository = "https://github.com/kryptic-sh/gatr"
+homepage = "https://www.kryptic.sh/projects/gatr/"
+readme = "README.md"
+authors = ["mxaddict <mxaddict@kryptic.sh>"]
+keywords = ["lock", "cli", "agents", "benchmark", "build"]
+categories = ["command-line-utilities"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+clap_complete = "4.6.12"
+clap_complete_nushell = "4.6.3"
+clap_mangen = "0.3.4"
+
+[dev-dependencies]
+tempfile = "3.27.0"

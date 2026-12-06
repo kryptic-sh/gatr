@@ -155,6 +155,10 @@ and the mapping is kept in the test file's header:
 - New: a SIGSTOPped measurer past its deadline lets jobs through; two
   measurements never overlap even when one lapsed.
 
+Also on Windows CI: `gatr job` called from `pwsh` with a leading `--` and an
+argument like `007` passes both to the command unchanged (the PowerShell
+mangling `agent-lock.ps1` suffered does not reach a native exe).
+
 Each new check is shown to fail first (break the guard, see it go red, restore).
 
 ## Done when

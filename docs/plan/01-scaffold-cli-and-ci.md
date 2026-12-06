@@ -18,8 +18,8 @@ running the gate on Linux, macOS and Windows from the first push.
   `CHANGELOG.md` (Keep a Changelog, empty `## [Unreleased]`), `clippy.toml`,
   `deny.toml`, `.github/CODEOWNERS`, `.github/dependabot.yml`, copied from hudr
   and adjusted.
-- Dependencies (approval pending, see backlog): `clap` (`derive`),
-  `clap_complete`, `clap_complete_nushell`, `clap_mangen`; dev `tempfile`.
+- Dependencies (approved, see backlog): `clap` (`derive`), `clap_complete`,
+  `clap_complete_nushell`, `clap_mangen`; dev `tempfile`.
 - `src/main.rs` + `src/cli.rs`: the surface below, `--completions SHELL` and
   `--man` like hudr (feeds packaging in phase 06).
 - `.github/workflows/ci.yml` and `cron.yml` from hudr, cut to what exists so far
@@ -49,8 +49,8 @@ non-option word (so `gatr job cargo test --release` passes `--release` to
 cargo), `--expires` and `--drain` take whole minutes, unknown options are a
 usage error (exit 2). A native exe receives its argv from the OS, so the
 PowerShell mangling `agent-lock.ps1` documents (eaten `--`, re-spelled numbers)
-no longer applies; phase 01 adds a Windows CI test that calls `gatr` from `pwsh`
-with a leading `--` and a `007`-style argument to prove it.
+no longer applies; phase 02 proves it with a Windows CI test once `job` runs
+commands (see there).
 
 ## Exit statuses (unchanged)
 

@@ -51,6 +51,13 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
 
 ## Coverage notes
 
+- **No leak-guard CI check yet.** The integration tests point `HOME`,
+  `USERPROFILE`, `XDG_CACHE_HOME`, `LOCALAPPDATA` and `GATR_DIR` at a temporary
+  directory, but nothing checks that a test never writes to the real user's
+  state. Once phase 02 writes state, add a CI job like hudr's `leak-guard` (run
+  the suite with a sentinel home, then fail if anything appeared outside it or
+  under the real `~/.cache/gatr`).
+
 - How Claude Code, Codex and opencode kill a timed-out command (SIGTERM to the
-  group? SIGKILL?) is untested, phase 03's inherited lock makes the answer
+  group? SIGKILL?) is untested; phase 03's inherited lock makes the answer
   matter less.

@@ -1,0 +1,423 @@
+//! Command-line argument definitions, shell completion generation, and man page
+//! rendering for `gatr`.
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::{Shell, generate};
+
+/// One machine-wide readers/writer lock between heavy agent work and
+/// performance measurements.
+#[derive(Debug, Parser)]
+#[command(name = "gatr", version, about, long_about = None)]
+pub struct Cli {
+    /// Subcommand to run.
+    #[command(subcommand)]
+    pub command: Option<Command>,
+
+    /// Emit shell completions to stdout and exit.
+    #[arg(long, value_enum, value_name = "SHELL", exclusive = true)]
+    pub completions: Option<ShellArg>,
+
+    /// Emit the roff man page to stdout and exit.
+    #[arg(long, exclusive = true)]
+    pub man: bool,
+}
+
+/// Top-level subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Run COMMAND as heavy work: it shares the machine with other jobs and
+    /// waits while a measurement holds the lock.
+    Job {
+        /// A short description of the work, shown by `status`.
+        #[arg(long, value_name = "TEXT")]
+        what: Option<String>,
+
+        /// The command to run, with its arguments. Options stop at `--` or at
+        /// the first word that is not an option.
+        #[arg(
+            required = true,
+            trailing_var_arg = true,
+            value_name = "COMMAND",
+            value_parser = clap::value_parser!(OsString)
+        )]
+        command: Vec<OsString>,
+    },
+    /// Run COMMAND as a measurement: take the lock, wait for running jobs to
+    /// drain, run it, and release the lock.
+    Perf {
+        #[command(flatten)]
+        opts: MeasureOpts,
+
+        /// The command to run, with its arguments. Options stop at `--` or at
+        /// the first word that is not an option.
+        #[arg(
+            required = true,
+            trailing_var_arg = true,
+            value_name = "COMMAND",
+            value_parser = clap::value_parser!(OsString)
+        )]
+        command: Vec<OsString>,
+    },
+    /// Take the lock for a measurement spanning several commands and print its
+    /// id.
+    PerfAcquire {
+        #[command(flatten)]
+        opts: MeasureOpts,
+    },
+    /// Move the expiry of a lock taken with `perf-acquire`.
+    PerfExtend {
+        /// The id `perf-acquire` printed.
+        id: String,
+
+        /// Minutes from now until the lock expires.
+        #[arg(long, value_name = "MIN", value_parser = parse_minutes)]
+        expires: Option<u32>,
+    },
+    /// Release a lock taken with `perf-acquire`.
+    PerfRelease {
+        /// The id `perf-acquire` printed.
+        id: String,
+    },
+    /// Show who holds the measurement lock and which jobs are running.
+    Status,
+    /// Remove entries left by processes that died.
+    Clean,
+    /// Show the compute mode, or switch it.
+    Mode {
+        /// The mode to switch to; omit it to show the current one.
+        #[arg(value_enum)]
+        mode: Option<ModeArg>,
+    },
+}
+
+/// Options shared by the measurements, `perf` and `perf-acquire`.
+#[derive(Debug, Clone, Args)]
+pub struct MeasureOpts {
+    /// A short description of the measurement, shown by `status`.
+    #[arg(long, value_name = "TEXT")]
+    pub what: Option<String>,
+
+    /// Minutes until the lock expires, counted from the end of the drain.
+    #[arg(long, value_name = "MIN", value_parser = parse_minutes)]
+    pub expires: Option<u32>,
+
+    /// Minutes to wait for running jobs to drain before giving up.
+    #[arg(long, value_name = "MIN", value_parser = parse_minutes)]
+    pub drain: Option<u32>,
+}
+
+/// Compute modes `gatr mode` switches between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ModeArg {
+    /// Agent work runs unrestricted.
+    Normal,
+    /// Agent work is capped while the user needs the machine.
+    #[value(alias = "gaming")]
+    LowCompute,
+}
+
+/// Supported completion target shells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ShellArg {
+    Bash,
+    Zsh,
+    Fish,
+    Powershell,
+    Elvish,
+    Nushell,
+}
+
+/// Parse a whole number of minutes: ASCII digits only, so a sign, a fraction
+/// or a unit suffix is a usage error rather than something silently reread.
+fn parse_minutes(s: &str) -> Result<u32, String> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("takes whole minutes".to_owned());
+    }
+    s.parse()
+        .map_err(|err| format!("takes whole minutes: {err}"))
+}
+
+impl Cli {
+    /// Reject combinations clap's `exclusive = true` does not catch on its own
+    /// (such as `--completions` or `--man` combined with a subcommand).
+    pub fn validate(&self) -> Result<(), clap::Error> {
+        if self.command.is_some() {
+            if self.completions.is_some() {
+                return Err(Self::command().error(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "the argument '--completions <SHELL>' cannot be used with a subcommand",
+                ));
+            }
+            if self.man {
+                return Err(Self::command().error(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "the argument '--man' cannot be used with a subcommand",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Write shell completion definitions for `shell` to `out`.
+///
+/// `clap_complete` panics when its writer fails, so the definitions are
+/// generated into memory first and only the copy to `out` can fail, as an
+/// error the caller reports.
+pub fn write_completions(shell: ShellArg, out: &mut impl Write) -> io::Result<()> {
+    let mut cmd = Cli::command();
+    let mut buf = Vec::new();
+    match shell {
+        ShellArg::Bash => generate(Shell::Bash, &mut cmd, "gatr", &mut buf),
+        ShellArg::Zsh => generate(Shell::Zsh, &mut cmd, "gatr", &mut buf),
+        ShellArg::Fish => generate(Shell::Fish, &mut cmd, "gatr", &mut buf),
+        ShellArg::Powershell => generate(Shell::PowerShell, &mut cmd, "gatr", &mut buf),
+        ShellArg::Elvish => generate(Shell::Elvish, &mut cmd, "gatr", &mut buf),
+        ShellArg::Nushell => generate(clap_complete_nushell::Nushell, &mut cmd, "gatr", &mut buf),
+    }
+    out.write_all(&buf)?;
+    out.flush()
+}
+
+/// Write the generated roff man page (`gatr.1`) to `out`.
+pub fn write_man(out: &mut impl Write) -> io::Result<()> {
+    clap_mangen::Man::new(Cli::command()).render(out)?;
+    out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    fn parse(args: &[&str]) -> Result<Command, clap::Error> {
+        let cli = Cli::try_parse_from(std::iter::once("gatr").chain(args.iter().copied()))?;
+        cli.validate()?;
+        Ok(cli.command.expect("a subcommand was given"))
+    }
+
+    fn os(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn clap_command_debug_assertions_pass() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn options_stop_at_the_first_non_option_word() {
+        let Command::Job { what, command } = parse(&[
+            "job",
+            "--what",
+            "build",
+            "cargo",
+            "test",
+            "--release",
+            "--what",
+            "x",
+        ])
+        .unwrap() else {
+            panic!("expected job");
+        };
+        assert_eq!(what.as_deref(), Some("build"));
+        assert_eq!(command, os(&["cargo", "test", "--release", "--what", "x"]));
+    }
+
+    #[test]
+    fn everything_after_the_command_word_passes_through() {
+        let words = ["cargo", "--help", "--", "-V"];
+        let Command::Job { command, .. } = parse(&["job", "cargo", "--help", "--", "-V"]).unwrap()
+        else {
+            panic!("expected job");
+        };
+        assert_eq!(command, os(&words));
+
+        let Command::Perf { command, .. } =
+            parse(&["perf", "cargo", "--help", "--", "-V"]).unwrap()
+        else {
+            panic!("expected perf");
+        };
+        assert_eq!(command, os(&words));
+    }
+
+    #[test]
+    fn options_stop_at_double_dash() {
+        let Command::Job { what, command } =
+            parse(&["job", "--what", "w", "--", "--what", "-x", "007"]).unwrap()
+        else {
+            panic!("expected job");
+        };
+        assert_eq!(what.as_deref(), Some("w"));
+        assert_eq!(command, os(&["--what", "-x", "007"]));
+
+        let Command::Perf { command, .. } = parse(&["perf", "--", "--", "a"]).unwrap() else {
+            panic!("expected perf");
+        };
+        assert_eq!(command, os(&["--", "a"]));
+    }
+
+    #[test]
+    fn job_and_perf_require_a_command() {
+        for args in [&["job"][..], &["job", "--"], &["perf", "--what", "x"]] {
+            let err = parse(args).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn minutes_are_whole_numbers() {
+        let Command::Perf { opts, .. } =
+            parse(&["perf", "--expires", "007", "--drain", "0", "true"]).unwrap()
+        else {
+            panic!("expected perf");
+        };
+        assert_eq!(opts.expires, Some(7));
+        assert_eq!(opts.drain, Some(0));
+
+        for bad in ["", "1.5", "+5", "-1", "5m", " 5", "4294967296"] {
+            assert!(
+                parse(&["perf", "--expires", bad, "true"]).is_err(),
+                "--expires {bad:?} should be rejected"
+            );
+            assert!(
+                parse(&["perf-extend", "id", "--expires", bad]).is_err(),
+                "perf-extend --expires {bad:?} should be rejected"
+            );
+            assert!(
+                parse(&["perf-acquire", "--drain", bad]).is_err(),
+                "--drain {bad:?} should be rejected"
+            );
+        }
+        assert_eq!(parse_minutes("4294967295"), Ok(u32::MAX));
+    }
+
+    #[test]
+    fn unknown_options_are_usage_errors() {
+        for args in [
+            &["job", "--bogus", "true"][..],
+            &["job", "--expires", "5", "true"],
+            &["job", "--drain", "5", "true"],
+            &["perf-extend", "id", "--drain", "5"],
+            &["perf-acquire", "--bogus"],
+            &["status", "--bogus"],
+            &["--bogus"],
+        ] {
+            let err = parse(args).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::UnknownArgument, "{args:?}");
+            assert_eq!(err.exit_code(), i32::from(crate::exit::USAGE), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn extra_positionals_are_usage_errors() {
+        for args in [
+            &["perf-acquire", "true"][..],
+            &["perf-extend", "id", "extra"],
+            &["perf-release", "id", "extra"],
+            &["status", "extra"],
+            &["clean", "extra"],
+            &["mode", "normal", "extra"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+        assert!(parse(&["perf-extend"]).is_err());
+        assert!(parse(&["perf-release"]).is_err());
+    }
+
+    #[test]
+    fn perf_extend_and_release_take_an_id() {
+        let Command::PerfExtend { id, expires } =
+            parse(&["perf-extend", "abc", "--expires", "30"]).unwrap()
+        else {
+            panic!("expected perf-extend");
+        };
+        assert_eq!((id.as_str(), expires), ("abc", Some(30)));
+
+        let Command::PerfRelease { id } = parse(&["perf-release", "abc"]).unwrap() else {
+            panic!("expected perf-release");
+        };
+        assert_eq!(id, "abc");
+    }
+
+    #[test]
+    fn mode_values_and_gaming_alias() {
+        let mode_of = |args: &[&str]| match parse(args).unwrap() {
+            Command::Mode { mode } => mode,
+            other => panic!("expected mode, got {other:?}"),
+        };
+        assert_eq!(mode_of(&["mode"]), None);
+        assert_eq!(mode_of(&["mode", "normal"]), Some(ModeArg::Normal));
+        assert_eq!(mode_of(&["mode", "low-compute"]), Some(ModeArg::LowCompute));
+        assert_eq!(mode_of(&["mode", "gaming"]), Some(ModeArg::LowCompute));
+        assert_eq!(
+            parse(&["mode", "turbo"]).unwrap_err().kind(),
+            ErrorKind::InvalidValue
+        );
+    }
+
+    #[test]
+    fn completions_and_man_emit_non_empty_output() {
+        for shell in [
+            ShellArg::Bash,
+            ShellArg::Zsh,
+            ShellArg::Fish,
+            ShellArg::Powershell,
+            ShellArg::Elvish,
+            ShellArg::Nushell,
+        ] {
+            let mut buf = Vec::new();
+            write_completions(shell, &mut buf).unwrap();
+            assert!(!buf.is_empty(), "empty completion output for {shell:?}");
+        }
+
+        let mut man_buf = Vec::new();
+        write_man(&mut man_buf).unwrap();
+        let man_text = String::from_utf8(man_buf).unwrap();
+        assert!(man_text.contains(".TH gatr 1"), "missing roff header");
+    }
+
+    /// A writer whose every write fails, like stdout into a closed pipe.
+    struct BrokenPipe;
+
+    impl Write for BrokenPipe {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    #[test]
+    fn completions_and_man_report_a_failed_write_instead_of_panicking() {
+        for shell in [
+            ShellArg::Bash,
+            ShellArg::Zsh,
+            ShellArg::Fish,
+            ShellArg::Powershell,
+            ShellArg::Elvish,
+            ShellArg::Nushell,
+        ] {
+            let err = write_completions(shell, &mut BrokenPipe).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "{shell:?}");
+        }
+        let err = write_man(&mut BrokenPipe).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn completions_and_man_are_mutually_exclusive_with_other_args() {
+        assert!(Cli::try_parse_from(["gatr", "--completions", "bash", "--man"]).is_err());
+
+        let with_subcmd = Cli::try_parse_from(["gatr", "--completions", "bash", "status"]).unwrap();
+        assert!(with_subcmd.validate().is_err());
+
+        let man_with_subcmd = Cli::try_parse_from(["gatr", "--man", "status"]).unwrap();
+        assert!(man_with_subcmd.validate().is_err());
+    }
+}
