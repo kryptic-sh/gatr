@@ -27,10 +27,14 @@ running the gate on Linux, macOS and Windows from the first push.
   ubuntu/macos/windows). Release jobs arrive in phase 06.
 - `docs/plan/` and `docs/backlog.md` (this design).
 
-## Command surface (same as `agent-lock`)
+## Command surface
+
+Same command names and exit statuses as `agent-lock`, so the migration is a
+rename, but no compatibility with the bash tool is kept beyond that: where its
+limitations shaped an option, the option goes.
 
 ```
-gatr job  [--what TEXT] [--expires MIN] [--] COMMAND...
+gatr job  [--what TEXT] [--] COMMAND...
 gatr perf [--what TEXT] [--expires MIN] [--drain MIN] [--] COMMAND...
 gatr perf-acquire [--what TEXT] [--expires MIN] [--drain MIN]   (prints the id)
 gatr perf-extend ID [--expires MIN]

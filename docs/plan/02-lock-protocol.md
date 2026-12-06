@@ -36,9 +36,9 @@ Clean break: nothing reads or writes `~/.cache/agent-locks`.
 - `mode` — low compute mode (phase 04).
 
 Records are JSON (`serde`, `serde_json`): id, agent, session, host, repo, cwd,
-what, command (argv, shown shell-quoted), pid, started, expires, and for perf
-the drain deadline. Times are stored as Unix seconds and shown as UTC ISO 8601
-(no time-zone dependency; see backlog).
+what, command (argv, shown shell-quoted), pid, started, and for perf the expiry
+and the drain deadline. Times are stored as Unix seconds and shown as UTC ISO
+8601 (no time-zone dependency; see backlog).
 
 ## Protocol
 
@@ -77,9 +77,9 @@ The kernel frees the lock of a dead holder, so expiry exists only for a holder
 that is alive but stuck: a hung benchmark, a SIGSTOPped measurer, a
 `perf-acquire` whose caller forgot to release.
 
-- **Jobs have no expiry.** A live job is never dropped, however long it runs (as
-  in bash); `--expires` on `job` is accepted for compatibility and recorded for
-  `status` only. Decision for the user; see backlog.
+- **Jobs have no expiry, and `job` takes no `--expires`.** A dead job's lock is
+  freed by the kernel and a live job is never dropped, however long it runs, so
+  there is nothing for an expiry to do.
 - **A measurement blocks jobs only until a deadline:** `drain_until` while
   draining, `expires` after, plus `STALE_MARGIN_MIN`. A job that finds `gate`
   held exclusive reads `perf.json`; past that deadline it registers anyway
@@ -87,9 +87,9 @@ that is alive but stuck: a hung benchmark, a SIGSTOPped measurer, a
   fixes the bash backlog item "a live holder that stops mid-drain is never
   freed": builds are never blocked forever, even by a stopped holder.
 - **A lapsed measurement is told:** when it releases, `perf-extend`s or finishes
-  draining past its deadline, it exits 3 (`LOST`), as bash does when its lock
-  was taken. A second measurement still waits on `gate` until the lapsed holder
-  actually exits: two measurements are never told they are alone.
+  draining past its deadline, it exits 3 (`LOST`), the same signal bash gave
+  when its lock was taken. A second measurement still waits on `gate` until the
+  lapsed holder actually exits: two measurements are never told they are alone.
 
 ## perf-acquire
 
@@ -159,6 +159,6 @@ Each new check is shown to fail first (break the guard, see it go red, restore).
 
 ## Done when
 
-The ported suite is green on ubuntu, macos and windows in CI, and `gatr status`
-reads at least as well as `agent-lock status` (same `mode:`, `perf:`, `jobs:`
-lines).
+The ported suite is green on ubuntu, macos and windows in CI. `gatr status`
+prints `mode:`, `perf:` and `jobs:` sections for people, and
+`gatr status --json` prints the same as one JSON object for agents and scripts.

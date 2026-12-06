@@ -4,7 +4,7 @@ Status: **planned**. The spec is the bash tool's `agent-lock mode` (being
 finished in the dotfiles session; any change it sends is folded in here before
 the phase starts).
 
-## Behaviour (same as bash)
+## Behaviour
 
 - `gatr mode` prints `normal` or `low-compute`; `gatr mode low-compute` (alias
   `gaming`) turns it on, `gatr mode normal` off. State is the file `mode` in
@@ -59,7 +59,14 @@ exit 5, waiting measurement gives up).
 Mode cases green on all three OSes, with the macOS and Windows spikes' results
 recorded.
 
-## Not in this phase
+## Running jobs follow the mode (bash could not)
 
-Re-pinning jobs that were already running when the mode turned on (bash cannot
-do it; gatr could, through the entry's pid / job object): backlog.
+Turning the mode on re-applies the limits to every job already running: on Linux
+each process in the job's tree (found from the recorded pid through
+`/proc/<pid>/task/*/children`, every thread by tid) gets the affinity, nice 19
+and the I/O priority; on macOS each process in the tree gets nice 19 and
+`PRIO_DARWIN_BG`; on Windows the job object's limits are changed in place.
+Turning it off widens affinity back and, on Windows, restores the priority
+class. On Unix an unprivileged process cannot lower its niceness again, so jobs
+already running stay at nice 19 until they end; `gatr mode normal` says so. The
+parallelism variables of a running process cannot change; that is said too.

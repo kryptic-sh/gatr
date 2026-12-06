@@ -10,11 +10,13 @@ the host binary into `pkgext/`), `publish-github-release`, `publish-crates`,
 (`kryptic-sh/gatr`), `alpine`, `tag-release-status`, `ci-result`, with
 `pkg/{aur,homebrew,scoop,alpine}/*.in` templates copied from hudr and renamed.
 
-Also: a project page on kryptic-sh.github.io (`/projects/gatr/`) and the tap and
-bucket listings, the way hudr is listed there.
+Also (approved by the user): a project page in the `kryptic-sh.github.io` repo
+(`/projects/gatr/`, same format as hudr's), committed and pushed there when
+`v0.1.0` ships, plus the tap and bucket listings the way hudr is listed.
 
-Repository secrets the release jobs need (AUR key, tap/bucket tokens, crates.io
-token) are set by the user; the phase lists them by name.
+The release jobs' secrets (`AUR_SSH_KEY`, `BREW_SSH_KEY`, `SCOOP_SSH_KEY`,
+`CARGO_REGISTRY_TOKEN`) are kryptic-sh organization secrets visible to every
+repo, so gatr needs none of its own.
 
 Release with BCTP at `0.1.0`, then confirm each channel published (release page,
 crates.io, AUR, tap, bucket).
