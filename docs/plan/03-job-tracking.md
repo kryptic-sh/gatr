@@ -19,6 +19,11 @@ cargo, test binaries), keeps the entry alive. The lock is released when the last
 of them exits. Daemons that close inherited descriptors (sccache server, gradle
 daemon) drop out, which is wanted: they are not the job.
 
+Trap from phase 02: `Job`'s drop explicitly unlocks the entry lock (needed on
+Windows, which frees a closed handle's lock late). Once the descriptor is shared
+with the command, that unlock would free the entry for every grandchild still
+holding it, so on Unix the drop must only close its copy, never unlock.
+
 The fd number is passed in `GATR_JOB_FD` so a nested `gatr job` recognises its
 ancestor even after the wrapper died. Signal forwarding goes to the child's
 process group when the command was started in one.

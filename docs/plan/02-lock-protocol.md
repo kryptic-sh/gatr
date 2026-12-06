@@ -123,7 +123,7 @@ harness), else `$USER`/`$USERNAME`. session: `GATR_SESSION`, else
 URL's `owner/name` read from `.git/config` (worktrees and `gitdir:` files
 followed, as the bash tool does, without spawning git), else the top-level
 directory name, else the cwd's name. host: `rustix::system::uname` /
-`GetComputerNameExW`, display only.
+`%COMPUTERNAME%` (no FFI needed for a display-only field).
 
 ## Modules
 
