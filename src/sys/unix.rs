@@ -1,10 +1,15 @@
-//! Unix: `setsid` for the holder, `sigaction` handlers while a command runs.
+//! Unix: `setsid` for the holder, `sigaction` handlers while a command runs,
+//! and the inherited copy of a job's entry lock.
 //!
 //! Verified on Linux; macOS only by CI.
 
+use std::fs::{self, File};
 use std::io;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::raw::c_int;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -181,6 +186,38 @@ impl Drop for SignalGuard {
         }
         CHILD.store(0, Ordering::SeqCst);
     }
+}
+
+/// A copy of `file`'s descriptor that a command spawned while it exists
+/// inherits (`dup` never sets `FD_CLOEXEC` on the copy). It shares `file`'s
+/// open file description, and so the `flock` held on it.
+///
+/// Every process spawned while it is open inherits it. `gatr job` starts no
+/// other thread, and spawns only the job's command in that time.
+pub fn inheritable_dup(file: &File) -> io::Result<OwnedFd> {
+    rustix::io::dup(file).map_err(io::Error::from)
+}
+
+/// Whether descriptor `fd` of this process is open on the file at `path`
+/// (same device and inode). Asked before this process opens anything that
+/// could take a closed `fd`'s number.
+pub fn fd_is_file(fd: c_int, path: &Path) -> io::Result<bool> {
+    // SAFETY: F_DUPFD_CLOEXEC only reads `fd`, whatever number it is (one not
+    // open here fails with EBADF), and returns a new descriptor or -1.
+    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if copy < 0 {
+        let err = io::Error::last_os_error();
+        return if err.raw_os_error() == Some(libc::EBADF) {
+            Ok(false)
+        } else {
+            Err(err)
+        };
+    }
+    // SAFETY: `copy` is a descriptor just created for this process and owned
+    // by nothing else.
+    let copy = File::from(unsafe { OwnedFd::from_raw_fd(copy) });
+    let (held, entry) = (copy.metadata()?, fs::metadata(path)?);
+    Ok(held.dev() == entry.dev() && held.ino() == entry.ino())
 }
 
 /// Leave the caller's session and process group, so that the terminal's

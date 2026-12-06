@@ -25,17 +25,15 @@ fn command(argv: &[OsString]) -> Command {
     cmd
 }
 
-/// Run `argv` with `var` set to `id` in its environment, in this process's
-/// process group, and return its exit status (128+N for signal N on Unix).
+/// Run `argv` in this process's process group, with `prepare` setting up its
+/// [`Command`] first, and return its exit status (128+N for signal N on
+/// Unix). What `prepare` returns is kept until the command has been spawned,
+/// then dropped: a descriptor it is to inherit, say.
 ///
 /// While it runs, the terminal's interrupt does not end `gatr` and a
 /// termination request is passed on to the command (see [`sys::SignalGuard`]),
-/// so `gatr` always outlives the command and cleans up after it.
-///
-/// The caller keeps holding its locks for the whole run: in phase 02 the
-/// `gatr` process is what holds a job's entry, so a SIGKILLed `gatr` frees it
-/// while the command runs on.
-pub fn run(argv: &[OsString], var: &str, id: &str) -> i32 {
+/// so `gatr` normally outlives the command and cleans up after it.
+pub fn run<T>(argv: &[OsString], prepare: impl FnOnce(&mut Command) -> T) -> i32 {
     let guard = match sys::SignalGuard::install() {
         Ok(guard) => guard,
         Err(err) => {
@@ -44,8 +42,10 @@ pub fn run(argv: &[OsString], var: &str, id: &str) -> i32 {
         }
     };
     let mut cmd = command(argv);
-    cmd.env(var, id);
-    let mut child = match cmd.spawn() {
+    let kept = prepare(&mut cmd);
+    let spawned = cmd.spawn();
+    drop(kept);
+    let mut child = match spawned {
         Ok(child) => child,
         Err(err) => return spawn_failure(argv, &err),
     };

@@ -13,7 +13,10 @@ pub fn job(what: Option<String>, command: &[OsString]) -> Result<Status, Status>
     let paths = setup()?;
     // Already covered (a build script wrapping its own steps, or a job run by
     // a measurement): registering again would deadlock against a measurement
-    // waiting on the outer entry.
+    // waiting on the outer entry. Only a process that is part of the job is
+    // covered; one that left it (closed `GATR_JOB_FD`) registers, and if the
+    // outer job waits for it while a measurement drains, both wait until the
+    // measurement's `--drain` gives up.
     if inside_job(&paths).is_some() || inside_perf(&paths).is_some() {
         return Ok(run::run_direct(command));
     }
@@ -24,10 +27,12 @@ pub fn job(what: Option<String>, command: &[OsString]) -> Result<Status, Status>
         log!("cannot register the job: {err}");
         Status::from(exit::USAGE)
     })?;
-    // This process holds the entry lock for the command's whole run. Phase 03
-    // hands it to the command here, so that the entry outlives a killed
-    // wrapper for as long as the command runs.
-    let status = run::run(command, "GATR_JOB_ID", &id);
+    // The command keeps the entry alive too, so that it outlives this
+    // process if it is killed, for as long as the command runs.
+    let status = run::run(command, |cmd| {
+        cmd.env("GATR_JOB_ID", &id);
+        entry.share(cmd)
+    });
     drop(entry);
     Ok(status)
 }

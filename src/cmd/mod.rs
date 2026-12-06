@@ -53,9 +53,12 @@ fn setup() -> Result<Paths, Status> {
 }
 
 /// Refuse a measurement started inside a job: it would wait for that job to
-/// drain, which never happens while it waits.
+/// drain, which never happens while it waits. Any running job its
+/// `GATR_JOB_ID` names counts, not only one this process is part of: a
+/// script that closed `GATR_JOB_FD` still runs under that job, and would wait
+/// for it until `--drain` gives up.
 fn refuse_inside_job(paths: &Paths) -> Result<(), Status> {
-    match crate::gate::inside_job(paths) {
+    match crate::gate::named_job_running(paths) {
         Some(id) => {
             log!("a measurement inside job {id} would wait for that job forever");
             Err(exit::USAGE.into())

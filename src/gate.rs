@@ -1,10 +1,13 @@
 //! The lock protocol, on the kernel's advisory file locks (`flock` on Unix,
 //! `LockFileEx` on Windows), which are released when their holder exits
-//! however it exits. Liveness is "is the lock held", never "is the pid alive".
+//! however it exits. Liveness is "is the lock held", never "is the pid alive";
+//! on Windows a job's entry is also alive while its job object has processes.
 //!
 //! - **Job:** take `gate` shared → register an entry (`jobs/<id>.lock`,
 //!   locked exclusive before it becomes visible, then `jobs/<id>.json`) →
-//!   release `gate` → run the command → remove the entry.
+//!   release `gate` → run the command, which keeps the entry alive → remove
+//!   the entry once nothing of the job runs (or leave it for the next drain or
+//!   `clean`, when something the command started still does).
 //! - **Measurement:** take `gate` exclusive → write `perf.json` (draining) →
 //!   wait until every entry's lock can be taken (each one taken is a job that
 //!   ended: its files are removed) → restamp `perf.json` with its expiry →
@@ -24,7 +27,9 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
-use std::path::PathBuf;
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+use std::process::Command;
 use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
@@ -35,6 +40,7 @@ use crate::state::{
     self, Owner, Paths, PerfKind, PerfRecord, read_json, remove_if_exists, with_perf_mutex,
     write_json,
 };
+use crate::sys;
 use crate::time;
 
 /// Seconds between looks while waiting, unless `GATR_POLL` says otherwise.
@@ -126,12 +132,18 @@ fn retry_read<T>(mut read: impl FnMut() -> io::Result<Option<T>>) -> Option<T> {
     read().ok().flatten()
 }
 
-/// A job's registration: its entry lock (held exclusive by this process) and
-/// its description. Dropping it removes both, then releases the lock.
+/// A job's registration: its entry lock (held exclusive by this process, and
+/// on Unix by its command too: see [`Job::share`]) and its description.
+/// Dropping it lets go of this process's hold on the entry, then removes the
+/// entry if nothing of the job runs any more.
 pub struct Job {
-    lock: File,
-    lock_path: PathBuf,
-    json_path: PathBuf,
+    /// The entry lock; `Some` until the job is dropped.
+    lock: Option<File>,
+    paths: Paths,
+    id: String,
+    /// The job object its command runs in (Windows); see [`job_object_name`].
+    #[cfg(windows)]
+    job_object: Option<sys::JobObject>,
 }
 
 impl Job {
@@ -141,6 +153,9 @@ impl Job {
     /// only then renamed into place, so every `jobs/<id>.lock` anyone can see
     /// is locked by a live job or was left by one that ended: whoever can
     /// take its lock may remove it, with no grace period and no race.
+    ///
+    /// On Windows this process then joins the job's job object (see
+    /// [`sys::JobObject`]), whose name the description records.
     ///
     /// Called holding `gate` shared, or past a lapsed measurement: then the
     /// caller reads `perf.json` again once this returns, and backs off unless
@@ -166,27 +181,119 @@ impl Job {
             let _ = fs::remove_file(&tmp);
             return Err(err);
         }
+        #[cfg(windows)]
+        let job_object = join_job_object(&owner.id);
         let job = Job {
-            lock,
-            lock_path,
-            json_path: paths.job_json(&owner.id),
+            lock: Some(lock),
+            paths: paths.clone(),
+            id: owner.id.clone(),
+            #[cfg(windows)]
+            job_object,
         };
-        write_json(&job.json_path, owner)?;
+        let record = Owner {
+            #[cfg(windows)]
+            job_object: job.job_object.as_ref().map(|_| job_object_name(&owner.id)),
+            ..owner.clone()
+        };
+        write_json(&paths.job_json(&owner.id), &record)?;
         Ok(job)
     }
+
+    /// Prepare `cmd` to keep this entry alive for as long as it, or anything
+    /// it starts that keeps the copy, runs: a copy of the entry lock's
+    /// descriptor that it inherits, its number in `GATR_JOB_FD`. Keep the
+    /// returned descriptor until `cmd` has been spawned, then drop it.
+    ///
+    /// The copy shares the lock's open file description, which is what
+    /// `flock` locks belong to, so the lock stays held until the last process
+    /// holding the description exits or closes it. A copy that cannot be made
+    /// is logged, and the entry then ends with this process.
+    #[cfg(unix)]
+    pub fn share(&self, cmd: &mut Command) -> Option<OwnedFd> {
+        use std::os::fd::AsRawFd;
+        match self.lock.as_ref().map(sys::inheritable_dup)? {
+            Ok(fd) => {
+                cmd.env("GATR_JOB_FD", fd.as_raw_fd().to_string());
+                Some(fd)
+            }
+            Err(err) => {
+                log!(
+                    "cannot share the job's entry lock with its command ({err}): \
+                     the entry ends with this process, not with the command"
+                );
+                None
+            }
+        }
+    }
+
+    /// Nothing to prepare on Windows: a lock there belongs to the process
+    /// that took it alone, so the command keeps the entry alive through the
+    /// job object this process joined in [`register`](Self::register), whose
+    /// membership the command inherits.
+    #[cfg(windows)]
+    pub fn share(&self, _cmd: &mut Command) {}
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
-        // The description first: a description without its lock file is
-        // garbage, a lock file without a description reads as registering.
-        for path in [&self.json_path, &self.lock_path] {
-            if let Err(err) = remove_if_exists(path) {
-                log!("cannot remove {}: {err}", path.display());
+        #[cfg(windows)]
+        drop(self.job_object.take());
+        if let Some(lock) = self.lock.take() {
+            // On Unix the command shares this lock's open file description,
+            // and unlocking it would free the entry for every process of the
+            // job still running: only this copy is closed. On Windows the lock
+            // is this process's alone, and a closed handle's lock is freed
+            // late (see `state::unlock`), so it is unlocked first.
+            if cfg!(windows) {
+                state::unlock(&lock, &self.paths.job_lock(&self.id));
             }
+            drop(lock);
         }
-        state::unlock(&self.lock, &self.lock_path);
+        // Removed now if nothing of the job runs any more; otherwise by the
+        // first drain or `clean` after the rest of it has ended. On Windows
+        // this process is itself a member of the job object: when its name
+        // outlives the handle closed above (a process of the job holds one,
+        // or someone is looking), this process counts as running, and leaves
+        // its own entry for that drain or `clean`.
+        look(&self.paths, &self.id, true);
     }
+}
+
+/// The name of job `id`'s job object, in the session's namespace.
+#[cfg(windows)]
+fn job_object_name(id: &str) -> String {
+    format!(r"Local\gatr-job-{id}")
+}
+
+/// Create job `id`'s job object and join it. A failure is logged, and the job
+/// runs without one: its entry then ends with this process.
+#[cfg(windows)]
+fn join_job_object(id: &str) -> Option<sys::JobObject> {
+    let name = job_object_name(id);
+    sys::JobObject::create_and_join(&name)
+        .inspect_err(|err| {
+            log!(
+                "cannot run the job in job object {name} ({err}): \
+                 its entry ends with this process, not with the command"
+            );
+        })
+        .ok()
+}
+
+/// Whether entry `id` lives on past its lock being free: on Windows, while
+/// its job object can be opened and still has processes. Its name lasts while
+/// a handle to it is open, and those are held by the job's own processes (and
+/// for an instant by whoever looks), so it goes once they are gone. On Unix
+/// the command shares the lock itself, so a free lock is the whole answer.
+#[cfg(windows)]
+fn outlives_lock(id: &str) -> io::Result<bool> {
+    sys::job_object_running(&job_object_name(id))
+}
+
+/// See the Windows version: on Unix a free lock is the whole answer.
+#[cfg(unix)]
+fn outlives_lock(_id: &str) -> io::Result<bool> {
+    Ok(false)
 }
 
 /// What looking at one `jobs/<id>.lock` found.
@@ -240,51 +347,10 @@ pub fn scan_jobs(paths: &Paths, remove_ended: bool) -> io::Result<Vec<JobView>> 
             jsons.insert(id.to_owned());
         }
     }
-    let mut views = Vec::new();
-    for id in &locks {
-        let lock_path = paths.job_lock(id);
-        let json_path = paths.job_json(id);
-        let file = match OpenOptions::new().read(true).open(&lock_path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                log!("cannot open {}: {err}", lock_path.display());
-                views.push(JobView {
-                    id: id.clone(),
-                    state: JobState::Unknown,
-                    owner: None,
-                });
-                continue;
-            }
-        };
-        let state = match lock_held_elsewhere(&file) {
-            Ok(true) => JobState::Running,
-            Ok(false) => JobState::Ended,
-            Err(err) => {
-                log!("cannot try the lock of {}: {err}", lock_path.display());
-                JobState::Unknown
-            }
-        };
-        // A damaged description shows as registering rather than being
-        // logged on every look of a drain.
-        let owner = read_json::<Owner>(&json_path).ok().flatten();
-        if state == JobState::Ended && remove_ended {
-            // Still holding its lock, so no one else is removing it under us.
-            for path in [&json_path, &lock_path] {
-                if let Err(err) = remove_if_exists(path) {
-                    log!("cannot remove {}: {err}", path.display());
-                }
-            }
-        }
-        if state == JobState::Ended {
-            state::unlock(&file, &lock_path);
-        }
-        views.push(JobView {
-            id: id.clone(),
-            state,
-            owner,
-        });
-    }
+    let views = locks
+        .iter()
+        .filter_map(|id| look(paths, id, remove_ended))
+        .collect();
     if remove_ended {
         // Looked at again, as a listing can miss a file created while it ran.
         // A description is written after its lock file and removed before
@@ -301,23 +367,105 @@ pub fn scan_jobs(paths: &Paths, remove_ended: bool) -> io::Result<Vec<JobView>> 
     Ok(views)
 }
 
-/// Whether `GATR_JOB_ID` names a job that is running: then this process runs
-/// inside it.
-pub fn inside_job(paths: &Paths) -> Option<String> {
-    let id = state::env_nonempty("GATR_JOB_ID")?.into_string().ok()?;
-    if !state::valid_id(&id) {
-        return None;
+/// Look at entry `id`: `None` if its lock file is gone. With `remove_ended`,
+/// its files are removed if its job ended.
+fn look(paths: &Paths, id: &str, remove_ended: bool) -> Option<JobView> {
+    let lock_path = paths.job_lock(id);
+    let json_path = paths.job_json(id);
+    let view = |state| JobView {
+        id: id.to_owned(),
+        state,
+        // A damaged description shows as registering rather than being
+        // logged on every look of a drain.
+        owner: read_json::<Owner>(&json_path).ok().flatten(),
+    };
+    let file = match OpenOptions::new().read(true).open(&lock_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            log!("cannot open {}: {err}", lock_path.display());
+            return Some(view(JobState::Unknown));
+        }
+    };
+    // Whether this look took the lock: then it holds it until it lets go.
+    let (state, taken) = match lock_held_elsewhere(&file) {
+        Ok(true) => (JobState::Running, false),
+        Ok(false) => match outlives_lock(id) {
+            Ok(true) => (JobState::Running, true),
+            Ok(false) => (JobState::Ended, true),
+            Err(err) => {
+                log!("cannot tell whether job {id} still runs: {err}");
+                (JobState::Unknown, true)
+            }
+        },
+        Err(err) => {
+            log!("cannot try the lock of {}: {err}", lock_path.display());
+            (JobState::Unknown, false)
+        }
+    };
+    let view = view(state);
+    if state == JobState::Ended && remove_ended {
+        // Still holding its lock, so no one else is removing it under us.
+        for path in [&json_path, &lock_path] {
+            if let Err(err) = remove_if_exists(path) {
+                log!("cannot remove {}: {err}", path.display());
+            }
+        }
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .open(paths.job_lock(&id))
-        .ok()?;
-    let path = paths.job_lock(&id);
-    let held = lock_held_elsewhere(&file).ok()?;
+    if taken {
+        state::unlock(&file, &lock_path);
+    }
+    Some(view)
+}
+
+/// Whether this process runs inside the job `GATR_JOB_ID` names: it must be
+/// part of that job, not merely carry its id (a daemon that left the job keeps
+/// its environment). On Unix that means holding the entry lock's descriptor
+/// the job's command inherited, numbered in `GATR_JOB_FD`, while its lock is
+/// held; on Windows, running in the job's job object. Either still holds after
+/// the job's `gatr` died, while its command runs.
+pub fn inside_job(paths: &Paths) -> Option<String> {
+    let id = env_job_id()?;
+    member_of_job(paths, &id).ok()?.then_some(id)
+}
+
+/// Whether `GATR_JOB_ID` names a job that is running, whether or not this
+/// process is part of it.
+pub fn named_job_running(paths: &Paths) -> Option<String> {
+    let id = env_job_id()?;
+    (look(paths, &id, false)?.state == JobState::Running).then_some(id)
+}
+
+/// `GATR_JOB_ID`, if it is an id `gatr` makes.
+fn env_job_id() -> Option<String> {
+    let id = state::env_nonempty("GATR_JOB_ID")?.into_string().ok()?;
+    state::valid_id(&id).then_some(id)
+}
+
+/// Whether this process holds job `id`'s inherited entry lock, still locked.
+#[cfg(unix)]
+fn member_of_job(paths: &Paths, id: &str) -> io::Result<bool> {
+    let path = paths.job_lock(id);
+    let fd = state::env_nonempty("GATR_JOB_FD")
+        .and_then(|fd| fd.to_str()?.parse().ok())
+        .ok_or_else(|| io::Error::other("GATR_JOB_FD names no descriptor"))?;
+    // Before opening the entry: that could take a closed descriptor's number.
+    if !sys::fd_is_file(fd, &path)? {
+        return Ok(false);
+    }
+    let file = OpenOptions::new().read(true).open(&path)?;
+    let held = lock_held_elsewhere(&file)?;
     if !held {
         state::unlock(&file, &path);
     }
-    held.then_some(id)
+    Ok(held)
+}
+
+/// Whether this process runs in job `id`'s job object. A job that runs without
+/// one (its `gatr` could not make it) has no members.
+#[cfg(windows)]
+fn member_of_job(_paths: &Paths, id: &str) -> io::Result<bool> {
+    sys::in_job_object(&job_object_name(id))
 }
 
 /// Whether `GATR_PERF_ID` names the measurement holding the lock: then this

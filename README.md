@@ -50,19 +50,42 @@ Options stop at `--` or at the first word that is not an option, so
   and exits 2; the holder lets go when it next looks.
 - **`status`** shows the mode, who holds the measurement lock, and the running
   jobs; `--json` prints the same as one JSON object.
-- **`clean`** removes what processes that died left behind. Nothing else ever
-  needs it: the kernel frees a dead process's locks at once.
+- **`clean`** removes what processes that ended left behind. Nothing else ever
+  needs it: the kernel frees a dead process's locks at once, and the next
+  measurement removes what it finds ended.
 
 Locks are the operating system's own file locks, which the kernel releases when
-their holder exits, however it exits: a killed job or measurement never holds
-anyone up, and a running one is never mistaken for a dead one. A measurement
-still held 30 minutes past its expiry (or past the end of its drain) is taken to
-be stuck: jobs stop waiting for it, and it exits 3 when it notices. A second
-measurement still waits until the first one has exited.
+their holder exits, however it exits: a killed measurement never holds anyone
+up, and a running job is never mistaken for a dead one. A measurement still held
+30 minutes past its expiry (or past the end of its drain) is taken to be stuck:
+jobs stop waiting for it, and it exits 3 when it notices. A second measurement
+still waits until the first one has exited.
 
-Inside a job (`GATR_JOB_ID` set by `gatr job`) or a measurement
-(`GATR_PERF_ID`), `gatr job` runs its command directly, and `perf` or
-`perf-acquire` inside a job is refused: it would wait for that job forever.
+A job stays registered for as long as its command runs, even when `gatr` itself
+is killed. On Unix the command inherits the entry's lock, as a descriptor whose
+number is in `GATR_JOB_FD`, and so does everything it starts that keeps
+inherited descriptors (rustc under cargo, test binaries): the entry lives until
+the last of them exits. On Windows `gatr` and its command run in a job object
+(`Local\gatr-job-<id>`, named in the entry), and the entry lives while a process
+of the job holding its inherited handle runs. On Unix a daemon that closes
+inherited descriptors drops out of the job, as does what a script starts after
+closing `GATR_JOB_FD` (`eval "exec ${GATR_JOB_FD}>&-"` in any POSIX shell).
+Close it only before starting something that outlives the command, such as a
+daemon: work the command waits for must keep it, since a `gatr job` started
+without it registers a job of its own, which waits for a measurement that is
+waiting for the outer job, until that measurement's `--drain` gives up. On
+Windows nothing can leave a job object: a daemon the job starts keeps the entry
+alive for as long as it holds the inherited handle (as a program started with
+inherited handles does), and there is no way to drop it out short of not
+starting it from the job.
+
+Inside a job or a measurement (`GATR_PERF_ID`), `gatr job` runs its command
+directly, and `perf` or `perf-acquire` inside a job is refused: it would wait
+for that job forever. Being inside a job means being part of it, not carrying
+its `GATR_JOB_ID`: on Unix the process holds the descriptor `GATR_JOB_FD` names,
+on Windows it runs in the job's job object. A process that has left the job
+registers a job of its own, though `perf` and `perf-acquire` are still refused
+while the job its `GATR_JOB_ID` names runs.
 
 `job` and `perf` keep their command in their own process group, so a terminal's
 Ctrl+C reaches both. While the command runs, gatr outlives SIGINT and SIGQUIT

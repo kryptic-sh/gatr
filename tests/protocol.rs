@@ -12,7 +12,7 @@
 //! | job_waits_for_perf                 | `job_waits_for_perf`                                  |
 //! | perf_waits_for_job                 | `perf_waits_for_job`                                  |
 //! | perf_excludes_perf                 | `perf_excludes_perf`                                  |
-//! | killed_job_is_cleaned              | `killed_job_frees_its_lock_at_once` (1)               |
+//! | killed_job_is_cleaned              | `killed_wrapper_leaves_the_job_to_its_command` (1)    |
 //! | host_is_display_only               | `liveness_is_the_lock_not_the_pid` (2)                |
 //! | live_job_past_expiry_is_kept       | `liveness_is_the_lock_not_the_pid` (2, 3)             |
 //! | pid_reuse_reads_dead               | `liveness_is_the_lock_not_the_pid` (2)                |
@@ -40,15 +40,18 @@
 //! | status_reads_well                  | `status_reads_well` (adds `--json`)                   |
 //! | mode_*, low_compute_*              | phase 04                                              |
 //!
-//! 1. A killed wrapper's lock is freed by the kernel: the next measurement
-//!    runs without waiting, and `clean` removes the files.
+//! 1. The entry of a killed `gatr job` is kept alive by its command: a
+//!    measurement waits until the command ends, then runs. Once nothing holds
+//!    it, the kernel frees it, and `clean` removes the files. A killed
+//!    measurement's lock is freed at once.
 //! 2. No pid liveness any more: an entry whose lock is held is kept whatever
 //!    its pid, host or age say, and one whose lock is free is removed.
 //! 3. Jobs have no expiry (`job --expires` is a usage error, in tests/cli.rs).
 //! 4. Expiry no longer lets anyone take a lock: a measurement past its
 //!    deadline is bypassed by jobs, and says LOST (exit 3) when it notices.
-//! 5. The unprintable stdout is a pipe whose reader has gone, on every OS,
-//!    rather than `/dev/full` or a closed descriptor.
+//! 5. The unprintable stdout is a pipe whose reader was closed before
+//!    `perf-acquire` started, on every OS, rather than `/dev/full` or a closed
+//!    descriptor.
 //! 6. SIGTERM is now passed on to the command, so the job ends at once
 //!    (status 143) instead of waiting for its command.
 //! 7. No `mkdir` mutex any more; the one mutex left (`perf.lock`) is a kernel
@@ -61,7 +64,14 @@
 //! `perf_release_waits_for_the_holder`, `lapsed_holder_lets_go`,
 //! `perf_release_of_a_perf_is_refused`,
 //! `perf_acquire_passes_options_that_look_like_options`,
-//! `env_ids_are_honoured_only_when_live`, `missing_command_exits_127`.
+//! `env_ids_are_honoured_only_when_live`, `missing_command_exits_127`,
+//! `a_lock_outlives_its_taker_only_on_unix`,
+//! `a_grandchild_keeps_the_job_while_it_holds_the_entry`,
+//! `a_grandchild_that_closed_the_entry_does_not_keep_the_job` (Unix),
+//! `nested_job_in_a_job_whose_wrapper_died`,
+//! `carrying_a_job_id_is_not_being_in_the_job`,
+//! `a_nested_job_after_closing_the_entry_registers` (Unix),
+//! `perf_after_closing_the_entry_is_still_refused` (Unix).
 
 use std::cell::RefCell;
 use std::env;
@@ -99,6 +109,9 @@ const HELPER_ARGS: [&str; 4] = ["helper", "--exact", "--nocapture", "--quiet"];
 /// - `count`: write to `M/NAME.count` how many jobs are registered.
 /// - `nested`: `gate`, then run `gatr job -- <count NAME>`.
 /// - `env`: write `GATR_JOB_ID` and `GATR_PERF_ID` to `M/NAME.env`.
+/// - `spawn`: start `gate NAME-child`, and exit without waiting for it.
+/// - `locker`: start `gate NAME-child` with `M/NAME.lock` as its standard
+///   input, lock that file, then `gate`.
 #[test]
 fn helper() {
     let Some(role) = env::var_os(ROLE) else {
@@ -132,9 +145,72 @@ fn helper() {
             fs::write(m.join(format!("{name}.env")), text).unwrap();
             0
         }
+        Some("spawn") => {
+            leave_running(gate_child(&name));
+            0
+        }
+        Some("locker") => {
+            let file = lock_file(&m.join(format!("{name}.lock")));
+            // The child gets a copy of the handle, which this process closes
+            // once it has spawned. Windows drops every lock a process holds
+            // through a file object when it closes any handle to it, so the
+            // lock is taken only after that close.
+            let mut child = gate_child(&name)
+                .stdin(file.try_clone().unwrap())
+                .spawn()
+                .unwrap();
+            file.lock().unwrap();
+            let code = gate(&m, &name);
+            child.wait().unwrap();
+            code
+        }
         other => panic!("unknown helper role {other:?}"),
     };
     std::process::exit(code);
+}
+
+/// This test binary as `gate NAME-child`, inheriting the rest of the
+/// environment.
+fn gate_child(name: &str) -> Command {
+    let mut cmd = Command::new(env::current_exe().unwrap());
+    cmd.args(HELPER_ARGS)
+        .env(ROLE, "gate")
+        .env(NAME, format!("{name}-child"));
+    cmd
+}
+
+/// Start `cmd` and leave it running when this helper exits next.
+#[expect(
+    clippy::zombie_processes,
+    reason = "the helper exits at once, and its child is meant to outlive it"
+)]
+fn leave_running(mut cmd: Command) {
+    cmd.spawn().unwrap();
+}
+
+/// Open (creating if missing) a file to lock.
+fn lock_file(path: &Path) -> File {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .unwrap()
+}
+
+/// Whether another holder has `path` locked. A lock this takes to find out is
+/// let go explicitly, as Windows frees a closed handle's lock only late.
+fn lock_held(path: &Path) -> bool {
+    let file = File::open(path).unwrap();
+    match file.try_lock() {
+        Ok(()) => {
+            file.unlock().unwrap();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(err)) => panic!("cannot try {}: {err}", path.display()),
+    }
 }
 
 fn gate(m: &Path, name: &str) -> i32 {
@@ -372,7 +448,15 @@ impl Env {
 
     /// Whether no measurement holds `gate`, asked as a job would.
     fn gate_free(&self) -> bool {
-        File::open(self.state.join("gate")).map_or(true, |f| f.try_lock_shared().is_ok())
+        File::open(self.state.join("gate")).map_or(true, |f| {
+            let free = f.try_lock_shared().is_ok();
+            if free {
+                // Explicitly: Windows frees a closed handle's lock only late,
+                // and a measurement must not wait for this look.
+                f.unlock().unwrap();
+            }
+            free
+        })
     }
 
     fn perf_json(&self) -> Option<Value> {
@@ -602,19 +686,51 @@ fn perf_excludes_perf() {
     assert_eq!(e.wait(b), 0);
 }
 
+/// How many job entries `status --json` calls running.
+fn running_jobs(e: &Env) -> usize {
+    e.status_json()["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|j| j["state"] == "running")
+        .count()
+}
+
 #[test]
-fn killed_job_frees_its_lock_at_once() {
+fn killed_wrapper_leaves_the_job_to_its_command() {
     let e = Env::new();
     let j = e.bg_gate(&["job", "--"], "j");
     e.wait_until("the job is running", || e.started("j"));
     e.kill(j);
+    assert_eq!(
+        running_jobs(&e),
+        1,
+        "the job of a killed wrapper whose command runs on is not running"
+    );
+    e.release("pr");
+    let p = e.spawn("p", e.gatr_helper(&["perf", "--"], "gate", "pr"));
+    e.wait_until("the measurement says it waits for the command", || {
+        e.logged("p", "waiting for 1 running job")
+    });
+    e.stays_false(
+        "the measurement ran while a killed wrapper's command ran",
+        || e.started("pr"),
+    );
     e.release("j");
+    assert_eq!(e.wait(p), 0, "{}", e.log("p"));
+    assert!(e.started("pr"), "the measurement did not run");
     assert_eq!(
         e.jobs_count(),
-        1,
-        "the killed job's files are not there to clean"
+        0,
+        "the measurement did not remove the ended job's files"
     );
-    e.freed("the killed job's entry lock is free", || {
+
+    // Its command ended too: the entry is free, and `clean` removes it.
+    let k = e.bg_gate(&["job", "--"], "k");
+    e.wait_until("the second job is running", || e.started("k"));
+    e.kill(k);
+    e.release("k");
+    e.wait_until("the killed job's command ends and frees the entry", || {
         e.stale_jobs() == 1
     });
     assert_eq!(e.run_gatr("clean", &["clean"]), 0, "{}", e.log("clean"));
@@ -624,27 +740,102 @@ fn killed_job_frees_its_lock_at_once() {
         "{}",
         e.log("clean")
     );
+}
 
-    let k = e.bg_gate(&["job", "--"], "k");
-    e.wait_until("the second job is running", || e.started("k"));
-    e.kill(k);
-    e.release("k");
-    e.freed("the second killed job's entry lock is free", || {
-        e.stale_jobs() == 1
+/// The spike phase 03 starts from: on Unix a `flock` belongs to the open file
+/// description, so a child holding it keeps the lock after the process that
+/// took it dies; on Windows a `LockFileEx` lock belongs to the process that
+/// took it, and goes with it, whoever else holds a handle (which is why a job
+/// there runs in a job object instead).
+#[test]
+fn a_lock_outlives_its_taker_only_on_unix() {
+    let e = Env::new();
+    let path = e.m.join("l.lock");
+    let mut cmd = Command::new(env::current_exe().unwrap());
+    cmd.args(HELPER_ARGS)
+        .env(ROLE, "locker")
+        .env(NAME, "l")
+        .env(DIR, &e.m)
+        .stdin(Stdio::null());
+    let l = e.spawn("l", cmd);
+    e.wait_until("the locker and its child run", || {
+        e.started("l") && e.started("l-child")
     });
+    assert!(lock_held(&path), "the locker does not hold its lock");
+    e.kill(l);
+    if cfg!(unix) {
+        assert!(
+            lock_held(&path),
+            "flock: the lock went with its taker though a child holds its description"
+        );
+        e.release("l-child");
+        e.wait_until("the lock is freed once the child exits", || {
+            !lock_held(&path)
+        });
+    } else {
+        e.wait_until(
+            "LockFileEx: the lock is freed when its taker dies, though a child holds an inherited handle",
+            || !lock_held(&path),
+        );
+        e.release("l-child");
+    }
+}
+
+#[test]
+fn a_grandchild_keeps_the_job_while_it_holds_the_entry() {
+    let e = Env::new();
+    let j = e.spawn("j", e.gatr_helper(&["job", "--"], "spawn", "s"));
+    assert_eq!(e.wait(j), 0, "{}", e.log("j"));
+    assert_eq!(
+        running_jobs(&e),
+        1,
+        "the job ended though a process it started still runs"
+    );
+    e.release("pr");
+    let p = e.spawn("p", e.gatr_helper(&["perf", "--"], "gate", "pr"));
+    e.wait_until("the measurement says it waits for the grandchild", || {
+        e.logged("p", "waiting for 1 running job")
+    });
+    e.stays_false("the measurement ran while the job's grandchild ran", || {
+        e.started("pr")
+    });
+    e.release("s-child");
+    assert_eq!(e.wait(p), 0, "{}", e.log("p"));
+    assert!(e.started("pr"), "the measurement did not run");
+    assert_eq!(e.jobs_count(), 0, "the ended job's files are left");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_grandchild_that_closed_the_entry_does_not_keep_the_job() {
+    let e = Env::new();
+    // The shell closes the descriptor `GATR_JOB_FD` names, then leaves the
+    // helper running in the background without it.
+    let script = format!(
+        r#"eval "exec ${{GATR_JOB_FD}}>&-"; "$0" {} &"#,
+        HELPER_ARGS.join(" ")
+    );
+    let mut cmd = e.gatr();
+    cmd.args(["job", "--", "sh", "-c", &script])
+        .arg(env::current_exe().unwrap())
+        .env(ROLE, "gate")
+        .env(NAME, "c");
+    assert_eq!(e.run("j", cmd), 0, "{}", e.log("j"));
+    e.wait_until("the grandchild runs", || e.started("c"));
+    assert_eq!(
+        e.jobs_count(),
+        0,
+        "a grandchild without the entry's descriptor kept the job"
+    );
     e.release("p");
     let p = e.bg_gate(&["perf", "--"], "p");
     assert_eq!(e.wait(p), 0, "{}", e.log("p"));
     assert!(
         !e.logged("p", "waiting for"),
-        "the measurement waited for a killed job: {}",
+        "the measurement waited for a process that left the job: {}",
         e.log("p")
     );
-    assert_eq!(
-        e.jobs_count(),
-        0,
-        "the measurement did not remove the killed job's files"
-    );
+    e.release("c");
 }
 
 #[test]
@@ -655,7 +846,7 @@ fn liveness_is_the_lock_not_the_pid() {
     e.wait_until("both jobs are running", || e.started("j") && e.started("k"));
     e.kill(k);
     e.release("k");
-    e.freed("the killed job's entry lock is free", || {
+    e.wait_until("the killed job's command ends and frees the entry", || {
         e.stale_jobs() == 1
     });
     // The live job looks dead in every way but its lock; the dead one looks
@@ -865,14 +1056,15 @@ fn drain_limit() {
 #[test]
 fn perf_acquire_unprinted_id() {
     let e = Env::new();
+    // A stdout whose reader is gone before it starts, so the id can never be
+    // printed (a reader dropped after the spawn could still take it).
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
     let mut cmd = e.gatr();
     cmd.arg("perf-acquire")
-        .stdout(Stdio::piped())
+        .stdout(writer)
         .stderr(File::create(e.log_path("a")).unwrap());
-    let mut child = cmd.spawn().unwrap();
-    // A stdout whose reader has gone: the id cannot be printed.
-    drop(child.stdout.take());
-    let status = code(child.wait().unwrap());
+    let status = code(cmd.status().unwrap());
     assert_eq!(status, i32::from(exit::USAGE), "{}", e.log("a"));
     assert!(
         e.logged("a", "cannot print the perf lock id"),
@@ -1142,6 +1334,93 @@ fn nested_job_in_job() {
 }
 
 #[test]
+fn nested_job_in_a_job_whose_wrapper_died() {
+    let e = Env::new();
+    let o = e.spawn(
+        "o",
+        e.gatr_helper(&["job", "--what", "outer", "--"], "nested", "o"),
+    );
+    e.wait_until("the outer job is running", || e.started("o"));
+    e.kill(o);
+    e.release("o");
+    let count = e.m.join("o.count");
+    e.wait_until("the nested job has counted", || {
+        fs::read_to_string(&count).is_ok_and(|c| !c.is_empty())
+    });
+    assert_eq!(
+        fs::read_to_string(&count).unwrap(),
+        "1",
+        "a job nested in one whose wrapper died registered"
+    );
+}
+
+#[test]
+fn carrying_a_job_id_is_not_being_in_the_job() {
+    let e = Env::new();
+    let j = e.bg_gate(&["job", "--what", "j", "--"], "j");
+    e.wait_until("the job is running", || e.started("j"));
+    let json: Value = serde_json::from_str(&fs::read_to_string(e.job_json("j")).unwrap()).unwrap();
+    let id = json["id"].as_str().unwrap().to_owned();
+    // Its id alone, then with a descriptor that is not its entry's (the
+    // standard input, ignored on Windows).
+    for fd in [None, Some("0")] {
+        let mut cmd = e.gatr_helper(&["job", "--"], "count", "n");
+        cmd.env("GATR_JOB_ID", &id);
+        if let Some(fd) = fd {
+            cmd.env("GATR_JOB_FD", fd);
+        }
+        assert_eq!(e.run("n", cmd), 0, "{}", e.log("n"));
+        let count = fs::read_to_string(e.m.join("n.count")).unwrap();
+        assert_eq!(
+            count, "2",
+            "a process outside job {id} (GATR_JOB_FD={fd:?}) ran as inside it"
+        );
+    }
+    e.release("j");
+    assert_eq!(e.wait(j), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_nested_job_after_closing_the_entry_registers() {
+    let e = Env::new();
+    // Inside the job, the shell closes the descriptor `GATR_JOB_FD` names,
+    // then runs a nested `gatr job`: it has left the job, so it registers.
+    let script = format!(
+        r#"eval "exec ${{GATR_JOB_FD}}>&-"; exec "$GATR_TEST_BIN" job -- "$0" {}"#,
+        HELPER_ARGS.join(" ")
+    );
+    let mut cmd = e.gatr();
+    cmd.args(["job", "--", "sh", "-c", &script])
+        .arg(env::current_exe().unwrap())
+        .env(ROLE, "count")
+        .env(NAME, "n");
+    assert_eq!(e.run("j", cmd), 0, "{}", e.log("j"));
+    let count = fs::read_to_string(e.m.join("n.count")).unwrap();
+    assert_eq!(
+        count, "2",
+        "a nested job that closed the entry's descriptor ran as inside it"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn perf_after_closing_the_entry_is_still_refused() {
+    let e = Env::new();
+    // Closing the descriptor leaves the job for `gatr job`, but a measurement
+    // run from it would still wait for the job that runs it.
+    let script = r#"eval "exec ${GATR_JOB_FD}>&-"; exec "$GATR_TEST_BIN" perf -- x"#;
+    let mut cmd = e.gatr();
+    cmd.args(["job", "--", "sh", "-c", script]);
+    assert_eq!(e.run("j", cmd), i32::from(exit::USAGE), "{}", e.log("j"));
+    assert!(
+        e.logged("j", "would wait for that job forever"),
+        "{}",
+        e.log("j")
+    );
+}
+
+#[test]
 fn nested_job_in_perf() {
     let e = Env::new();
     e.release("i");
@@ -1374,7 +1653,7 @@ fn status_counts_stale() {
     e.wait_until("both jobs are running", || e.started("j") && e.started("k"));
     e.kill(k);
     e.release("k");
-    e.freed("the killed job's entry lock is free", || {
+    e.wait_until("the killed job's command ends and frees the entry", || {
         e.stale_jobs() == 1
     });
     let status = e.status();

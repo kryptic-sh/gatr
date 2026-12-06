@@ -1,22 +1,37 @@
-//! Windows: a detached holder, and a console control handler while a command
-//! runs.
+//! Windows: a detached holder, a console control handler while a command
+//! runs, and the job objects that keep a job's entry alive.
 //!
 //! Not run locally: CI's windows runner is the only verification.
 
+use std::ffi::OsStr;
 use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, ExitStatus};
 
-use windows_sys::Win32::Foundation::{FALSE, HANDLE_FLAG_INHERIT, SetHandleInformation, TRUE};
+use windows_sys::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, FALSE, HANDLE, HANDLE_FLAG_INHERIT,
+    SetHandleInformation, SetLastError, TRUE,
+};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::Console::{
     CTRL_BREAK_EVENT, CTRL_C_EVENT, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
     STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
 };
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation, OpenJobObjectW,
+    QueryInformationJobObject,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
 
 // Process creation flags (winbase.h), fixed by the Win32 ABI.
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+// Job object access right (winnt.h), fixed by the Win32 ABI.
+const JOB_OBJECT_QUERY: u32 = 0x0004;
 
 /// Ctrl+C and Ctrl+Break reach every process on the console, the command too:
 /// gatr outlives them and reports the command's status. Close, logoff and
@@ -84,6 +99,125 @@ pub fn detach_command(cmd: &mut Command) {
             SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
         }
     }
+}
+
+/// `s` as a NUL-terminated UTF-16 string.
+fn wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain([0]).collect()
+}
+
+/// Take ownership of a handle a Win32 call returned, or of its error when it
+/// returned none.
+fn owned(raw: HANDLE) -> io::Result<OwnedHandle> {
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a handle just returned to this process, open, and
+    // owned by nothing else.
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+/// A named job object this process has joined, so that the command it spawns
+/// next, and everything that command starts, are members too: membership is
+/// inherited, and no member can leave. Joining before spawning, rather than
+/// assigning the command once it runs, leaves no moment in which the command
+/// could start a process outside the job.
+///
+/// Its handle is inheritable: a job object's name lasts only while a handle
+/// to it is open (the object manager's rule for named objects, which no test
+/// here observes directly), so the command, and whatever it starts with
+/// inherited handles (as `std` and most runtimes do), keep it findable by
+/// [`job_object_running`] after this process has died. It is created without
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: closing the handle ends nothing.
+pub struct JobObject {
+    _handle: OwnedHandle,
+}
+
+impl JobObject {
+    /// Create the job object `name` and add this process to it. A name that
+    /// is taken already is refused: the job object would not be this job's.
+    pub fn create_and_join(name: &str) -> io::Result<JobObject> {
+        let name = wide(name);
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: TRUE,
+        };
+        // SAFETY: SetLastError only sets this thread's last error. Cleared so
+        // that ERROR_ALREADY_EXISTS below can only come from this call. Both
+        // pointers are valid for CreateJobObjectW: `attributes` is a complete
+        // SECURITY_ATTRIBUTES, `name` is NUL-terminated.
+        let raw = unsafe {
+            SetLastError(0);
+            CreateJobObjectW(&attributes, name.as_ptr())
+        };
+        // Read before anything else can change the thread's last error.
+        let existed =
+            io::Error::last_os_error().raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32);
+        let handle = owned(raw)?;
+        if existed {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "another job object has that name",
+            ));
+        }
+        // SAFETY: `handle` is an open job object handle with all access, and
+        // GetCurrentProcess returns a pseudo-handle that needs no closing.
+        if unsafe { AssignProcessToJobObject(handle.as_raw_handle(), GetCurrentProcess()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(JobObject { _handle: handle })
+    }
+}
+
+/// The job object `name`, opened for queries, or `None` if there is none.
+fn open_job_object(name: &str) -> io::Result<Option<OwnedHandle>> {
+    let name = wide(name);
+    // SAFETY: `name` is NUL-terminated and outlives the call.
+    let raw = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, FALSE, name.as_ptr()) };
+    match owned(raw) {
+        Ok(handle) => Ok(Some(handle)),
+        Err(err) if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Whether the job object `name` exists and has processes running in it.
+pub fn job_object_running(name: &str) -> io::Result<bool> {
+    let Some(handle) = open_job_object(name)? else {
+        return Ok(false);
+    };
+    let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    // SAFETY: `handle` is open with JOB_OBJECT_QUERY; `info` is a writable
+    // buffer of exactly the size passed, of the type this class fills in.
+    let queried = unsafe {
+        QueryInformationJobObject(
+            handle.as_raw_handle(),
+            JobObjectBasicAccountingInformation,
+            (&raw mut info).cast(),
+            size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if queried == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.ActiveProcesses > 0)
+}
+
+/// Whether this process runs in the job object `name`.
+pub fn in_job_object(name: &str) -> io::Result<bool> {
+    let Some(handle) = open_job_object(name)? else {
+        return Ok(false);
+    };
+    let mut member: BOOL = FALSE;
+    // SAFETY: `handle` is open with JOB_OBJECT_QUERY, as IsProcessInJob
+    // requires; GetCurrentProcess returns a pseudo-handle that needs no
+    // closing; `member` is a writable BOOL.
+    if unsafe { IsProcessInJob(GetCurrentProcess(), handle.as_raw_handle(), &mut member) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(member != FALSE)
 }
 
 /// A command's exit code, all 32 bits of it.

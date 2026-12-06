@@ -20,10 +20,20 @@ and this project adheres to
   it runs. `mode` reports that it is not implemented in this build and exits 2.
 - The lock protocol on the operating system's file locks (`flock`,
   `LockFileEx`), released by the kernel when their holder exits however it
-  exits: a killed job or measurement frees the lock at once, and a running one
-  is never removed, whatever its pid or start time. State lives in `GATR_DIR`
-  (default `~/.cache/gatr`, or `$XDG_CACHE_HOME/gatr` on Unix) as JSON records;
-  nothing reads `~/.cache/agent-locks`.
+  exits: a killed measurement frees the lock at once, and a running job is never
+  removed, whatever its pid or start time. State lives in `GATR_DIR` (default
+  `~/.cache/gatr`, or `$XDG_CACHE_HOME/gatr` on Unix) as JSON records; nothing
+  reads `~/.cache/agent-locks`.
+- A job stays registered while its command runs, even when the `gatr job`
+  wrapper is killed (SIGKILL, `TerminateProcess`), so a measurement waits for
+  the command rather than the wrapper. On Unix the command inherits the entry's
+  lock descriptor, numbered in `GATR_JOB_FD`, and the entry lives until every
+  process holding it has exited or closed it; on Windows the job runs in a job
+  object (`Local\gatr-job-<id>`, recorded as `job_object` in the entry) and
+  lives while a process of the job holding its inherited handle runs. A
+  `gatr job` nested in it runs directly, after the wrapper died too, when it is
+  part of the job (on Unix it holds that descriptor, on Windows it runs in the
+  job object); one that only carries `GATR_JOB_ID` registers a job of its own.
 - A measurement held 30 minutes past its expiry, or past the end of its drain (a
   hung benchmark, a stopped process, a forgotten `perf-acquire`), stops holding
   jobs back: they go past it, and it exits 3 (`LOST`) when it notices. A second

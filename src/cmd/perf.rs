@@ -25,6 +25,8 @@ pub fn perf(opts: MeasureOpts, command: &[OsString]) -> Result<Status, Status> {
         opts.expires.unwrap_or(PERF_EXPIRES_MIN),
         &|| false,
     )?;
-    let status = run::run(command, "GATR_PERF_ID", &measurement.id);
+    let status = run::run(command, |cmd| {
+        cmd.env("GATR_PERF_ID", &measurement.id);
+    });
     Ok(measurement.finish(status))
 }

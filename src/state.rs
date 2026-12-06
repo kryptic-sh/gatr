@@ -232,6 +232,9 @@ pub struct Owner {
     pub pid: u32,
     /// Unix seconds.
     pub started: u64,
+    /// A job's job object (Windows), when it runs in one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_object: Option<String>,
 }
 
 impl Owner {
@@ -374,6 +377,7 @@ mod tests {
                 command: vec!["true".into()],
                 pid: 1,
                 started: 0,
+                job_object: None,
             },
             kind: PerfKind::Perf,
             draining,
