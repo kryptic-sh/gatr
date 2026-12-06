@@ -14,8 +14,7 @@ One line per phase in build order, linking to its phase file, with its status.
 Open decisions, declined alternatives and coverage notes live in the
 [backlog](../backlog.md).
 
-- 01 — [Crate scaffold, CLI surface, and CI checks](01-scaffold-cli-and-ci.md) —
-  planned
+- 01 — Crate scaffold, CLI surface, and CI checks — done
 - 02 — [Lock protocol on kernel locks](02-lock-protocol.md) — planned
 - 03 — [Job tracking: the real command, not the wrapper](03-job-tracking.md) —
   planned
