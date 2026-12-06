@@ -48,8 +48,9 @@ command inherits them and no `pre_exec` hook is needed.
   on Apple Silicon, throttled I/O). Whether `PRIO_DARWIN_BG` is inherited by
   children is unverified; if not, the fallback is `posix_spawnattr` QoS via
   `posix_spawn` instead of `std::process::Command`. Spike first.
-- **Windows:** the phase 03 Job Object gets `JOB_OBJECT_LIMIT_AFFINITY` (the 2
-  highest CPUs in the process's affinity mask, single processor group) and
+- **Windows:** the job object every Windows job runs in
+  (`sys::windows::JobObject`) gets `JOB_OBJECT_LIMIT_AFFINITY` (the 2 highest
+  CPUs in the process's affinity mask, single processor group) and
   `JOB_OBJECT_LIMIT_PRIORITY_CLASS` = `IDLE_PRIORITY_CLASS`; a CPU rate cap
   (`JobObjectCpuRateControlInformation`) is considered and left to the backlog
   unless affinity alone proves insufficient.
