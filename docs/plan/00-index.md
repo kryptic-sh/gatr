@@ -15,7 +15,7 @@ Open decisions, declined alternatives and coverage notes live in the
 [backlog](../backlog.md).
 
 - 01 — Crate scaffold, CLI surface, and CI checks — done
-- 02 — [Lock protocol on kernel locks](02-lock-protocol.md) — planned
+- 02 — Lock protocol on kernel locks — done
 - 03 — [Job tracking: the real command, not the wrapper](03-job-tracking.md) —
   planned
 - 04 — [Low compute mode per OS](04-low-compute-mode.md) — planned

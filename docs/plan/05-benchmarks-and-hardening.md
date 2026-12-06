@@ -36,6 +36,31 @@ backlog, Windows dev machine, 2026-12-04): `agent-lock job -- true` 0.43–0.46 
 - `GATR_DIR` on a network filesystem (NFS, SMB): advisory locks there are not
   reliable; detect where cheap (Linux `statfs` magic) and warn.
 
+## Close phase 02's two windows
+
+Both come from the instant between a measurement taking `gate` and writing
+`perf.json`:
+
+- A process carrying a dead measurement's `GATR_PERF_ID` (an orphan of a
+  SIGKILLed `gatr perf`) can run `gatr job` unregistered beside the new
+  measurement if it looks in that instant, because the stale `perf.json` still
+  names the dead id.
+- A measurement stopped in that instant holds jobs back with no deadline, as
+  there is no record to read one from (the same for a `perf.json` damaged while
+  its measurement runs).
+
+Fix both by tying the record to the gate holder: the holder keeps a
+per-measurement lock file (`perf/<id>.lock`) locked, `inside_perf` requires that
+lock to be held, and the deadline is readable without the record (written into
+the gate file itself before anything else). `clean` sweeps unlocked
+`perf/*.lock` files. Each fix gets a test that goes red without it.
+
+## Leak guard
+
+A CI job like hudr's `leak-guard`: run the whole suite with a sentinel home and
+fail if anything appeared outside the test directories or under the real
+`~/.cache/gatr`.
+
 ## Done when
 
 Benchmarks recorded, ASan job green, no `unsafe` outside `src/sys/`.

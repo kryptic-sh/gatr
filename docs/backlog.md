@@ -59,41 +59,18 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
 
 ## Coverage notes
 
-- **Phase 02 on macOS and Windows is verified by CI only.** Unverified there
-  until CI runs: renaming and removing a locked entry file on Windows (std opens
-  files with `FILE_SHARE_DELETE`, which this relies on), clearing inheritance of
-  `perf-acquire`'s standard handles so a caller reading its output to the end
-  does not wait for the holder (`sys::windows::detach_command`), the console
-  control handler (`SignalGuard`), which no test exercises: no test sends a
-  console Ctrl+C; and readers of `perf.json` while it is replaced by rename:
-  `gate::read_perf` retries a failed read a few times in case Windows refuses to
-  open a file in that instant, which is not observed, only not ruled out.
-  Whether a harness that runs commands in a Windows job object with
-  `KILL_ON_JOB_CLOSE` kills the detached `perf-acquire` holder when its command
-  ends is untested.
-- **`GATR_PERF_ID` can name a dead measurement in one window.** A measurement
-  killed outright leaves `perf.json` behind. If a new measurement takes `gate`
-  and a process carrying the dead one's `GATR_PERF_ID` (one of its orphaned
-  commands) runs `gatr job` before the new one has written its record, that job
-  counts itself inside the measurement and runs unregistered beside it. The
-  window is the few system calls between taking `gate` and writing the record.
-  Closing it needs state that ties the record to the current `gate` holder (a
-  per-measurement lock file the holder keeps locked, say), which `clean` would
-  then have to sweep too.
-- **A measurement stopped between taking `gate` and writing `perf.json` holds
-  jobs back with no deadline**: there is no record to read one from, so jobs
-  wait until it continues or dies. The window is a few system calls; the same
-  holds for a `perf.json` damaged while its measurement runs. Not fixed in phase
-  02: it needs a deadline readable without the record (the gate file's own
-  content, say); left for a decision on whether the window is worth it.
-
-- **No leak-guard CI check yet.** The integration tests point `HOME`,
-  `USERPROFILE`, `XDG_CACHE_HOME`, `LOCALAPPDATA` and `GATR_DIR` at a temporary
-  directory, but nothing checks that a test never writes to the real user's
-  state. Once phase 02 writes state, add a CI job like hudr's `leak-guard` (run
-  the suite with a sentinel home, then fail if anything appeared outside it or
-  under the real `~/.cache/gatr`).
-
+- **Phase 02 on macOS and Windows is verified by CI only** (the protocol suite
+  passed there at `687ca17`). Not exercised by any test: renaming and removing a
+  locked entry file on Windows (std opens files with `FILE_SHARE_DELETE`, which
+  this relies on), clearing inheritance of `perf-acquire`'s standard handles so
+  a caller reading its output to the end does not wait for the holder
+  (`sys::windows::detach_command`), the console control handler (`SignalGuard`),
+  which no test exercises: no test sends a console Ctrl+C; and readers of
+  `perf.json` while it is replaced by rename: `gate::read_perf` retries a failed
+  read a few times in case Windows refuses to open a file in that instant, which
+  is not observed, only not ruled out. Whether a harness that runs commands in a
+  Windows job object with `KILL_ON_JOB_CLOSE` kills the detached `perf-acquire`
+  holder when its command ends is untested.
 - How Claude Code, Codex and opencode kill a timed-out command (SIGTERM to the
   group? SIGKILL?) is untested; phase 03's inherited lock makes the answer
   matter less.
