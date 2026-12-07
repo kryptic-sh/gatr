@@ -80,8 +80,28 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
   MSYS does not convert, so they would need `cygpath -w` (and the binary is
   `gatr.exe` there).
 
+- **Dispatched tag runs publish unwatched** (inherited from hudr). In
+  `.github/workflows/ci.yml` the publish jobs (`publish-github-release` and the
+  jobs that need it: `publish-crates`, `aur-bin`, `brew-tap`, `scoop-bucket`,
+  `alpine`) gate on `startsWith(github.ref, 'refs/tags/v')` alone, not on the
+  event. From reading `ci.yml`, not observed: a `workflow_dispatch` run on a tag
+  ref would publish, as nothing else stops it. The `release` environment those
+  jobs use has no protection rules and no deployment branch policy (checked
+  through the API on 2026-12-07). `tag-release-status` also requires
+  `github.event_name == 'push'`, so nothing checks that dispatched run's release
+  jobs. Fix: gate publishing on `github.event_name == 'push'` too, or let
+  `tag-release-status` run for `workflow_dispatch` as well.
+- **`ci.yml` does not pass `prettier --check`** (inherited; hudr's fails the
+  same way). Formatting only; run `prettier --write .github/workflows/ci.yml` in
+  a change of its own.
+
 ## Coverage notes
 
+- **How quickly `status` lists a new job on Windows is not measured.** The bash
+  `agent-lock` took several seconds there before a new job showed. `gatr job`
+  registers its entry (`gate::enter_job`) before it spawns the command, so it
+  should be listed at once, but that is unverified on Windows. The dotfiles
+  agent rules are waiting on the answer.
 - **Phase 05's deadline in `gate` is the file's modification time**
   (`state::set_gate_deadline`, `state::gate_deadline`), not its content: on
   Windows `LockFileEx` locks are mandatory for reads and writes, and `std` locks
@@ -256,6 +276,20 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
   value (`GATR_JOB_HANDLE`) was considered and not done: no Windows shell can
   close an inherited handle by its value, so scripts could do nothing with it,
   and a program that closed it would still run in the job object.
+
+## Behaviour that surprised us
+
+- **The `x86_64-apple-darwin` build can be cancelled before it starts.** On CI
+  run 47783899053 (commit `88f12b0`, 2026-12-07), attempt 1's "Build
+  x86_64-apple-darwin" job (`build` matrix, runner `macos-latest`) sat queued
+  for about 15 minutes with no steps run, then was cancelled, which turned
+  `CI result` red. `gh run rerun <id> --failed` passed. Cause unverified;
+  GitHub's macOS runner capacity is the likely one. The same can stall a tag's
+  release run: rerun the failed jobs there too, never re-tag.
+- **A new AUR package is visible on the web before the RPC knows it.** After
+  `gatr-bin`'s first push, its page (`/packages/gatr-bin`) and cgit showed it at
+  once, while the RPC `info` endpoint returned no results for a while. Verify a
+  new AUR package by its page, not the RPC.
 
 ## Considered and declined
 
