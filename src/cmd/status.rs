@@ -7,10 +7,10 @@ use serde::Serialize;
 
 use super::{Status, paths};
 use crate::exit;
-use crate::gate::{JobState, gate_held, scan_jobs};
+use crate::gate::{JobState, gate_held, holder, scan_jobs};
 use crate::log::log;
 use crate::mode::{Mode, read_mode};
-use crate::state::{Owner, PerfRecord, read_json};
+use crate::state::{Owner, PerfRecord, sanitize};
 use crate::time;
 
 /// The measurement lock's state, as `--json` spells it.
@@ -19,9 +19,11 @@ use crate::time;
 enum PerfState {
     /// No measurement holds the lock.
     Free,
-    /// A measurement holds it and has not written its record yet, or its
-    /// record cannot be read.
+    /// A measurement holds it and has not written its record yet (a record
+    /// a killed measurement left is not its own).
     BeingTaken,
+    /// A measurement holds it, and its record cannot be read.
+    OwnerUnknown,
     /// Waiting for running jobs to finish; new jobs wait.
     Draining,
     /// Measuring; jobs wait.
@@ -74,21 +76,22 @@ pub fn status(json: bool) -> Result<Status, Status> {
     let held =
         gate_held(&paths).map_err(|e| fail(format!("cannot try {}", paths.gate.display()), e))?;
     let perf = if held {
-        let record = read_json::<PerfRecord>(&paths.perf).unwrap_or_else(|err| {
+        let holder = holder(&paths);
+        if let Some(err) = &holder.unreadable {
             log!("cannot read {}: {err}", paths.perf.display());
-            None
-        });
-        let state = match &record {
+        }
+        let state = match &holder.record {
+            _ if holder.lapsed(time::now()) => PerfState::Lapsed,
+            None if holder.unreadable.is_some() => PerfState::OwnerUnknown,
             None => PerfState::BeingTaken,
-            Some(r) if r.lapsed(time::now()) => PerfState::Lapsed,
             Some(r) if r.released => PerfState::Released,
             Some(r) if r.draining => PerfState::Draining,
             Some(_) => PerfState::Measuring,
         };
         PerfView {
             state,
-            deadline: record.as_ref().map(PerfRecord::deadline),
-            record,
+            deadline: Some(holder.deadline),
+            record: holder.record,
         }
     } else {
         PerfView {
@@ -134,15 +137,13 @@ pub fn status(json: bool) -> Result<Status, Status> {
 fn human(report: &Report) -> String {
     let mut s = format!("mode: {}\n", report.mode);
     let perf = &report.perf;
+    // Set whenever the lock is held.
+    let deadline = perf.deadline.map(time::iso8601).unwrap_or_default();
     match (&perf.record, perf.state) {
         (_, PerfState::Free) => s.push_str("perf: free\n"),
-        (None, _) => s.push_str("perf: being taken (no record yet)\n"),
         (Some(r), state) => {
             let tag = match state {
-                PerfState::Lapsed => format!(
-                    " [LAPSED: jobs go ahead since {}]",
-                    time::iso8601(r.deadline())
-                ),
+                PerfState::Lapsed => format!(" [LAPSED: jobs go ahead since {deadline}]"),
                 PerfState::Released => " [released: its holder is letting go]".to_owned(),
                 _ => String::new(),
             };
@@ -155,6 +156,15 @@ fn human(report: &Report) -> String {
             ));
             s.push_str(&format!("  $ {}\n", r.owner.command_line()));
         }
+        (None, PerfState::Lapsed) => s.push_str(&format!(
+            "perf: held, with no readable record [LAPSED: jobs go ahead since {deadline}]\n"
+        )),
+        (None, PerfState::OwnerUnknown) => s.push_str(&format!(
+            "perf: held, owner unknown (its record cannot be read); jobs go ahead after {deadline}\n"
+        )),
+        (None, _) => s.push_str(&format!(
+            "perf: being taken (no record yet); jobs go ahead after {deadline}\n"
+        )),
     }
     let stale = report
         .jobs
@@ -181,7 +191,7 @@ fn human(report: &Report) -> String {
                 ));
                 s.push_str(&format!("    $ {}\n", owner.command_line()));
             }
-            None => s.push_str(&format!("  - {} (registering){tag}\n", job.id)),
+            None => s.push_str(&format!("  - {} (registering){tag}\n", sanitize(&job.id))),
         }
     }
     s

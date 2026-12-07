@@ -72,6 +72,13 @@
 //! `carrying_a_job_id_is_not_being_in_the_job`,
 //! `a_nested_job_after_closing_the_entry_registers` (Unix),
 //! `perf_after_closing_the_entry_is_still_refused` (Unix).
+//!
+//! Phase 05: `an_orphan_of_a_killed_measurement_is_not_inside_the_next`,
+//! `a_measurement_stopped_before_its_record_holds_jobs_until_its_deadline`,
+//! `a_damaged_record_reads_as_held_owner_unknown`,
+//! `damaged_job_records_never_panic`, `status_sanitises_what_it_prints`,
+//! `clean_removes_unlocked_measurement_locks`,
+//! `an_untried_measurement_lock_is_named_and_refused` (Unix).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -680,6 +687,19 @@ impl Env {
         fs::rename(&tmp, self.state.join("perf.json")).unwrap();
     }
 
+    /// Measurement `id`'s own lock file.
+    fn perf_lock(&self, id: &str) -> PathBuf {
+        self.state.join("perf").join(format!("{id}.lock"))
+    }
+
+    /// Store `secs` as the deadline jobs read from `gate`, as a measurement
+    /// does (its modification time), through a handle of this test's own.
+    fn set_gate_deadline(&self, secs: u64) {
+        lock_file(&self.state.join("gate"))
+            .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    }
+
     /// The path of the job description whose `what` is `what`.
     fn job_json(&self, what: &str) -> PathBuf {
         fs::read_dir(self.state.join("jobs"))
@@ -785,7 +805,11 @@ impl Drop for Env {
                 let _ = child.wait();
             }
         }
-        if let Some(record) = self.perf_json()
+        // Read leniently: a case that failed may leave a damaged record.
+        let record = fs::read_to_string(self.state.join("perf.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        if let Some(record) = record
             && record["kind"] == "perf-acquire"
             && let Some(id) = record["id"].as_str()
         {
@@ -1791,6 +1815,243 @@ fn clean_removes_old_tmp() {
         new.exists(),
         "clean removed a temporary file a writer may still rename"
     );
+}
+
+#[test]
+fn an_orphan_of_a_killed_measurement_is_not_inside_the_next() {
+    let e = Env::new();
+    // The measured command outlives its killed `gatr perf`, still carrying its
+    // GATR_PERF_ID, and runs a job once `o.go` appears.
+    let p = e.spawn("p", e.gatr_helper(&["perf", "--"], "nested", "o"));
+    e.wait_until("the measured command runs", || e.started("o"));
+    let id = e.perf_json().unwrap()["id"].as_str().unwrap().to_owned();
+    assert!(
+        lock_held(&e.perf_lock(&id)),
+        "the measurement does not hold its own lock"
+    );
+    e.kill(p);
+    e.freed("the killed measurement's own lock is free", || {
+        !lock_held(&e.perf_lock(&id))
+    });
+    assert_eq!(
+        e.run_gatr("extend", &["perf-extend", &id]),
+        i32::from(exit::LOST),
+        "perf-extend of a killed measurement: {}",
+        e.log("extend")
+    );
+    assert_eq!(
+        e.run_gatr("release", &["perf-release", &id]),
+        i32::from(exit::LOST),
+        "perf-release of a killed measurement: {}",
+        e.log("release")
+    );
+    // A new measurement has just taken `gate` and written nothing yet: the
+    // record still names the killed one, whose id the orphan carries.
+    let gate = lock_file(&e.state.join("gate"));
+    gate.lock().unwrap();
+    assert_eq!(e.perf_json().unwrap()["id"], id.as_str());
+    e.release("o");
+    e.wait_until("the orphan's job waits for the new measurement", || {
+        e.logged("p", "waiting: perf lock is being taken")
+    });
+    let count = e.m.join("o.count");
+    e.stays_false("the orphan's job ran as inside the new measurement", || {
+        count.exists()
+    });
+    gate.unlock().unwrap();
+    drop(gate);
+    e.wait_until("the orphan's job has counted", || {
+        fs::read_to_string(&count).is_ok_and(|c| !c.is_empty())
+    });
+    assert_eq!(
+        fs::read_to_string(&count).unwrap(),
+        "1",
+        "the orphan's job did not register"
+    );
+}
+
+/// A measurement's own lock that cannot even be opened is reported as such,
+/// naming the lock file, rather than taken for a dead or a live measurement.
+#[cfg(unix)]
+#[test]
+fn an_untried_measurement_lock_is_named_and_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped: root opens a file whatever its mode");
+        return;
+    }
+    let e = Env::new();
+    let id = e.acquire(&[]);
+    let lock = e.perf_lock(&id);
+    /// Puts a file's mode back when dropped, also when the case panics, so
+    /// `Env::drop` can still release the measurement.
+    struct Restore<'a>(&'a Path, fs::Permissions);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            if let Err(err) = fs::set_permissions(self.0, self.1.clone()) {
+                eprintln!("cannot restore the mode of {}: {err}", self.0.display());
+            }
+        }
+    }
+    let mode = fs::metadata(&lock).unwrap().permissions();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o000)).unwrap();
+    let restore = Restore(&lock, mode);
+    let extend = e.run_gatr("extend", &["perf-extend", &id]);
+    let release = e.run_gatr("release", &["perf-release", &id]);
+    drop(restore);
+    assert_eq!(extend, i32::from(exit::USAGE), "{}", e.log("extend"));
+    assert!(e.logged("extend", "cannot try"), "{}", e.log("extend"));
+    assert_eq!(release, i32::from(exit::USAGE), "{}", e.log("release"));
+    assert!(e.logged("release", "cannot try"), "{}", e.log("release"));
+    assert_eq!(
+        e.run_gatr("release2", &["perf-release", &id]),
+        0,
+        "{}",
+        e.log("release2")
+    );
+}
+
+#[test]
+fn a_measurement_stopped_before_its_record_holds_jobs_until_its_deadline() {
+    let e = Env::new();
+    fs::create_dir_all(e.state.join("jobs")).unwrap();
+    // A measurement that took `gate` and stored its deadline, then stopped
+    // before writing `perf.json`.
+    let gate = lock_file(&e.state.join("gate"));
+    gate.lock().unwrap();
+    gate.set_modified(UNIX_EPOCH + Duration::from_secs(now() + 3600))
+        .unwrap();
+    let j = e.bg_gate(&["job", "--"], "j");
+    e.wait_until("the job says it waits for the perf lock", || {
+        e.logged("j", "waiting: perf lock is being taken")
+    });
+    assert!(e.logged("j", "jobs go ahead after"), "{}", e.log("j"));
+    e.stays_false("a job ran before the deadline", || e.started("j"));
+    let status = e.status();
+    assert!(
+        status.contains("perf: being taken (no record yet); jobs go ahead after"),
+        "{status}"
+    );
+    // Its deadline passes.
+    gate.set_modified(UNIX_EPOCH + Duration::from_secs(1))
+        .unwrap();
+    e.release("j");
+    assert_eq!(e.wait(j), 0, "{}", e.log("j"));
+    assert!(e.logged("j", "bypassing"), "{}", e.log("j"));
+    assert_eq!(e.status_json()["perf"]["state"], "lapsed");
+    gate.unlock().unwrap();
+}
+
+#[test]
+fn a_damaged_record_reads_as_held_owner_unknown() {
+    let e = Env::new();
+    let p = e.bg_gate(&["perf", "--"], "p");
+    e.wait_until("the measurement is running", || e.started("p"));
+    let perf = e.state.join("perf.json");
+    let whole = fs::read(&perf).unwrap();
+    fs::write(&perf, &whole[..whole.len() / 2]).unwrap();
+    let status = e.status();
+    assert!(
+        status.contains("perf: held, owner unknown"),
+        "a damaged record while the lock is held: {status}"
+    );
+    assert!(e.logged("status", "cannot read"), "{}", e.log("status"));
+    let json = e.status_json();
+    assert_eq!(json["perf"]["state"], "owner-unknown");
+    assert!(json["perf"]["record"].is_null());
+    assert!(json["perf"]["deadline"].as_u64().unwrap() > now());
+    let j = e.bg_gate(&["job", "--"], "j");
+    e.wait_until("the job says it waits for the perf lock", || {
+        e.logged("j", "owner unknown")
+    });
+    e.stays_false(
+        "a job ran beside a measurement with a damaged record",
+        || e.started("j"),
+    );
+    e.set_gate_deadline(1);
+    e.release("j");
+    assert_eq!(e.wait(j), 0, "{}", e.log("j"));
+    assert!(e.logged("j", "bypassing"), "{}", e.log("j"));
+    assert!(e.status().contains("[LAPSED"));
+    e.release("p");
+    assert_eq!(e.wait(p), i32::from(exit::LOST), "{}", e.log("p"));
+    assert!(e.status().contains("perf: free"));
+    assert_eq!(e.run_gatr("clean", &["clean"]), 0, "{}", e.log("clean"));
+    assert!(!perf.exists(), "clean kept a damaged record nobody holds");
+}
+
+#[test]
+fn damaged_job_records_never_panic() {
+    let e = Env::new();
+    let j = e.bg_gate(&["job", "--what", "j", "--"], "j");
+    e.wait_until("the job is running", || e.started("j"));
+    let path = e.job_json("j");
+    let whole = fs::read(&path).unwrap();
+    let damaged: [&[u8]; 5] = [
+        &whole[..whole.len() / 2],
+        b"",
+        b"\xff\xfe\x00",
+        br#"{"id": 1}"#,
+        b"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[",
+    ];
+    for bytes in damaged {
+        fs::write(&path, bytes).unwrap();
+        let status = e.status();
+        assert!(status.contains("(registering)"), "{status}");
+        assert!(e.status_json()["jobs"][0]["record"].is_null());
+        assert_eq!(e.run_gatr("clean", &["clean"]), 0, "{}", e.log("clean"));
+        assert!(path.exists(), "clean removed a running job's description");
+    }
+    e.release("j");
+    assert_eq!(e.wait(j), 0);
+    assert_eq!(e.jobs_count(), 0);
+}
+
+#[test]
+fn status_sanitises_what_it_prints() {
+    let e = Env::new();
+    let what = "bench\x1b]52;c;ZXZpbA==\x07\u{9b}31m\u{202e}gnirts\nfake: line";
+    let mut cmd = e.gatr_helper(&["job", "--what", what, "--"], "gate", "j");
+    cmd.env("GATR_AGENT", "agent\x1b[2J")
+        .env("GATR_SESSION", "session\u{2066}\r");
+    let j = e.spawn("j", cmd);
+    e.wait_until("the job is running", || e.started("j"));
+    let status = e.status();
+    for c in ['\x1b', '\x07', '\u{9b}', '\u{202e}', '\u{2066}', '\r'] {
+        assert!(!status.contains(c), "status printed {c:?}: {status:?}");
+    }
+    assert!(
+        status.contains("agent[2J (") && status.contains("session session ) in"),
+        "{status:?}"
+    );
+    assert!(
+        status.contains(": bench]52;c;ZXZpbA==31mgnirts fake: line\n"),
+        "{status:?}"
+    );
+    let json = e.status_json();
+    assert_eq!(json["jobs"][0]["record"]["what"], what);
+    assert_eq!(json["jobs"][0]["record"]["agent"], "agent\x1b[2J");
+    e.release("j");
+    assert_eq!(e.wait(j), 0);
+}
+
+#[test]
+fn clean_removes_unlocked_measurement_locks() {
+    let e = Env::new();
+    let perf = e.state.join("perf");
+    fs::create_dir_all(&perf).unwrap();
+    let dead = perf.join("dead.lock");
+    File::create(&dead).unwrap();
+    let live_path = perf.join("live.lock");
+    let live = lock_file(&live_path);
+    live.lock().unwrap();
+    assert_eq!(e.run_gatr("clean", &["clean"]), 0, "{}", e.log("clean"));
+    assert!(!dead.exists(), "clean kept a measurement lock nobody holds");
+    assert!(
+        live_path.exists(),
+        "clean removed the lock of a live measurement"
+    );
+    live.unlock().unwrap();
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ`.

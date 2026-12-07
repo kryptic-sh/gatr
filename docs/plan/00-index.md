@@ -18,6 +18,6 @@ Open decisions, declined alternatives and coverage notes live in the
 - 02 — Lock protocol on kernel locks — done
 - 03 — Job tracking: the real command, not the wrapper — done
 - 04 — Low compute mode per OS — done
-- 05 — [Benchmarks and hardening](05-benchmarks-and-hardening.md) — planned
+- 05 — Benchmarks and hardening — done
 - 06 — [Packaging, release, and dotfiles handoff](06-packaging-and-release.md) —
   planned

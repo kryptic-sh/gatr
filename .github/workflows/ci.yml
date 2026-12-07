@@ -169,9 +169,110 @@ jobs:
           if ($seen -ne '007') { throw "the command saw '$seen', not '007'" }
           Write-Output "the command saw '$seen'"
 
+  leak-guard:
+    name: no test writes real user state ${{ matrix.os }}
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          toolchain: stable
+          cache: false
+      - run: rustup update --no-self-update stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: nextest
+      # Every test points gatr at a temporary home of its own. Run the suite
+      # with a sentinel home, which a test that forgot would write into (gatr
+      # defaults to ~/.cache/gatr), and look for anything new under the real
+      # state directory too.
+      - shell: bash
+        run: |
+          set -euo pipefail
+          sentinel=$(mktemp -d)
+          marker=$(mktemp)
+          if command -v cygpath >/dev/null; then sentinel=$(cygpath -m "$sentinel"); fi
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          real_states="$HOME/.cache/gatr${XDG_CACHE_HOME:+ $XDG_CACHE_HOME/gatr}"
+          unset GATR_DIR XDG_CACHE_HOME
+          HOME="$sentinel" USERPROFILE="$sentinel" \
+            cargo nextest run --all-features --locked --no-fail-fast \
+            && tests=0 || tests=$?
+          nl=$'\n'
+          # Exclude Windows's own AppData/ profile tree (which WinInet creates
+          # under USERPROFILE with a broken INetCache/Content.IE5 junction).
+          leaked="$(find "$sentinel" -mindepth 1 -maxdepth 1 ! -name AppData)"
+          for d in $real_states; do
+            if [ -e "$d" ]; then
+              hit="$(find "$d" -newer "$marker")"
+              if [ -n "$hit" ]; then
+                leaked="${leaked:+$leaked$nl}$hit"
+              fi
+            fi
+          done
+          if [ -n "$leaked" ]; then
+            echo "tests wrote outside their own directories:" >&2
+            echo "$leaked" >&2
+            exit 1
+          fi
+          echo "leak guard: nothing written to the sentinel home or the real state directory"
+          exit "$tests"
+
+  asan:
+    name: AddressSanitizer (nightly, Linux)
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: '-Zsanitizer=address'
+      RUSTDOCFLAGS: '-Zsanitizer=address'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          toolchain: nightly
+          cache: false
+          rustflags: ''
+      - run: rustup update --no-self-update nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The whole suite, the unsafe in src/sys/ included: the protocol tests
+      # run the instrumented gatr binary too.
+      - run: cargo +nightly test --locked --target x86_64-unknown-linux-gnu
+
+  miri:
+    name: Miri (pure modules)
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: ''
+      # The record tests read and write temporary files.
+      MIRIFLAGS: '-Zmiri-disable-isolation'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          toolchain: nightly
+          components: miri
+          cache: false
+          rustflags: ''
+      - run: rustup update --no-self-update nightly
+      # Miri cannot run FFI or start processes, so only the unit tests of the
+      # modules that do neither: every module but `sys`, skipped by name so a
+      # new module is covered without a change here, and not the integration
+      # tests, which run the gatr binary.
+      - run: 'cargo +nightly miri test --locked --lib -- --skip sys::'
+
   ci-result:
     name: CI result
-    needs: [changes, fmt, clippy, machete, deny, audit, test]
+    needs: [changes, fmt, clippy, machete, deny, audit, test, leak-guard, asan, miri]
     if: always()
     runs-on: ubuntu-latest
     steps:

@@ -271,3 +271,52 @@ pub fn lowest_niceness(pid: Option<rustix::process::Pid>) -> io::Result<bool> {
     setpriority_process(pid, LOWEST_NICENESS)?;
     Ok(true)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn an_inheritable_copy_shares_the_lock_and_survives_exec() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let file = File::create(&path).unwrap();
+        file.lock().unwrap();
+        let copy = inheritable_dup(&file).unwrap();
+        let flags = rustix::io::fcntl_getfd(&copy).unwrap();
+        assert!(!flags.contains(rustix::io::FdFlags::CLOEXEC));
+        // The lock belongs to the description both share.
+        drop(file);
+        let other = File::open(&path).unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(copy);
+        other.try_lock().unwrap();
+    }
+
+    #[test]
+    fn fd_is_file_names_only_the_file_it_is_open_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        let file = File::create(&a).unwrap();
+        File::create(&b).unwrap();
+        let fd = file.as_raw_fd();
+        assert!(fd_is_file(fd, &a).unwrap());
+        assert!(!fd_is_file(fd, &b).unwrap());
+        drop(file);
+        // Its number is closed now (nothing else in this test opens files
+        // meanwhile; another test's thread could, and then it names that
+        // file, not `a`).
+        assert!(!fd_is_file(fd, &a).unwrap());
+    }
+
+    #[test]
+    fn exit_codes_are_a_shells() {
+        // Raw wait statuses: exit code 3, and death by signal 15.
+        assert_eq!(exit_code(ExitStatus::from_raw(3 << 8)), 3);
+        assert_eq!(exit_code(ExitStatus::from_raw(15)), 143);
+    }
+}

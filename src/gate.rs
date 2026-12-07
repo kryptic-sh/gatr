@@ -8,10 +8,12 @@
 //!   release `gate` → run the command, which keeps the entry alive → remove
 //!   the entry once nothing of the job runs (or leave it for the next drain or
 //!   `clean`, when something the command started still does).
-//! - **Measurement:** take `gate` exclusive → write `perf.json` (draining) →
-//!   wait until every entry's lock can be taken (each one taken is a job that
-//!   ended: its files are removed) → restamp `perf.json` with its expiry →
-//!   run → release.
+//! - **Measurement:** take `gate` exclusive → store its deadline in `gate`
+//!   ([`state::set_gate_deadline`]) → lock `perf/<id>.lock` → write
+//!   `perf.json` (draining) → wait until every entry's lock can be taken
+//!   (each one taken is a job that ended: its files are removed) → restamp
+//!   `perf.json` and the deadline with its expiry → run → release
+//!   (`perf/<id>.lock` first, then `gate`).
 //!
 //! They cannot overlap: a job registers only while holding `gate` shared and a
 //! measurement drains only while holding it exclusive, so when a drain starts
@@ -23,6 +25,12 @@
 //! `gate`) but stuck or forgotten, and jobs register past it without `gate`.
 //! See [`Job::register`] for why that cannot let a job overlap a measurement
 //! that still holds.
+//!
+//! `perf.json` is the holder's only while `perf/<id>.lock` is held: a record a
+//! killed measurement left names an id whose lock is free (see [`holder`]).
+//! The deadline is in `gate` itself, written before anything else, so a
+//! measurement stopped before it writes its record, or whose record is
+//! damaged, still holds jobs back only until a known time.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -38,8 +46,8 @@ use crate::exit;
 use crate::log::log;
 use crate::mode::{Mode, read_mode, read_mode_quietly};
 use crate::state::{
-    self, Owner, Paths, PerfKind, PerfRecord, read_json, remove_if_exists, with_perf_mutex,
-    write_json,
+    self, Owner, Paths, PerfKind, PerfRecord, read_json, remove_if_exists, set_gate_deadline,
+    with_perf_mutex, write_json,
 };
 use crate::sys;
 use crate::time;
@@ -133,18 +141,126 @@ const READ_RETRY: Duration = Duration::from_millis(10);
 /// every look while waiting, and `status` is where a damaged record is
 /// reported.
 pub fn read_perf(paths: &Paths) -> Option<PerfRecord> {
+    read_perf_checked(paths).ok().flatten()
+}
+
+/// [`read_perf`], with the error of a record that still cannot be read or
+/// parsed after the retries.
+fn read_perf_checked(paths: &Paths) -> io::Result<Option<PerfRecord>> {
     retry_read(|| read_json(&paths.perf))
 }
 
 /// `read`'s record, asking up to [`READ_ATTEMPTS`] times while it fails.
-fn retry_read<T>(mut read: impl FnMut() -> io::Result<Option<T>>) -> Option<T> {
+fn retry_read<T>(mut read: impl FnMut() -> io::Result<Option<T>>) -> io::Result<Option<T>> {
     for _ in 1..READ_ATTEMPTS {
         match read() {
-            Ok(record) => return record,
+            Ok(record) => return Ok(record),
             Err(_) => thread::sleep(READ_RETRY),
         }
     }
-    read().ok().flatten()
+    read()
+}
+
+/// Whether measurement `id` holds the lock: its `perf/<id>.lock` is held
+/// exclusive, which it is from before it writes its record until it lets go
+/// of `gate`.
+///
+/// Asked only about another process's measurement: by a job's look at the
+/// [`holder`] (and `status`'s, and a measurement's while it waits for `gate`,
+/// before it holds a lock of its own), by `perf-extend` and `perf-release`,
+/// which run as their own commands, and by the inside check of `gatr job`,
+/// `perf` and `perf-acquire` ([`inside_perf`]). A measurement never needs to
+/// ask about itself.
+///
+/// Probed shared, for an instant: only the measurement ever holds this file
+/// exclusive once it has a name (`clean` removes one holding it shared too),
+/// so any number of processes may probe at once, and only the measurement
+/// itself makes a probe find the lock held.
+pub fn measurement_live(paths: &Paths, id: &str) -> io::Result<bool> {
+    let (live, warning) = measurement_live_quietly(paths, id)?;
+    if let Some(warning) = warning {
+        log!("{warning}");
+    }
+    Ok(live)
+}
+
+/// [`measurement_live`], returning what it would log (a failure to let go of
+/// the probe's hold) rather than writing it: for a caller holding the
+/// `perf.lock` mutex, which writes nothing until it has let go.
+pub fn measurement_live_quietly(paths: &Paths, id: &str) -> io::Result<(bool, Option<String>)> {
+    if !state::valid_id(id) {
+        return Ok((false, None));
+    }
+    let path = paths.perf_lock(id);
+    let file = match OpenOptions::new().read(true).open(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((false, None)),
+        Err(err) => return Err(err),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let warning = file
+                .unlock()
+                .err()
+                .map(|err| format!("cannot unlock {}: {err}", path.display()));
+            Ok((false, warning))
+        }
+        Err(TryLockError::WouldBlock) => Ok((true, None)),
+        Err(TryLockError::Error(err)) => Err(err),
+    }
+}
+
+/// The measurement holding `gate`, as a job waiting for it sees it.
+#[derive(Debug, Clone)]
+pub struct Holder {
+    /// Its record, if it can be read and is the holder's own (its
+    /// measurement's lock is held): not one a killed measurement left.
+    pub record: Option<PerfRecord>,
+    /// Why `perf.json` cannot be read or parsed, when it cannot.
+    pub unreadable: Option<String>,
+    /// When jobs stop waiting for it: its record's, else the one stored in
+    /// `gate` ([`state::gate_deadline`]).
+    pub deadline: u64,
+}
+
+impl Holder {
+    /// Whether jobs may now go ahead past it.
+    pub fn lapsed(&self, now: u64) -> bool {
+        now > self.deadline
+    }
+
+    /// Who it is, for messages.
+    pub fn describe(&self) -> String {
+        match &self.record {
+            Some(r) => r.owner.describe(),
+            None if self.unreadable.is_some() => {
+                "a measurement whose record cannot be read".to_owned()
+            }
+            None => "a measurement with no record yet".to_owned(),
+        }
+    }
+}
+
+/// Look at the measurement holding `gate`, for a caller that found it held.
+///
+/// A record whose measurement's lock cannot be tried counts as the holder's,
+/// and a deadline `gate` cannot tell is taken as far off: both keep jobs
+/// waiting rather than let them past a measurement that may still run.
+pub fn holder(paths: &Paths) -> Holder {
+    let (record, unreadable) = match read_perf_checked(paths) {
+        Ok(record) => (record, None),
+        Err(err) => (None, Some(err.to_string())),
+    };
+    let record = record.filter(|r| measurement_live(paths, &r.owner.id).unwrap_or(true));
+    let deadline = record.as_ref().map_or_else(
+        || state::gate_deadline(paths).unwrap_or(u64::MAX),
+        PerfRecord::deadline,
+    );
+    Holder {
+        record,
+        unreadable,
+        deadline,
+    }
 }
 
 /// A job's registration: its entry lock (held exclusive by this process, and
@@ -173,29 +289,12 @@ impl Job {
     /// [`sys::JobObject`]), whose name the description records.
     ///
     /// Called holding `gate` shared, or past a lapsed measurement: then the
-    /// caller reads `perf.json` again once this returns, and backs off unless
-    /// the same record is still lapsed. A measurement writes its record
-    /// before it drains, so one whose record this second read did not see
+    /// caller looks at the [`holder`] again once this returns, and backs off
+    /// unless it is still lapsed. A measurement stores its deadline in `gate`
+    /// before it drains, so one whose deadline this second look did not see
     /// drains after the entry was in place, and waits for it.
     pub fn register(paths: &Paths, owner: &Owner) -> io::Result<Job> {
-        let lock_path = paths.job_lock(&owner.id);
-        let tmp = state::tmp_path(&lock_path);
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        let placed = match lock.try_lock() {
-            Ok(()) => fs::rename(&tmp, &lock_path),
-            Err(TryLockError::WouldBlock) => Err(io::Error::other(
-                "a new entry was locked by another process",
-            )),
-            Err(TryLockError::Error(err)) => Err(err),
-        };
-        if let Err(err) = placed {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
+        let lock = state::create_locked(&paths.job_lock(&owner.id))?;
         #[cfg(windows)]
         let job_object = join_job_object(&owner.id);
         let job = Job {
@@ -339,9 +438,10 @@ pub struct JobView {
 
 impl JobView {
     pub fn describe(&self) -> String {
-        self.owner
-            .as_ref()
-            .map_or_else(|| format!("{} (registering)", self.id), Owner::describe)
+        self.owner.as_ref().map_or_else(
+            || format!("{} (registering)", state::sanitize(&self.id)),
+            Owner::describe,
+        )
     }
 }
 
@@ -489,12 +589,13 @@ fn member_of_job(_paths: &Paths, id: &str) -> io::Result<bool> {
     sys::in_job_object(&job_object_name(id))
 }
 
-/// Whether `GATR_PERF_ID` names the measurement holding the lock: then this
-/// process runs inside it.
+/// Whether `GATR_PERF_ID` names the measurement holding the lock (its
+/// `perf/<id>.lock` is held): then this process runs inside it. Not the
+/// record: a process left running by a killed measurement carries an id that
+/// a record left behind may still name while a new measurement takes the lock.
 pub fn inside_perf(paths: &Paths) -> Option<String> {
     let id = state::env_nonempty("GATR_PERF_ID")?.into_string().ok()?;
-    let record = read_perf(paths)?;
-    (record.owner.id == id && gate_held(paths).ok()?).then_some(id)
+    measurement_live(paths, &id).ok()?.then_some(id)
 }
 
 /// Says once per measurement who a waiter is waiting for.
@@ -504,18 +605,28 @@ pub struct WaitLog {
 }
 
 impl WaitLog {
-    pub fn holder(&mut self, record: Option<&PerfRecord>) {
-        let key = record.map_or_else(String::new, |r| r.owner.id.clone());
+    pub fn holder(&mut self, holder: &Holder) {
+        let key = holder
+            .record
+            .as_ref()
+            .map_or_else(|| holder.deadline.to_string(), |r| r.owner.id.clone());
         if self.last.as_ref() == Some(&key) {
             return;
         }
-        match record {
+        match &holder.record {
             Some(r) => log!(
                 "waiting: perf lock held by {} {}",
                 r.owner.describe(),
                 r.held_until()
             ),
-            None => log!("waiting: perf lock is being taken"),
+            None if holder.unreadable.is_some() => log!(
+                "waiting: perf lock held, owner unknown (its record cannot be read; jobs go ahead after {})",
+                time::iso8601(holder.deadline)
+            ),
+            None => log!(
+                "waiting: perf lock is being taken (jobs go ahead after {})",
+                time::iso8601(holder.deadline)
+            ),
         }
         self.last = Some(key);
     }
@@ -536,26 +647,36 @@ pub fn enter_job(paths: &Paths, owner: &Owner) -> io::Result<Job> {
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(err)) => return Err(err),
         }
-        let record = read_perf(paths);
-        if let Some(lapsed) = record.as_ref().filter(|r| r.lapsed(time::now())) {
+        let held = holder(paths);
+        if held.lapsed(time::now()) {
             let job = Job::register(paths, owner)?;
-            let still = read_perf(paths);
-            if still
-                .as_ref()
-                .is_some_and(|r| r.owner.id == lapsed.owner.id && r.lapsed(time::now()))
-            {
+            // `gate` let go meanwhile: the entry is in place, so whoever takes
+            // it next drains after it. A plain registration, not a bypass.
+            if gate.try_lock_shared().is_ok() {
+                gate.unlock()?;
+                return Ok(job);
+            }
+            // Still held, by the same lapsed measurement: a measurement that
+            // stored its deadline after the first look drains after the entry
+            // was in place.
+            let again = holder(paths);
+            let id = |h: &Holder| h.record.as_ref().map(|r| r.owner.id.clone());
+            if again.lapsed(time::now()) && id(&again) == id(&held) {
                 log!(
                     "bypassing: the perf lock of {} lapsed at {}; running anyway",
-                    lapsed.owner.describe(),
-                    time::iso8601(lapsed.deadline())
+                    held.describe(),
+                    time::iso8601(held.deadline)
                 );
                 return Ok(job);
             }
-            // The record changed while registering: look again from the start.
+            // Another measurement, or a later deadline: look again from the
+            // start, after the usual pause, so a record that keeps changing
+            // cannot make this register and drop entries in a tight loop.
             drop(job);
+            sleep();
             continue;
         }
-        waiting.holder(record.as_ref());
+        waiting.holder(&held);
         sleep();
     }
 }
@@ -581,6 +702,8 @@ pub type Refusal = i32;
 pub struct Measurement {
     paths: Paths,
     gate: File,
+    /// `perf/<id>.lock`, held for as long as `gate` is.
+    id_lock: File,
     pub id: String,
 }
 
@@ -641,7 +764,7 @@ impl Measurement {
                 gate.unlock()
                     .map_err(|e| fail("cannot unlock the gate", e))?;
             } else {
-                waiting.holder(read_perf(paths).as_ref());
+                waiting.holder(&holder(paths));
             }
             if gone() {
                 return Err(exit::USAGE.into());
@@ -658,15 +781,35 @@ impl Measurement {
             expires: None,
             released: false,
         };
-        if let Err(err) = with_perf_mutex(paths, || write_json(&paths.perf, &record)) {
+        // The deadline first: until this measurement has written its record,
+        // it is all a job can read of it.
+        if let Err(err) = set_gate_deadline(&gate, record.deadline()) {
             state::unlock(&gate, &paths.gate);
-            return Err(fail(&format!("cannot write {}", paths.perf.display()), err));
+            return Err(fail(
+                &format!("cannot store the deadline in {}", paths.gate.display()),
+                err,
+            ));
         }
+        let id_lock = match state::create_locked(&paths.perf_lock(&id)) {
+            Ok(file) => file,
+            Err(err) => {
+                state::unlock(&gate, &paths.gate);
+                return Err(fail(
+                    &format!("cannot lock {}", paths.perf_lock(&id).display()),
+                    err,
+                ));
+            }
+        };
         let measurement = Measurement {
             paths: paths.clone(),
             gate,
+            id_lock,
             id,
         };
+        if let Err(err) = with_perf_mutex(paths, || write_json(&paths.perf, &record)) {
+            measurement.release();
+            return Err(fail(&format!("cannot write {}", paths.perf.display()), err));
+        }
         match measurement.drain(gone) {
             Ok(()) => Ok(measurement),
             Err(code) => {
@@ -739,6 +882,7 @@ impl Measurement {
             }
             current.draining = false;
             current.expires = Some(time::after_minutes(now, current.expires_min));
+            set_gate_deadline(&self.gate, current.deadline())?;
             write_json(&self.paths.perf, &current)?;
             Ok(Restamp::Measuring)
         });
@@ -770,20 +914,60 @@ impl Measurement {
         self.record().is_none_or(|r| r.lapsed(time::now()))
     }
 
-    /// Let go: release `gate`, then remove the record if it is still ours.
-    /// In that order, so that once the record is gone so is the lock, and
-    /// `perf-release` can wait for the first by watching the second.
+    /// Let go: this measurement's own lock, then `gate`, then remove the
+    /// record if it is still ours. The own lock first, so that nothing counts
+    /// as inside this measurement once another can take `gate`; the record
+    /// last, so that once it is gone so is the lock, and `perf-release` can
+    /// wait for the first by watching the second.
+    ///
+    /// All of it under the `perf.lock` mutex, which `perf-extend` holds from
+    /// its look at this measurement's lock to its new deadline in `gate`: so
+    /// it never stores a deadline in a `gate` this measurement has let go of.
+    /// What goes wrong is logged once the mutex is let go.
     pub fn release(self) {
-        state::unlock(&self.gate, &self.paths.gate);
-        drop(self.gate);
-        let removed = with_perf_mutex(&self.paths, || {
-            if read_json::<PerfRecord>(&self.paths.perf)?.is_some_and(|r| r.owner.id == self.id) {
-                remove_if_exists(&self.paths.perf)?;
+        let Measurement {
+            paths,
+            gate,
+            id_lock,
+            id,
+        } = self;
+        let let_go = || -> Vec<String> {
+            let mut failed = Vec::new();
+            let id_lock_path = paths.perf_lock(&id);
+            if let Err(err) = id_lock.unlock() {
+                failed.push(format!("cannot unlock {}: {err}", id_lock_path.display()));
             }
-            Ok(())
+            // Free now, so whoever removes it first (here, or `clean`) may.
+            if let Err(err) = remove_if_exists(&id_lock_path) {
+                failed.push(format!("cannot remove {}: {err}", id_lock_path.display()));
+            }
+            if let Err(err) = gate.unlock() {
+                failed.push(format!("cannot unlock {}: {err}", paths.gate.display()));
+            }
+            let ours =
+                read_json::<PerfRecord>(&paths.perf).map(|r| r.is_some_and(|r| r.owner.id == id));
+            if let Err(err) = ours.and_then(|ours| {
+                if ours {
+                    remove_if_exists(&paths.perf)
+                } else {
+                    Ok(())
+                }
+            }) {
+                failed.push(format!("cannot remove {}: {err}", paths.perf.display()));
+            }
+            failed
+        };
+        let failed = with_perf_mutex(&paths, || Ok(let_go())).unwrap_or_else(|err| {
+            let mut failed = vec![format!(
+                "cannot take {} ({err}): letting go without it",
+                paths.perf_mutex.display()
+            )];
+            failed.extend(let_go());
+            failed
         });
-        if let Err(err) = removed {
-            log!("cannot remove {}: {err}", self.paths.perf.display());
+        drop((id_lock, gate));
+        for line in failed {
+            log!("{line}");
         }
     }
 
@@ -827,10 +1011,49 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "thousands of file locks from 8 threads: too slow under Miri"
+    )]
+    fn probes_of_a_measurement_lock_never_take_each_other_for_its_holder() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().to_owned());
+        paths.ensure().unwrap();
+        // A killed measurement's lock: nobody holds it.
+        File::create(paths.perf_lock("dead")).unwrap();
+        let live = AtomicUsize::new(0);
+        thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..500 {
+                        if measurement_live(&paths, "dead").unwrap() {
+                            live.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            live.load(Ordering::Relaxed),
+            0,
+            "a probe took another for a live measurement"
+        );
+        // Held exclusive, as its measurement holds it: live to every probe.
+        let held = File::open(paths.perf_lock("dead")).unwrap();
+        held.lock().unwrap();
+        assert!(measurement_live(&paths, "dead").unwrap());
+        held.unlock().unwrap();
+        assert!(!measurement_live(&paths, "dead").unwrap());
+        assert!(!measurement_live(&paths, "missing").unwrap());
+        assert!(!measurement_live(&paths, "../escape").unwrap());
+    }
+
+    #[test]
     fn a_read_that_fails_for_a_moment_is_asked_again() {
         let calls = Cell::new(0);
         assert_eq!(
-            retry_read(flaky(&calls, READ_ATTEMPTS - 1, Some(7))),
+            retry_read(flaky(&calls, READ_ATTEMPTS - 1, Some(7))).unwrap(),
             Some(7)
         );
         assert_eq!(calls.get(), READ_ATTEMPTS);
@@ -839,14 +1062,14 @@ mod tests {
     #[test]
     fn a_missing_record_is_absent_at_once() {
         let calls = Cell::new(0);
-        assert_eq!(retry_read(flaky(&calls, 0, None)), None);
+        assert_eq!(retry_read(flaky(&calls, 0, None)).unwrap(), None);
         assert_eq!(calls.get(), 1);
     }
 
     #[test]
-    fn a_read_that_keeps_failing_reads_as_absent() {
+    fn a_read_that_keeps_failing_is_an_error() {
         let calls = Cell::new(0);
-        assert_eq!(retry_read(flaky(&calls, u32::MAX, Some(7))), None);
+        assert!(retry_read(flaky(&calls, u32::MAX, Some(7))).is_err());
         assert_eq!(calls.get(), READ_ATTEMPTS);
     }
 }

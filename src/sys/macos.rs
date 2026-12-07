@@ -1,5 +1,5 @@
 //! macOS: background scheduling, and the processes found through libproc,
-//! for low compute mode.
+//! for low compute mode; and the filesystem the state lives on.
 //!
 //! Not run locally: CI's macOS runner is the only verification.
 
@@ -42,6 +42,23 @@ pub fn background(pid: libc::pid_t, on: bool) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// The kind of network filesystem `path` is on (its `f_fstypename`: `nfs`,
+/// `smbfs`, `afpfs`, `webdav`, a FUSE filesystem's own), or `None` for a
+/// local one, which the kernel marks `MNT_LOCAL`.
+pub fn network_fs(path: &std::path::Path) -> io::Result<Option<String>> {
+    let stat = rustix::fs::statfs(path)?;
+    if stat.f_flags & libc::MNT_LOCAL as u32 != 0 {
+        return Ok(None);
+    }
+    let name: Vec<u8> = stat
+        .f_fstypename
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    Ok(Some(String::from_utf8_lossy(&name).into_owned()))
 }
 
 /// A file's identity: its device and inode.
@@ -231,4 +248,31 @@ fn held(pid: libc::pid_t, lock: FileId) -> (bool, bool) {
         }
     }
     (holds, member)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn this_process_is_found_with_its_start_time() {
+        let me = std::process::id();
+        assert!(start_time(me).is_some());
+        assert!(in_background(me).is_some());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let file = std::fs::File::create(&path).unwrap();
+        file.lock().unwrap();
+        let procs = processes(FileId::of(&path).unwrap()).unwrap();
+        let mine = procs.iter().find(|p| p.pid == me).expect("this process");
+        assert!(mine.holds);
+        assert_eq!(Some(mine.start), start_time(me));
+    }
+
+    #[test]
+    fn a_local_directory_is_not_a_network_filesystem() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(network_fs(dir.path()).unwrap(), None);
+        assert!(network_fs(&dir.path().join("missing")).is_err());
+    }
 }

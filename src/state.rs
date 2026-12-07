@@ -1,19 +1,24 @@
 //! The state directory: where it is, what is in it, and how its records are
 //! read and written.
 //!
-//! - `gate`: the turnstile lock (see `gate.rs`).
+//! - `gate`: the turnstile lock (see `gate.rs`). Its modification time is the
+//!   deadline of the measurement holding it (see [`set_gate_deadline`]).
 //! - `perf.json`: the current measurement's record, rewritten only under the
 //!   `perf.lock` mutex.
+//! - `perf/<id>.lock`: held by measurement `<id>` for as long as it holds
+//!   `gate`, so that its record and its id are known to be its own.
 //! - `jobs/<id>.lock` + `jobs/<id>.json`: one pair per running job.
 //! - `mode`: present while low compute mode is on (see `mode.rs`).
 //! - `.NAME.tmp`: a record being written, renamed over `NAME` when complete.
 
+use std::borrow::Cow;
 use std::env;
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -39,6 +44,8 @@ pub struct Paths {
     pub gate: PathBuf,
     pub perf: PathBuf,
     pub perf_mutex: PathBuf,
+    /// The measurements' own locks, `perf/<id>.lock`.
+    pub perf_locks: PathBuf,
     pub jobs: PathBuf,
     pub mode: PathBuf,
 }
@@ -81,6 +88,7 @@ impl Paths {
             gate: dir.join("gate"),
             perf: dir.join("perf.json"),
             perf_mutex: dir.join("perf.lock"),
+            perf_locks: dir.join("perf"),
             jobs: dir.join("jobs"),
             mode: dir.join("mode"),
             dir,
@@ -89,7 +97,8 @@ impl Paths {
 
     /// Create the directories if they are missing.
     pub fn ensure(&self) -> io::Result<()> {
-        fs::create_dir_all(&self.jobs)
+        fs::create_dir_all(&self.jobs)?;
+        fs::create_dir_all(&self.perf_locks)
     }
 
     pub fn job_lock(&self, id: &str) -> PathBuf {
@@ -98,6 +107,11 @@ impl Paths {
 
     pub fn job_json(&self, id: &str) -> PathBuf {
         self.jobs.join(format!("{id}.json"))
+    }
+
+    /// Measurement `id`'s own lock.
+    pub fn perf_lock(&self, id: &str) -> PathBuf {
+        self.perf_locks.join(format!("{id}.lock"))
     }
 
     /// The gate file, opened for locking (created if missing).
@@ -131,6 +145,57 @@ pub fn open_lock_file(path: &Path) -> io::Result<File> {
         .create(true)
         .truncate(false)
         .open(path)
+}
+
+/// Create the file `path` locked exclusive by this process: created and locked
+/// under [`tmp_path`], then renamed into place, so that a file anyone finds at
+/// `path` is locked by a live holder or was left by one that ended, and
+/// whoever can take its lock may remove it.
+pub fn create_locked(path: &Path) -> io::Result<File> {
+    let tmp = tmp_path(path);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let placed = match file.try_lock() {
+        Ok(()) => fs::rename(&tmp, path),
+        Err(TryLockError::WouldBlock) => Err(io::Error::other(
+            "a new lock file was locked by another process",
+        )),
+        Err(TryLockError::Error(err)) => Err(err),
+    };
+    if let Err(err) = placed {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(file)
+}
+
+/// The latest deadline [`set_gate_deadline`] stores, 9999-12-31T23:59:59Z:
+/// every OS can represent it, where a later one could overflow `SystemTime`.
+/// A deadline that late holds jobs back as long as any later one would.
+const LATEST_DEADLINE: u64 = 253_402_300_799;
+
+/// Make `deadline` (Unix seconds) the deadline anyone can read with
+/// [`gate_deadline`], through `gate`, an open handle to the gate file.
+///
+/// It is the file's modification time, not its content: on Windows a
+/// measurement's exclusive lock on `gate` denies every other process reads of
+/// the content, but not of the file's times. A measurement sets it through
+/// the handle it holds `gate` with.
+pub fn set_gate_deadline(gate: &File, deadline: u64) -> io::Result<()> {
+    gate.set_modified(UNIX_EPOCH + Duration::from_secs(deadline.min(LATEST_DEADLINE)))
+}
+
+/// The deadline [`set_gate_deadline`] last stored: once past it, jobs stop
+/// waiting for whoever holds `gate`. Until a measurement has stored its own, the
+/// one its predecessor left stands, or the time the file was created.
+pub fn gate_deadline(paths: &Paths) -> io::Result<u64> {
+    let modified = fs::metadata(&paths.gate)?.modified()?;
+    Ok(modified
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()))
 }
 
 /// The temporary name `path` is written under before it is renamed into place:
@@ -245,22 +310,57 @@ pub struct Owner {
 }
 
 impl Owner {
-    /// `AGENT (ID, session SESSION) in REPO on HOST: WHAT`.
+    /// `AGENT (ID, session SESSION) in REPO on HOST: WHAT`, [`sanitize`]d for
+    /// a terminal: every part of it comes from a record anyone could write.
     pub fn describe(&self) -> String {
         format!(
             "{} ({}, session {}) in {} on {}: {}",
-            self.agent, self.id, self.session, self.repo, self.host, self.what
+            sanitize(&self.agent),
+            sanitize(&self.id),
+            sanitize(&self.session),
+            sanitize(&self.repo),
+            sanitize(&self.host),
+            sanitize(&self.what)
         )
     }
 
-    /// The command, quoted for a POSIX shell.
+    /// The command, quoted for a POSIX shell, each word [`sanitize`]d for a
+    /// terminal first: for reading, not for pasting into a shell.
     pub fn command_line(&self) -> String {
         self.command
             .iter()
-            .map(|w| shell_quote(w))
+            .map(|w| shell_quote(&sanitize(w)))
             .collect::<Vec<_>>()
             .join(" ")
     }
+}
+
+/// A character a terminal could act on rather than show: C0 and C1 controls
+/// (ESC starts escape sequences, and the C1 CSI one), DEL, and the Unicode
+/// BiDi embeddings, overrides and isolates, which reorder what follows them.
+fn is_disallowed_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// `text` safe to print to a terminal: tabs and line breaks become spaces, and
+/// every other [`is_disallowed_control`] character is dropped. Borrowed when
+/// there is nothing to change. As hudr's `format::sanitize_text` does.
+pub fn sanitize(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(is_disallowed_control) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.chars()
+            .filter_map(|c| match c {
+                '\t' | '\n' | '\r' => Some(' '),
+                c if is_disallowed_control(c) => None,
+                c => Some(c),
+            })
+            .collect(),
+    )
 }
 
 /// `word` as a POSIX shell would need it written: bare when it holds only
@@ -408,6 +508,67 @@ mod tests {
         assert_eq!(shell_quote("a b"), "'a b'");
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
         assert_eq!(shell_quote("$HOME"), "'$HOME'");
+    }
+
+    #[test]
+    fn damaged_records_read_as_errors_and_never_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record.json");
+        let whole = serde_json::to_vec_pretty(&record(false, Some(5000))).unwrap();
+        for len in 0..whole.len() {
+            fs::write(&path, &whole[..len]).unwrap();
+            assert!(
+                read_json::<PerfRecord>(&path).is_err(),
+                "a record cut at {len} bytes read as whole"
+            );
+            assert!(read_json::<Owner>(&path).is_err());
+        }
+        let deep = "[".repeat(100_000);
+        let damaged: [&[u8]; 8] = [
+            b"\xff\xfe\x00",
+            b"null",
+            b"[]",
+            br#"{"id": 1}"#,
+            br#"{"id":"i","agent":"a","session":"-","host":"h","repo":"r","cwd":"/","what":"","command":[],"pid":99999999999999999999,"started":0}"#,
+            br#"{"id":"i","agent":"a","session":"-","host":"h","repo":"r","cwd":"/","what":"","command":[],"pid":1,"started":-1}"#,
+            br#"{"id":"i","agent":"a","session":"-","host":"h","repo":"r","cwd":"/","what":"","command":[],"pid":1,"started":1e400}"#,
+            deep.as_bytes(),
+        ];
+        for bytes in damaged {
+            fs::write(&path, bytes).unwrap();
+            assert!(read_json::<PerfRecord>(&path).is_err());
+            assert!(read_json::<Owner>(&path).is_err());
+        }
+        fs::write(&path, &whole).unwrap();
+        assert!(read_json::<PerfRecord>(&path).unwrap().is_some());
+    }
+
+    #[test]
+    fn sanitize_borrows_clean_text_and_strips_what_a_terminal_acts_on() {
+        assert!(matches!(sanitize("cargo test -p gatr"), Cow::Borrowed(_)));
+        assert!(matches!(sanitize("é ünïcode ✓"), Cow::Borrowed(_)));
+        // OSC 52 (set the clipboard), then an SGR colour.
+        assert_eq!(
+            sanitize("main\x1b]52;c;ZXZpbA==\x07\x1b[31m"),
+            "main]52;c;ZXZpbA==[31m"
+        );
+        // C1 CSI, DEL, BiDi override and isolate, tab and line breaks.
+        assert_eq!(
+            sanitize("ok\u{9b}31m\u{7f}\u{202e}spoof\u{2066}end\t\r\n"),
+            "ok31mspoofend   "
+        );
+    }
+
+    #[test]
+    fn describe_and_command_line_are_sanitized() {
+        let mut owner = record(false, None).owner;
+        owner.what = "bench\x1b[2J\u{202e}".into();
+        owner.host = "h\nfake line".into();
+        owner.command = vec!["echo".into(), "\x1b]0;title\x07".into()];
+        let described = owner.describe();
+        assert!(described.ends_with(": bench[2J"), "{described:?}");
+        assert!(described.contains(" on h fake line:"), "{described:?}");
+        assert_eq!(owner.command_line(), "echo ']0;title'");
     }
 
     #[test]

@@ -67,13 +67,65 @@ pub fn clean() -> Result<Status, Status> {
         Err(err) => report(format!("cannot open {}", paths.gate.display()), Err(err)),
     }
 
-    for dir in [&paths.dir, &paths.jobs] {
+    if let Err(err) = remove_unlocked(&paths.perf_locks) {
+        report(
+            format!("cannot clean {}", paths.perf_locks.display()),
+            Err(err),
+        );
+    }
+
+    for dir in [&paths.dir, &paths.jobs, &paths.perf_locks] {
         if let Err(err) = remove_old_tmp(dir) {
             report(format!("cannot clean {}", dir.display()), Err(err));
         }
     }
 
     Ok(if failed { exit::USAGE.into() } else { 0 })
+}
+
+/// Remove the measurements' own locks (`perf/<id>.lock`) that nobody holds:
+/// left by measurements that were killed. A measurement holds its own from
+/// before it becomes visible (see `state::create_locked`), so one that is free
+/// belongs to no live measurement.
+fn remove_unlocked(dir: &Path) -> io::Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let lock = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.ends_with(".lock") && !is_tmp_name(n));
+        if !lock || !entry.file_type()?.is_file() {
+            continue;
+        }
+        remove_if_free(&entry.path())?;
+    }
+    Ok(())
+}
+
+/// Remove the file at `path` if nobody holds its lock exclusive, holding it
+/// shared meanwhile. Shared, so that it never makes a probe of a
+/// measurement's own lock (`gate::measurement_live`, shared too) take a free
+/// lock for a held one: every holder these files have holds them exclusive.
+fn remove_if_free(path: &Path) -> io::Result<()> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => {
+            remove_if_exists(path)?;
+            crate::state::unlock(&file, path);
+            Ok(())
+        }
+        Err(TryLockError::WouldBlock) => Ok(()),
+        Err(TryLockError::Error(err)) => Err(err),
+    }
 }
 
 /// Remove the temporary files in `dir` older than [`TMP_STALE_SECS`] whose
@@ -94,22 +146,9 @@ fn remove_old_tmp(dir: &Path) -> io::Result<()> {
         if !meta.is_file() || meta.modified()? >= cutoff {
             continue;
         }
-        // A job's entry lock is locked before it is renamed into place: one
-        // still held belongs to a live job, however old it is.
-        let path = entry.path();
-        let file = match File::open(&path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
-        };
-        match file.try_lock() {
-            Ok(()) => {
-                remove_if_exists(&path)?;
-                crate::state::unlock(&file, &path);
-            }
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(err)) => return Err(err),
-        }
+        // A lock file is locked before it is renamed into place: one still
+        // held belongs to a live job or measurement, however old it is.
+        remove_if_free(&entry.path())?;
     }
     Ok(())
 }

@@ -97,8 +97,28 @@ The state lives in `GATR_DIR`, by default `~/.cache/gatr`
 cannot be found. `GATR_POLL` sets the seconds between looks while waiting (1 by
 default).
 
+`status` prints what jobs and measurements recorded (`--what`, the command, the
+agent, session, repository and host) with control characters and Unicode
+direction overrides removed, so a record cannot move the cursor, retitle the
+terminal or reorder the line; `status --json` keeps them, escaped.
+
 `gatr --completions SHELL` (bash, zsh, fish, powershell, elvish, nushell) and
 `gatr --man` write shell completions and the man page to stdout.
+
+### Network filesystems
+
+Keep the state directory on a local disk. Everything gatr does rests on the
+kernel releasing a dead process's file locks at once, and on other processes
+seeing those locks at once. On a network filesystem the locks are the server's
+or the client's, not the kernel's: NFS holds them in a lock service (NFSv3) or
+as leases (NFSv4) that can be lost or outlive their holder across a restart or a
+dropped connection; SMB/CIFS maps them onto the server's own locking; and a FUSE
+filesystem (sshfs, rclone) that does not implement locking gets locks that hold
+on the local machine alone. Two machines sharing a home over the network then do
+not see each other's locks, and one machine can find a lock held by a process
+that is gone. gatr warns on every call when it finds the state directory on NFS,
+SMB/CIFS, FUSE, 9P, Ceph, AFS or Coda (Linux), on a mount macOS does not mark
+local, or on a network drive (Windows); set `GATR_DIR` to a local directory.
 
 ## Low compute mode
 
@@ -175,6 +195,75 @@ While it is on:
 `status` shows the mode first (`mode:` in text, `"mode"` in `--json`).
 
 GPU use is not limited: low compute mode does nothing about GPU work.
+
+## Benchmarks
+
+Wall time per call, measured with
+[hyperfine](https://github.com/sharkdp/hyperfine) by `scripts/bench.sh` against
+the bash `agent-lock` it replaces, each in a state directory of its own. Every
+scenario ran twice, the order of the two tools swapped between rounds. Both
+rounds are shown as hyperfine printed them.
+
+- Machine: AMD Ryzen 9 9950X3D 16-Core Processor
+- OS: Arch Linux, kernel 7.3.7-arch1-1 (x86_64)
+- Date: 2026-12-07T01:30:17Z
+- Load average (1, 5, 15 min): 12.65 9.70 5.24 at the start, 6.64 8.53 5.05 at
+  the end. The perf lock had just waited for two builds to finish, which the
+  load average still counted as the run began.
+- Taken under the machine's perf lock (`agent-lock perf`), so no other agent's
+  heavy job ran meanwhile; the lock does not hold back desktop applications or
+  the OS.
+- Release build of `gatr` 0.1.0.
+
+Windows and macOS have not been measured yet.
+
+### `job -- true`
+
+| Command                  | Mean Wall Time [µs] |  Change | Factor        |
+| :----------------------- | ------------------: | ------: | :------------ |
+| `gatr job -- true`       |        709.1 ± 82.8 |         |               |
+| `agent-lock job -- true` |      3288.3 ± 214.5 | +363.7% | (4.6x slower) |
+
+| Command                  | Mean Wall Time [ms] | Change | Factor        |
+| :----------------------- | ------------------: | -----: | :------------ |
+| `agent-lock job -- true` |           3.3 ± 0.2 |        |               |
+| `gatr job -- true`       |           0.6 ± 0.1 | -82.2% | (5.6x faster) |
+
+### `status`, no jobs
+
+| Command             | Mean Wall Time [µs] |  Change | Factor        |
+| :------------------ | ------------------: | ------: | :------------ |
+| `gatr status`       |        285.4 ± 41.6 |         |               |
+| `agent-lock status` |      1583.3 ± 155.2 | +454.8% | (5.5x slower) |
+
+| Command             | Mean Wall Time [ms] | Change | Factor        |
+| :------------------ | ------------------: | -----: | :------------ |
+| `agent-lock status` |           1.6 ± 0.2 |        |               |
+| `gatr status`       |           0.3 ± 0.0 | -82.0% | (5.5x faster) |
+
+### `perf -- true`, no jobs
+
+| Command                   | Mean Wall Time [µs] |  Change | Factor         |
+| :------------------------ | ------------------: | ------: | :------------- |
+| `gatr perf -- true`       |       636.8 ± 214.7 |         |                |
+| `agent-lock perf -- true` |      7002.1 ± 362.3 | +999.6% | (11.0x slower) |
+
+| Command                   | Mean Wall Time [ms] | Change | Factor         |
+| :------------------------ | ------------------: | -----: | :------------- |
+| `agent-lock perf -- true` |           7.2 ± 1.5 |        |                |
+| `gatr perf -- true`       |           0.6 ± 0.1 | -91.3% | (11.5x faster) |
+
+### `status`, 50 running jobs
+
+| Command             | Mean Wall Time [µs] |   Change | Factor         |
+| :------------------ | ------------------: | -------: | :------------- |
+| `gatr status`       |        500.0 ± 70.8 |          |                |
+| `agent-lock status` |     12728.6 ± 457.9 | +2445.9% | (25.5x slower) |
+
+| Command             | Mean Wall Time [ms] | Change | Factor         |
+| :------------------ | ------------------: | -----: | :------------- |
+| `agent-lock status` |          12.7 ± 0.4 |        |                |
+| `gatr status`       |           0.5 ± 0.1 | -96.1% | (25.5x faster) |
 
 ## Exit statuses
 

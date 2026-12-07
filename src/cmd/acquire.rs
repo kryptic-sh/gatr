@@ -23,15 +23,15 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{Status, refuse_inside_job, setup};
+use super::{Status, ensure, refuse_inside_job, resolve, setup};
 use crate::cli::{HOLD_SUBCOMMAND, MeasureOpts};
 use crate::exit;
-use crate::gate::{self, Measurement, gate_held, inside_perf, read_perf};
+use crate::gate::{self, Measurement, gate_held, inside_perf, measurement_live_quietly, read_perf};
 use crate::identity;
 use crate::log::{self, PARENT_LOG_PREFIX, log};
 use crate::state::{
     DRAIN_MIN, PERF_EXPIRES_MIN, PerfKind, PerfRecord, read_json, remove_if_exists,
-    with_perf_mutex, write_json,
+    set_gate_deadline, with_perf_mutex, write_json,
 };
 use crate::sys;
 use crate::time;
@@ -163,7 +163,7 @@ fn hand_over(mut holder: Child, id: &str) -> Status {
 pub fn hold(opts: MeasureOpts) -> Result<Status, Status> {
     log::to_parent();
     sys::detach_self().map_err(|err| usage_failure(format_args!("cannot detach: {err}")))?;
-    let paths = setup()?;
+    let paths = ensure(resolve()?)?;
 
     // Watches stdin: `true` when perf-acquire acknowledges the id, `false`
     // (and `gone`) when it ends first.
@@ -234,6 +234,8 @@ pub fn hold(opts: MeasureOpts) -> Result<Status, Status> {
 /// What `perf-extend` found under the mutex.
 enum Extend {
     NotHeld,
+    /// The measurement's own lock could not be tried: why.
+    Untried(String),
     Lapsed,
     Draining,
     Extended(u64),
@@ -242,6 +244,8 @@ enum Extend {
 /// What `perf-release` found under the mutex.
 enum Release {
     NotHeld,
+    /// The measurement's own lock could not be tried: why.
+    Untried(String),
     Lapsed,
     ByPerf,
     /// Asked; the holder's pid, for the message if it does not let go.
@@ -258,13 +262,22 @@ const NOT_HELD: &str = "is not held: it lapsed, was released, or never existed";
 pub fn perf_extend(id: &str, expires: Option<u32>) -> Result<Status, Status> {
     let paths = setup()?;
     let minutes = expires.unwrap_or(PERF_EXPIRES_MIN);
+    // Logged once the mutex is let go.
+    let mut said = None;
     let found = with_perf_mutex(&paths, || {
         let Some(mut record) = read_json::<PerfRecord>(&paths.perf)? else {
             return Ok(Extend::NotHeld);
         };
         let now = time::now();
+        // A record a killed measurement left is nobody's to extend, and its
+        // deadline is not the one jobs read for whoever holds `gate` now.
         if record.owner.id != id || record.released {
             return Ok(Extend::NotHeld);
+        }
+        match live(&paths, id, &mut said) {
+            Ok(true) => {}
+            Ok(false) => return Ok(Extend::NotHeld),
+            Err(why) => return Ok(Extend::Untried(why)),
         }
         if record.lapsed(now) {
             return Ok(Extend::Lapsed);
@@ -274,10 +287,14 @@ pub fn perf_extend(id: &str, expires: Option<u32>) -> Result<Status, Status> {
         }
         let expires = time::after_minutes(now, minutes);
         record.expires = Some(expires);
+        set_gate_deadline(&paths.open_gate()?, record.deadline())?;
         write_json(&paths.perf, &record)?;
         Ok(Extend::Extended(expires))
-    })
-    .map_err(|err| {
+    });
+    if let Some(warning) = said {
+        log!("{warning}");
+    }
+    let found = found.map_err(|err| {
         usage_failure(format_args!(
             "cannot rewrite {}: {err}",
             paths.perf.display()
@@ -289,6 +306,7 @@ pub fn perf_extend(id: &str, expires: Option<u32>) -> Result<Status, Status> {
             Ok(0)
         }
         Extend::NotHeld => Err(lost(id, NOT_HELD)),
+        Extend::Untried(why) => Err(usage_failure(why)),
         Extend::Lapsed => Err(lost(id, "lapsed before this extension")),
         Extend::Draining => Err(usage_failure(format_args!(
             "perf lock {id} is still waiting for its jobs to drain; its expiry starts when the drain ends"
@@ -298,12 +316,20 @@ pub fn perf_extend(id: &str, expires: Option<u32>) -> Result<Status, Status> {
 
 pub fn perf_release(id: &str) -> Result<Status, Status> {
     let paths = setup()?;
+    // Logged once the mutex is let go.
+    let mut said = None;
     let found = with_perf_mutex(&paths, || {
         let Some(mut record) = read_json::<PerfRecord>(&paths.perf)? else {
             return Ok(Release::NotHeld);
         };
+        // A record a killed measurement left: nobody holds that lock.
         if record.owner.id != id {
             return Ok(Release::NotHeld);
+        }
+        match live(&paths, id, &mut said) {
+            Ok(true) => {}
+            Ok(false) => return Ok(Release::NotHeld),
+            Err(why) => return Ok(Release::Untried(why)),
         }
         if record.kind == PerfKind::Perf {
             return Ok(Release::ByPerf);
@@ -318,8 +344,11 @@ pub fn perf_release(id: &str) -> Result<Status, Status> {
         } else {
             Release::Asked(record.owner.pid)
         })
-    })
-    .map_err(|err| {
+    });
+    if let Some(warning) = said {
+        log!("{warning}");
+    }
+    let found = found.map_err(|err| {
         usage_failure(format_args!(
             "cannot rewrite {}: {err}",
             paths.perf.display()
@@ -328,11 +357,23 @@ pub fn perf_release(id: &str) -> Result<Status, Status> {
     match found {
         Release::Asked(pid) => wait_for_holder(&paths, id, pid),
         Release::NotHeld => Err(lost(id, NOT_HELD)),
+        Release::Untried(why) => Err(usage_failure(why)),
         Release::Lapsed => Err(lost(id, "lapsed before this release")),
         Release::ByPerf => Err(usage_failure(format_args!(
             "perf lock {id} belongs to `gatr perf`, which releases it when its command exits"
         ))),
     }
+}
+
+/// Whether measurement `id` holds the lock, for a caller holding the
+/// `perf.lock` mutex: what the probe would log goes to `said`, for the caller
+/// to log once it has let go. A probe that fails says so, naming the lock file
+/// rather than leaving the caller to blame `perf.json`.
+fn live(paths: &crate::state::Paths, id: &str, said: &mut Option<String>) -> Result<bool, String> {
+    let (live, warning) = measurement_live_quietly(paths, id)
+        .map_err(|err| format!("cannot try {}: {err}", paths.perf_lock(id).display()))?;
+    *said = warning;
+    Ok(live)
 }
 
 /// Wait until the holder has let go of `gate`, so that the caller's next step

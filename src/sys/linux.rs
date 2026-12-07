@@ -1,5 +1,5 @@
 //! Linux: CPU affinity and I/O priority, and the processes found through
-//! `/proc`, for low compute mode.
+//! `/proc`, for low compute mode; and the filesystem the state lives on.
 
 use std::fs;
 use std::io;
@@ -16,6 +16,44 @@ const IOPRIO_CLASS_SHIFT: u32 = 13;
 const IOPRIO_CLASS_BE: libc::c_int = 2;
 /// The best-effort class's lowest level.
 pub const IOPRIO_BE_LOWEST: libc::c_int = 7;
+
+// Filesystem magic numbers (include/uapi/linux/magic.h), fixed by the kernel
+// ABI, of the filesystems whose files other machines can reach too.
+const NFS_SUPER_MAGIC: u32 = 0x6969;
+const SMB_SUPER_MAGIC: u32 = 0x517B;
+const CIFS_SUPER_MAGIC: u32 = 0xFF53_4D42;
+const SMB2_SUPER_MAGIC: u32 = 0xFE53_4D42;
+const FUSE_SUPER_MAGIC: u32 = 0x6573_5546;
+const V9FS_MAGIC: u32 = 0x0102_1997;
+const CEPH_SUPER_MAGIC: u32 = 0x00C3_6400;
+const AFS_SUPER_MAGIC: u32 = 0x5346_414F;
+const AFS_FS_MAGIC: u32 = 0x6B41_4653;
+const CODA_SUPER_MAGIC: u32 = 0x7375_7245;
+
+/// The name of a network filesystem with magic number `magic`, or `None` for
+/// any other. FUSE counts, as most FUSE filesystems that hold a state
+/// directory (sshfs, rclone, s3fs) reach files on another machine.
+fn network_kind(magic: u32) -> Option<&'static str> {
+    Some(match magic {
+        NFS_SUPER_MAGIC => "NFS",
+        SMB_SUPER_MAGIC => "SMB",
+        CIFS_SUPER_MAGIC | SMB2_SUPER_MAGIC => "SMB/CIFS",
+        FUSE_SUPER_MAGIC => "FUSE",
+        V9FS_MAGIC => "9P",
+        CEPH_SUPER_MAGIC => "Ceph",
+        AFS_SUPER_MAGIC | AFS_FS_MAGIC => "AFS",
+        CODA_SUPER_MAGIC => "Coda",
+        _ => return None,
+    })
+}
+
+/// The kind of network filesystem `path` is on, or `None` for a local one.
+pub fn network_fs(path: &Path) -> io::Result<Option<String>> {
+    let stat = rustix::fs::statfs(path)?;
+    // Truncated on purpose: every magic number is 32 bits wide, and the field
+    // is a signed `long` on 64-bit targets.
+    Ok(network_kind(stat.f_type as u32).map(str::to_owned))
+}
 
 /// The CPUs thread `tid` (this thread for `None`) may run on, ascending.
 pub fn allowed_cpus(tid: Option<Pid>) -> io::Result<Vec<usize>> {
@@ -196,6 +234,55 @@ mod tests {
         let mine = procs.iter().find(|p| p.pid == me).expect("this process");
         assert_eq!(Some(mine.start), start_time(me));
         assert!(!mine.member);
+    }
+
+    #[test]
+    fn network_filesystems_are_told_from_local_ones() {
+        for (magic, kind) in [
+            (NFS_SUPER_MAGIC, "NFS"),
+            (SMB_SUPER_MAGIC, "SMB"),
+            (CIFS_SUPER_MAGIC, "SMB/CIFS"),
+            (SMB2_SUPER_MAGIC, "SMB/CIFS"),
+            (FUSE_SUPER_MAGIC, "FUSE"),
+            (V9FS_MAGIC, "9P"),
+            (CEPH_SUPER_MAGIC, "Ceph"),
+            (AFS_SUPER_MAGIC, "AFS"),
+            (AFS_FS_MAGIC, "AFS"),
+            (CODA_SUPER_MAGIC, "Coda"),
+        ] {
+            assert_eq!(network_kind(magic), Some(kind));
+        }
+        // ext4, tmpfs, btrfs, xfs (magic.h).
+        for local in [0xEF53, 0x0102_1994, 0x9123_683E, 0x5846_5342] {
+            assert_eq!(network_kind(local), None, "{local:#x}");
+        }
+        // The test's own temporary directory is local on every machine this
+        // suite runs on.
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(network_fs(dir.path()).unwrap(), None);
+        assert!(network_fs(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn a_thread_is_pinned_and_lowered_alone() {
+        // On a thread of its own, so the rest of the suite keeps its CPUs and
+        // I/O priority.
+        std::thread::spawn(|| {
+            let tid = rustix::thread::gettid();
+            let cpus = allowed_cpus(Some(tid)).unwrap();
+            assert!(!cpus.is_empty());
+            let last = *cpus.last().unwrap();
+            pin(Some(tid), &[last]).unwrap();
+            assert_eq!(allowed_cpus(None).unwrap(), vec![last]);
+            assert!(thread_start_time(std::process::id(), tid).is_some());
+            lowest_io_priority(tid.as_raw_nonzero().get()).unwrap();
+            // SAFETY: ioprio_get takes integers only.
+            let got = unsafe { libc::syscall(libc::SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0) };
+            let want = (IOPRIO_CLASS_BE << IOPRIO_CLASS_SHIFT) | IOPRIO_BE_LOWEST;
+            assert_eq!(got, libc::c_long::from(want));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

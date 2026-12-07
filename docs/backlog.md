@@ -60,10 +60,78 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
   with their own home, and other users still have separate locks. A container
   that bind-mounts the same home now shares the lock correctly (kernel locks do
   not depend on pid namespaces), which bash could not do.
-- **Network home directories:** advisory locks over NFS/SMB are unreliable;
-  phase 05 only warns.
+- **Network home directories:** advisory locks over NFS/SMB are unreliable, and
+  gatr only warns (`cmd::warn_if_network`, on every call) rather than refusing:
+  a FUSE mount that locks locally works on one machine, and refusing would stop
+  every agent on a machine whose home is mounted. No other Unix than Linux and
+  macOS checks (`sys::network_fs` returns `None` there).
+- **Windows and macOS benchmarks** (left over from phase 05). The README has
+  Linux numbers only. The plan's baselines (`agent-lock job -- true` 0.43–0.46
+  s, `status` 67–71 ms) are from the Windows dev machine, so the comparison that
+  matters most is still to be taken there, under `agent-lock perf`, from Git
+  Bash. `scripts/bench.sh` reads the CPU model from `/proc/cpuinfo` and the load
+  from `/proc/loadavg` (falling back to `uptime`): macOS has neither file, so it
+  needs `sysctl -n machdep.cpu.brand_string` there; Git Bash has both, but its
+  `set -m` process groups (which `stop_jobs` kills) are untested. Two likely
+  Windows blockers, both unverified: `hyperfine -N` runs a command without a
+  shell, so the bash `agent-lock` script would need `bash "$agent_lock" …` there
+  (or the run would drop `-N` on Windows); and `$here` and `$gatr` are MSYS
+  paths inside the quoted command string handed to the native `hyperfine`, which
+  MSYS does not convert, so they would need `cygpath -w` (and the binary is
+  `gatr.exe` there).
 
 ## Coverage notes
+
+- **Phase 05's deadline in `gate` is the file's modification time**
+  (`state::set_gate_deadline`, `state::gate_deadline`), not its content: on
+  Windows `LockFileEx` locks are mandatory for reads and writes, and `std` locks
+  the whole file, so no process but the holder could read a deadline written
+  into a locked `gate`. Verified on Linux only. That Windows lets `perf-extend`
+  and the tests set the times of a file another process holds locked exclusive
+  (`SetFileInformationByHandle`), and lets jobs read them (`fs::metadata`), is
+  verified by CI only. A deadline past 9999-12-31 is stored as that
+  (`LATEST_DEADLINE`); a filesystem that cannot store a time that late clamps
+  it, which still holds jobs back for centuries.
+- **A measurement stopped between taking `gate` and storing its deadline** holds
+  jobs back until the deadline its predecessor stored (or, on a new `gate`, the
+  file's creation time, already past): a killed measurement's deadline is not
+  reset, as nothing runs when it dies. Not tested: no test can stop a process in
+  that instant; the tests store a deadline themselves.
+- **Network filesystem detection is tested only on local directories** (each
+  OS's `sys::network_fs` test, and `sys::linux::network_kind` on magic numbers).
+  No test mounts NFS, SMB or FUSE. macOS (`MNT_LOCAL`) and Windows
+  (`GetVolumePathNameW`, `GetDriveTypeW`) are verified by CI only.
+- **Unsafe audit (phase 05):** no `unsafe` in `src/` outside `src/sys/`
+  (`lib.rs` denies it, `main.rs` forbids it); `tests/protocol.rs` has its own,
+  in the OS probes. Tested directly by unit tests: `sys::unix`
+  `inheritable_dup`, `fd_is_file`, `exit_code`; `sys::linux` `allowed_cpus`,
+  `pin`, `lowest_io_priority`, `thread_start_time`, `processes`, `network_fs`;
+  `sys::macos` `start_time`, `in_background`, `processes`, `network_fs`;
+  `sys::windows` `exit_code`, `job_object_running`, `in_job_object`,
+  `follow_mode` (missing job object only), `process_affinity`, `SignalGuard`,
+  `network_fs`. Through the protocol suite only: `SignalGuard` on Unix (the
+  signal cases), `detach_self` and `detach_command` (every `perf-acquire` case),
+  `lowest_niceness`, `sys::macos::background` and `JobObject` with its limits
+  (the low compute cases). `sys::linux::threads` has no assertion of its own:
+  listing `/proc/<pid>/task` while other threads exit can skip entries, so a
+  unit test asserting a thread is listed was flaky under the parallel test
+  runner; `limit` copes by looking again.
+- **Miri covers the unit tests of every module but `sys`**: the `miri` CI job
+  runs `--lib -- --skip sys::`, so a new or renamed module's tests are covered
+  without a change there. Isolation is off because the record tests use
+  temporary files.
+  `gate::tests::probes_of_a_measurement_lock_never_take_each_other_for_its_holder`
+  is ignored under Miri (thousands of file locks from 8 threads, too slow
+  there); it runs in every other job. The integration tests never run under
+  Miri: they start processes.
+- **The leak guard's macOS and Windows verdicts come from CI alone;** locally it
+  ran on Linux only.
+- **Sanitising is hudr's set** (C0, DEL, C1, U+202A–U+202E, U+2066–U+2069). The
+  other BiDi marks (U+200E, U+200F, U+061C) are kept: they change the direction
+  of neutral characters near them but cannot reverse a run of text.
+  `Owner::describe` and `Owner::command_line` sanitise, so the log messages that
+  name a job or a measurement (waiting, bypassing, drain lists, `clean`) are
+  sanitised too, besides `status`.
 
 - **Phase 04 on macOS and Windows is verified by CI only.** Linux runs every low
   compute test locally. Not run locally: `sys::macos` (the `libproc` process
@@ -190,6 +258,11 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
   and a program that closed it would still run in the job object.
 
 ## Considered and declined
+
+- **`cargo machete` in `cron.yml`** (phase 05's plan listed it beside `deny` and
+  `audit`). Declined: an unused dependency can only arrive in a commit, and
+  `ci.yml` already runs `cargo machete` on every commit. `deny` and `audit` stay
+  in `cron.yml` because a new advisory can land on a tree that has not changed.
 
 - **`status` and `clean` taking `gate` exclusive before removing a dead entry**
   (the phase 02 plan's first design, guarding the instant between a job creating

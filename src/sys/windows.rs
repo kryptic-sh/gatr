@@ -1,6 +1,6 @@
 //! Windows: a detached holder, a console control handler while a command
-//! runs, and the job objects that keep a job's entry alive and carry low
-//! compute mode's limits.
+//! runs, the job objects that keep a job's entry alive and carry low compute
+//! mode's limits, and the kind of drive the state lives on.
 //!
 //! Not run locally: CI's windows runner is the only verification.
 
@@ -9,6 +9,7 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
+use std::path::Path;
 use std::process::{Command, ExitStatus};
 
 use windows_sys::Win32::Foundation::{
@@ -16,6 +17,7 @@ use windows_sys::Win32::Foundation::{
     SetHandleInformation, SetLastError, TRUE,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
 use windows_sys::Win32::System::Console::{
     CTRL_BREAK_EVENT, CTRL_C_EVENT, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
     STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
@@ -35,6 +37,9 @@ use windows_sys::core::BOOL;
 // Process creation flags (winbase.h), fixed by the Win32 ABI.
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+// GetDriveTypeW's answer for a network drive (winbase.h), fixed by the Win32
+// ABI.
+const DRIVE_REMOTE: u32 = 4;
 // Job object access rights (winnt.h), fixed by the Win32 ABI.
 const JOB_OBJECT_SET_ATTRIBUTES: u32 = 0x0002;
 const JOB_OBJECT_QUERY: u32 = 0x0004;
@@ -335,7 +340,68 @@ pub fn in_job_object(name: &str) -> io::Result<bool> {
     Ok(member != FALSE)
 }
 
+/// The longest path Windows takes, in UTF-16 units (extended-length paths),
+/// fixed by the Win32 API.
+const MAX_LONG_PATH: usize = 32_768;
+
+/// `"a network drive"` when `path` is on one (a mapped drive letter, a UNC
+/// share), else `None`.
+pub fn network_fs(path: &Path) -> io::Result<Option<String>> {
+    // Made absolute first: the root of a relative path is longer than it.
+    let absolute = std::path::absolute(path)?;
+    let wide_path: Vec<u16> = absolute.as_os_str().encode_wide().chain([0]).collect();
+    // As long as any path can be: a junction's volume may have a longer root.
+    let mut root = vec![0u16; MAX_LONG_PATH];
+    let len = u32::try_from(root.len()).map_err(io::Error::other)?;
+    // SAFETY: `wide_path` is NUL-terminated; `root` is writable for `len`
+    // UTF-16 units, the length passed, and GetVolumePathNameW writes a
+    // NUL-terminated string within it.
+    if unsafe { GetVolumePathNameW(wide_path.as_ptr(), root.as_mut_ptr(), len) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `root` holds the NUL-terminated root GetVolumePathNameW wrote.
+    let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+    Ok((kind == DRIVE_REMOTE).then(|| "a network drive".to_owned()))
+}
+
 /// A command's exit code, all 32 bits of it.
 pub fn exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(crate::exit::USAGE.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::process::ExitStatusExt;
+
+    #[test]
+    fn exit_codes_keep_all_32_bits() {
+        assert_eq!(exit_code(ExitStatus::from_raw(3)), 3);
+        assert_eq!(
+            exit_code(ExitStatus::from_raw(0xC000_013A)),
+            0xC000_013A_u32 as i32
+        );
+    }
+
+    #[test]
+    fn a_missing_job_object_is_not_running_and_has_no_members() {
+        let name = r"Local\gatr-test-no-such-job-object";
+        assert!(!job_object_running(name).unwrap());
+        assert!(!in_job_object(name).unwrap());
+        assert!(follow_mode(name, JobLimits::Lifted(1)).unwrap().is_none());
+    }
+
+    #[test]
+    fn this_process_has_an_affinity_and_a_console_handler_comes_and_goes() {
+        assert_ne!(process_affinity().unwrap(), 0);
+        drop(SignalGuard::install().unwrap());
+    }
+
+    #[test]
+    fn a_local_directory_is_not_on_a_network_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(network_fs(dir.path()).unwrap(), None);
+        // Relative to the current directory, which is local too.
+        assert_eq!(network_fs(Path::new(".")).unwrap(), None);
+    }
 }

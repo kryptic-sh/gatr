@@ -8,10 +8,13 @@ mod mode;
 mod perf;
 mod status;
 
+use std::path::Path;
+
 use crate::cli::Command;
 use crate::exit;
 use crate::log::log;
 use crate::state::Paths;
+use crate::sys;
 
 /// An exit status: the wrapped command's own, or one from [`exit`].
 pub type Status = i32;
@@ -32,8 +35,17 @@ pub fn run(cmd: Command) -> Status {
     result.unwrap_or_else(|status| status)
 }
 
-/// The state directory's paths, without creating anything.
+/// The state directory's paths, without creating anything, warning when it
+/// is on a network filesystem.
 fn paths() -> Result<Paths, Status> {
+    let paths = resolve()?;
+    warn_if_network(&paths.dir);
+    Ok(paths)
+}
+
+/// The state directory's paths, without a word about its filesystem: for the
+/// `perf-acquire` holder, whose `perf-acquire` has said it already.
+fn resolve() -> Result<Paths, Status> {
     Paths::resolve().map_err(|err| {
         log!("{err}");
         Status::from(exit::USAGE)
@@ -42,12 +54,47 @@ fn paths() -> Result<Paths, Status> {
 
 /// The state directory's paths, creating the directories if missing.
 fn setup() -> Result<Paths, Status> {
-    let paths = paths()?;
+    ensure(paths()?)
+}
+
+/// Create `paths`' directories if missing.
+fn ensure(paths: Paths) -> Result<Paths, Status> {
     paths.ensure().map_err(|err| {
         log!("cannot create {}: {err}", paths.jobs.display());
         Status::from(exit::USAGE)
     })?;
     Ok(paths)
+}
+
+/// Say so when `dir` (or, before it exists, the nearest directory above it
+/// that does) is on a network filesystem: the file locks everything here
+/// rests on may not hold there. Called once per run.
+fn warn_if_network(dir: &Path) {
+    let Some(existing) = dir
+        .ancestors()
+        .map(|p| {
+            if p.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                p
+            }
+        })
+        .find(|p| p.exists())
+    else {
+        return;
+    };
+    match sys::network_fs(existing) {
+        Ok(Some(kind)) => log!(
+            "WARNING: the state directory {} is on {kind}, where file locks may \
+             not hold (see README.md); set GATR_DIR to a local directory",
+            dir.display()
+        ),
+        Ok(None) => {}
+        Err(err) => log!(
+            "cannot tell whether {} is on a network filesystem: {err}",
+            existing.display()
+        ),
+    }
 }
 
 /// Refuse a measurement started inside a job: it would wait for that job to
