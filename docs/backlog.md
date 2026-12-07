@@ -94,6 +94,21 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
 - **`ci.yml` does not pass `prettier --check`** (inherited; hudr's fails the
   same way). Formatting only; run `prettier --write .github/workflows/ci.yml` in
   a change of its own.
+- **msys tools other than bash still get std's quoting on Windows** (raised in
+  the review of `src/resolve.rs`, v0.1.1). Since v0.1.1 a bare name follows PATH
+  order, so `sort`, `grep`, `find` and `tar` can resolve to Git's `usr\bin` msys
+  programs, which re-parse their command line (a `'` quotes, `*.c` and `@file`
+  expand). Only bash gets `resolve::msys_arg` quoting. Fix: use the same quoting
+  for any program whose directory holds `msys-2.0.dll` (or `cygwin1.dll`), with
+  Windows tests like the bash ones. Unverified in CI; std's quoting already
+  reached these programs in v0.1.0 when they came first on PATH.
+- **Extensionless scripts are not found by bare name on Windows.** In
+  `resolve::candidates` a bare name without an extension is tried only with each
+  `PATHEXT` extension, never as typed, so `foo` (a `#!` file in a PATH
+  directory) exits 127 where Git Bash would run it. Trying it as typed would let
+  npm's sh shim `npm` win over `npm.cmd`; a fix would try it last, after every
+  `PATHEXT` candidate in every PATH directory, and only for a file starting with
+  `#!`.
 
 ## Coverage notes
 
@@ -279,17 +294,21 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
 
 ## Behaviour that surprised us
 
-- **The `x86_64-apple-darwin` build can be cancelled before it starts.** On CI
-  run 47783899053 (commit `88f12b0`, 2026-12-07), attempt 1's "Build
+- **The `x86_64-apple-darwin` build can be cancelled before it starts**, and it
+  recurs on push runs to `main`. Twice on 2026-12-07, attempt 1's "Build
   x86_64-apple-darwin" job (`build` matrix, runner `macos-latest`) sat queued
-  for about 15 minutes with no steps run, then was cancelled, which turned
-  `CI result` red. `gh run rerun <id> --failed` passed. Cause unverified;
-  GitHub's macOS runner capacity is the likely one. The same can stall a tag's
-  release run: rerun the failed jobs there too, never re-tag.
-- **A new AUR package is visible on the web before the RPC knows it.** After
-  `gatr-bin`'s first push, its page (`/packages/gatr-bin`) and cgit showed it at
-  once, while the RPC `info` endpoint returned no results for a while. Verify a
-  new AUR package by its page, not the RPC.
+  for about 15 minutes with no runner and no steps, then was cancelled, which
+  turned `CI result` red: run 47783899053 (commit `88f12b0`) and run 47822013457
+  (commit `fd6f356`). Both times `gh run rerun <id> --failed` passed. Cause
+  unverified (GitHub's macOS runner capacity or its cap on concurrent macOS jobs
+  are guesses). The same can stall a tag's release run: rerun the failed jobs
+  there too, never re-tag.
+- **The AUR web page and RPC lag behind its git repository.** After `gatr-bin`'s
+  first push the page and cgit showed it while the RPC `info` endpoint returned
+  nothing; after the 0.1.1 push the git repository held `gatr-bin 0.1.1-1` while
+  the page, the RPC and cgit's `plain` view still showed 0.1.0-1. Verify an AUR
+  update by `git ls-remote` or a clone of
+  `https://aur.archlinux.org/gatr-bin.git`, not the page or the RPC.
 
 ## Considered and declined
 
