@@ -238,3 +238,36 @@ pub fn exit_code(status: ExitStatus) -> i32 {
         .or_else(|| status.signal().map(|sig| 128 + sig))
         .unwrap_or(crate::exit::USAGE.into())
 }
+
+/// A process, as low compute mode looks at one job's entry lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    /// When it started, in the OS's own units: told apart from a later
+    /// process given the same pid.
+    pub start: u64,
+    /// It holds the entry lock open.
+    pub holds: bool,
+    /// It holds the entry lock as a member of the job: through the locked
+    /// open file description (Linux), or a descriptor that survives `exec`
+    /// (macOS, which cannot tell descriptions apart).
+    pub member: bool,
+}
+
+/// The niceness at which a process runs last.
+pub const LOWEST_NICENESS: i32 = 19;
+
+/// Lower process `pid`'s priority (this process, or on Linux this thread, for
+/// `None`; on Linux a `pid` is a thread id) to niceness
+/// [`LOWEST_NICENESS`], absolutely rather than by an increment. A niceness
+/// already there or above (macOS allows 20) is left as it is. Returns
+/// whether it changed anything.
+pub fn lowest_niceness(pid: Option<rustix::process::Pid>) -> io::Result<bool> {
+    use rustix::process::{getpriority_process, setpriority_process};
+    if getpriority_process(pid)? >= LOWEST_NICENESS {
+        return Ok(false);
+    }
+    setpriority_process(pid, LOWEST_NICENESS)?;
+    Ok(true)
+}

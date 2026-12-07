@@ -5,6 +5,7 @@
 //! - `perf.json`: the current measurement's record, rewritten only under the
 //!   `perf.lock` mutex.
 //! - `jobs/<id>.lock` + `jobs/<id>.json`: one pair per running job.
+//! - `mode`: present while low compute mode is on (see `mode.rs`).
 //! - `.NAME.tmp`: a record being written, renamed over `NAME` when complete.
 
 use std::env;
@@ -39,6 +40,7 @@ pub struct Paths {
     pub perf: PathBuf,
     pub perf_mutex: PathBuf,
     pub jobs: PathBuf,
+    pub mode: PathBuf,
 }
 
 /// Why the state directory could not be found.
@@ -80,6 +82,7 @@ impl Paths {
             perf: dir.join("perf.json"),
             perf_mutex: dir.join("perf.lock"),
             jobs: dir.join("jobs"),
+            mode: dir.join("mode"),
             dir,
         }
     }
@@ -235,6 +238,10 @@ pub struct Owner {
     /// A job's job object (Windows), when it runs in one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_object: Option<String>,
+    /// The CPUs a job's `gatr` could use as it started (Linux, Windows),
+    /// which `gatr mode normal` gives the job back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<Vec<usize>>,
 }
 
 impl Owner {
@@ -329,27 +336,6 @@ impl PerfRecord {
     }
 }
 
-/// The compute mode. Phase 02 has no mode file yet, so it is always
-/// [`Mode::Normal`]; `gatr mode` and low compute mode come in phase 04.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Mode {
-    Normal,
-}
-
-impl fmt::Display for Mode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Mode::Normal => f.write_str("normal"),
-        }
-    }
-}
-
-/// The current compute mode; always normal until phase 04 adds the mode file.
-pub fn read_mode(_paths: &Paths) -> Mode {
-    Mode::Normal
-}
-
 /// Whether `id` is one `gatr` makes: ASCII letters, digits, `.`, `_` and `-`,
 /// not starting with `.`. Only such an id is ever joined into a path.
 pub fn valid_id(id: &str) -> bool {
@@ -378,6 +364,7 @@ mod tests {
                 pid: 1,
                 started: 0,
                 job_object: None,
+                cpus: None,
             },
             kind: PerfKind::Perf,
             draining,

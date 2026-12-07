@@ -13,9 +13,6 @@ measurement runs alone. Every agent harness running under one user's home
 ("gaming") mode caps agent work while the user needs the machine. Part of the
 [kryptic.sh](https://kryptic.sh) suite.
 
-Every command works except `mode`, which reports that it is not implemented yet
-and exits 2 (`status` shows `mode: normal`).
-
 ## Usage
 
 ```
@@ -53,6 +50,8 @@ Options stop at `--` or at the first word that is not an option, so
 - **`clean`** removes what processes that ended left behind. Nothing else ever
   needs it: the kernel frees a dead process's locks at once, and the next
   measurement removes what it finds ended.
+- **`mode`** prints `normal` or `low-compute`; `mode low-compute` (or `gaming`)
+  and `mode normal` switch it (see below).
 
 Locks are the operating system's own file locks, which the kernel releases when
 their holder exits, however it exits: a killed measurement never holds anyone
@@ -101,16 +100,92 @@ default).
 `gatr --completions SHELL` (bash, zsh, fish, powershell, elvish, nushell) and
 `gatr --man` write shell completions and the man page to stdout.
 
+## Low compute mode
+
+Low compute ("gaming") mode gives the machine back to its user while agents keep
+working. It is the file `mode` in the state directory: `gatr mode low-compute`
+writes it, `gatr mode normal` removes it. A file holding anything but
+`low-compute` still reads as on, with a warning, so a damaged file never hands
+the machine back to the agents.
+
+While it is on:
+
+- **Every job that starts** runs at the lowest priority, with the build tools'
+  parallelism variables (`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`,
+  `RAYON_NUM_THREADS`, `GOMAXPROCS`, `CMAKE_BUILD_PARALLEL_LEVEL`) capped at 2:
+  a lower value already set is kept, anything else becomes 2. `MAKEFLAGS` gets a
+  `-j2` after make's own flags and before any ` -- VAR=value` part, unless it
+  already holds a count of 2 or less (`-jN`, `-j N`, `--jobs=N`, `--jobs N`); a
+  bare `-j` (unlimited) is capped. The limits per OS:
+  - **Linux:** pinned to the 2 highest-numbered CPUs it may use (the same 2 for
+    every job, so all jobs share them), niceness 19, and the lowest best-effort
+    I/O priority (not the idle class, which can starve a build).
+  - **macOS:** niceness 19 and the background band (`PRIO_DARWIN_BG`: efficiency
+    cores on Apple Silicon, throttled I/O). macOS has no CPU affinity API, so
+    jobs are not pinned, and say so.
+  - **Windows:** the job's job object holds every process in it to the Idle
+    priority class, on the 2 highest CPUs of `gatr`'s affinity mask.
+
+  `gatr` sets these on itself (on Windows, on the job object) just before it
+  starts the command, which inherits them; the command is not run behind `nice`
+  or `taskset`, so a command is started the same way in either mode. A limit the
+  system refuses (in a container, say) is logged, and the job runs without it.
+  The job's log line says what was applied and what was not.
+
+- **Jobs already running follow the mode** when it changes (switching to the
+  mode already on does nothing). `gatr mode low-compute` puts the same limits on
+  every process of every registered job; `gatr mode normal` lifts what can be
+  lifted:
+  - **Linux:** a job's processes are those holding its entry lock through the
+    open file description its `gatr job` locked (the one the command and what it
+    starts inherit), and everything they started; each of their threads gets
+    niceness 19 and the I/O priority, and, if it is still on the CPUs the job
+    started with, is pinned to the 2 highest of them. `gatr mode normal` puts
+    threads still on those 2 back on the job's CPUs. A thread that chose its own
+    CPUs keeps them either way.
+  - **macOS:** a job's processes are its `gatr job` and every process holding
+    its entry lock through a descriptor that survives `exec`, and everything
+    they started; each gets niceness 19 and the background band.
+    `gatr mode normal` leaves the band, since a process may have chosen it
+    itself. Start times there are wall-clock times, so a clock stepped back
+    between a job process's start and its child's can leave that child out of
+    the job: it then misses the limits, and no process outside the job is
+    changed for it.
+  - **Windows:** the job object's limits change in place; `gatr mode normal`
+    restores the Normal priority class on the CPUs the job's `gatr` recorded as
+    it started (the caller's own CPUs only for an entry that recorded none).
+
+  A Unix process cannot lower its niceness again without privilege, so running
+  jobs stay at niceness 19 until they end, and no running process's environment
+  can change, so they keep the parallelism caps; `gatr mode normal` says so.
+  Each process is checked to be the one found (its start time) just before it is
+  changed, and a child is followed only if it started no earlier than its
+  parent, so a parent's pid reused during the look does not adopt another
+  process's children. What can still be changed outside a job: on macOS a
+  process that opened a job's entry lock file without close-on-exec, and
+  descendants of it; and on any Unix a process whose pid or thread id is given
+  up and reused in the instant between that check and the change, which
+  `gatr mode` reports when it notices afterwards.
+
+- **Measurements are refused:** `perf` and `perf-acquire` exit 5. One still
+  waiting for the lock or for the jobs to drain when the mode comes on gives up
+  with 5 and releases what it holds. A measurement already running goes on, and
+  `perf-extend` and `perf-release` still serve it.
+
+`status` shows the mode first (`mode:` in text, `"mode"` in `--json`).
+
+GPU use is not limited: low compute mode does nothing about GPU work.
+
 ## Exit statuses
 
-| Status        | Meaning                                                                          |
-| ------------- | -------------------------------------------------------------------------------- |
-| command's own | `job`, `perf`: the wrapped command's status (128+N for a signal on Unix)         |
-| 126, 127      | `job`, `perf`: the command could not be started (127: not found)                 |
-| 2             | usage error, or a gatr failure                                                   |
-| 3             | the measurement's lock lapsed before it was released, or `ID` holds no lock      |
-| 4             | `perf`/`perf-acquire` gave up waiting for jobs; nothing measured                 |
-| 5             | `perf`/`perf-acquire` refused or gave up: low compute mode is on (not yet built) |
+| Status        | Meaning                                                                     |
+| ------------- | --------------------------------------------------------------------------- |
+| command's own | `job`, `perf`: the wrapped command's status (128+N for a signal on Unix)    |
+| 126, 127      | `job`, `perf`: the command could not be started (127: not found)            |
+| 2             | usage error, or a gatr failure                                              |
+| 3             | the measurement's lock lapsed before it was released, or `ID` holds no lock |
+| 4             | `perf`/`perf-acquire` gave up waiting for jobs; nothing measured            |
+| 5             | `perf`/`perf-acquire` refused or gave up: low compute mode is on            |
 
 ## Installation
 

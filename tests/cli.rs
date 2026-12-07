@@ -90,24 +90,6 @@ fn usage_errors_exit_with_usage_status() {
 }
 
 #[test]
-fn mode_says_it_is_not_implemented_and_exits_with_usage_status() {
-    let home = tempfile::tempdir().unwrap();
-    for args in [&["mode"][..], &["mode", "gaming"], &["mode", "normal"]] {
-        let out = gatr(home.path(), args);
-        assert_eq!(
-            out.status.code(),
-            Some(i32::from(exit::USAGE)),
-            "{args:?}: stderr: {}",
-            stderr(&out)
-        );
-        assert_eq!(
-            stderr(&out).trim(),
-            "gatr: mode is not implemented in this build"
-        );
-    }
-}
-
-#[test]
 fn completions_and_man_page_are_written_to_stdout() {
     let home = tempfile::tempdir().unwrap();
     for shell in ["bash", "zsh", "fish", "powershell", "elvish", "nushell"] {

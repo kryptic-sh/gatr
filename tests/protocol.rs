@@ -74,6 +74,7 @@
 //! `perf_after_closing_the_entry_is_still_refused` (Unix).
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -112,6 +113,11 @@ const HELPER_ARGS: [&str; 4] = ["helper", "--exact", "--nocapture", "--quiet"];
 /// - `spawn`: start `gate NAME-child`, and exit without waiting for it.
 /// - `locker`: start `gate NAME-child` with `M/NAME.lock` as its standard
 ///   input, lock that file, then `gate`.
+/// - `probe`: write what [`probe_values`] sees to `M/NAME.probe`.
+/// - `probes`: the same to `M/NAME.0.probe`, then to `M/NAME.K.probe` each
+///   time `M/NAME.K.ask` appears, until it may exit as `gate` does. With
+///   `GATR_TEST_HOLD` set, it holds that file open meanwhile (see [`hold`]);
+///   with `GATR_TEST_PIN` set (Linux), it first pins itself to that CPU.
 #[test]
 fn helper() {
     let Some(role) = env::var_os(ROLE) else {
@@ -164,9 +170,202 @@ fn helper() {
             child.wait().unwrap();
             code
         }
+        Some("probe") => {
+            write_probe(&m.join(format!("{name}.probe")));
+            0
+        }
+        Some("probes") => {
+            let _held = env::var_os(HOLD).map(|path| hold(Path::new(&path)));
+            #[cfg(target_os = "linux")]
+            if let Some(cpu) = env::var_os(PIN) {
+                pin_self(cpu.to_str().unwrap().parse().unwrap());
+            }
+            let mut k = 0;
+            loop {
+                write_probe(&m.join(format!("{name}.{k}.probe")));
+                k += 1;
+                let ask = m.join(format!("{name}.{k}.ask"));
+                while !ask.exists() && !may_exit(&m, &name) {
+                    thread::sleep(TICK);
+                }
+                if !ask.exists() {
+                    break 0;
+                }
+            }
+        }
         other => panic!("unknown helper role {other:?}"),
     };
     std::process::exit(code);
+}
+
+/// A file the `probes` helper holds open.
+const HOLD: &str = "GATR_TEST_HOLD";
+
+/// A CPU the `probes` helper pins all its threads to (Linux).
+#[cfg(target_os = "linux")]
+const PIN: &str = "GATR_TEST_PIN";
+
+/// Hold `path` open as someone outside a job would: opened anew, as `std`
+/// opens files (close-on-exec), and on Linux also a copy without that flag,
+/// as a shell's `exec 9<FILE` would leave for what it runs.
+#[cfg(target_os = "linux")]
+fn hold(path: &Path) -> Vec<File> {
+    let file = File::open(path).unwrap();
+    vec![File::from(rustix::io::dup(&file).unwrap()), file]
+}
+
+/// See the Linux version. macOS cannot tell a copy without close-on-exec
+/// from a job's inherited one, so none is held there.
+#[cfg(not(target_os = "linux"))]
+fn hold(path: &Path) -> Vec<File> {
+    vec![File::open(path).unwrap()]
+}
+
+/// Pin every thread of this process to `cpu`, as a program choosing its
+/// own CPUs does.
+#[cfg(target_os = "linux")]
+fn pin_self(cpu: usize) {
+    let mut set = rustix::thread::CpuSet::new();
+    set.set(cpu);
+    for entry in fs::read_dir("/proc/self/task").unwrap() {
+        let tid: i32 = entry
+            .unwrap()
+            .file_name()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        rustix::thread::sched_setaffinity(rustix::process::Pid::from_raw(tid), &set).unwrap();
+    }
+}
+
+/// Whether a helper waiting as `name` may exit: `M/NAME.go` or `M/ALL.go`
+/// exists, or `M` is gone.
+fn may_exit(m: &Path, name: &str) -> bool {
+    m.join(format!("{name}.go")).exists() || m.join("ALL.go").exists() || !m.exists()
+}
+
+/// Write [`probe_values`] to `path` as `KEY=VALUE` lines, whole.
+fn write_probe(path: &Path) {
+    let text: String = probe_values()
+        .iter()
+        .map(|(k, v)| format!("{k}={v}\n"))
+        .collect();
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, text).unwrap();
+    fs::rename(&tmp, path).unwrap();
+}
+
+/// What low compute mode changes, as this process sees it: the parallelism
+/// variables (`unset` when not set), and its priority and CPUs as its OS can
+/// tell them (see [`os_probe`]).
+fn probe_values() -> BTreeMap<String, String> {
+    let mut values: BTreeMap<String, String> = PARALLELISM
+        .iter()
+        .chain(["MAKEFLAGS"].iter())
+        .map(|var| {
+            let value = env::var(var).unwrap_or_else(|_| "unset".to_owned());
+            ((*var).to_owned(), value)
+        })
+        .collect();
+    values.extend(os_probe());
+    values
+}
+
+/// The parallelism variables low compute mode caps.
+const PARALLELISM: [&str; 5] = [
+    "CARGO_BUILD_JOBS",
+    "RUST_TEST_THREADS",
+    "RAYON_NUM_THREADS",
+    "GOMAXPROCS",
+    "CMAKE_BUILD_PARALLEL_LEVEL",
+];
+
+/// Linux: `cpus` (`Cpus_allowed_list`), `nice` and `io` (the raw
+/// `ioprio_get` value) of this thread.
+#[cfg(target_os = "linux")]
+fn os_probe() -> Vec<(String, String)> {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let cpus = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let nice = rustix::process::getpriority_process(None).unwrap();
+    // SAFETY: ioprio_get takes two integers and touches no memory.
+    let io = unsafe { libc::syscall(libc::SYS_ioprio_get, 1, 0) };
+    assert!(io >= 0, "ioprio_get: {}", std::io::Error::last_os_error());
+    vec![
+        ("cpus".to_owned(), cpus),
+        ("nice".to_owned(), nice.to_string()),
+        ("io".to_owned(), io.to_string()),
+    ]
+}
+
+/// macOS: `nice`, and `darwinbg`: the background band bits of this
+/// process's `pbi_flags` (`PROC_FLAG_DARWINBG` 0x8000, set by itself or
+/// inherited; `PROC_FLAG_EXT_DARWINBG` 0x10000, set by another process), in
+/// hex, 0 outside the band. `getpriority(PRIO_DARWIN_PROCESS, 0)` would read
+/// only the first.
+#[cfg(target_os = "macos")]
+fn os_probe() -> Vec<(String, String)> {
+    let nice = rustix::process::getpriority_process(None).unwrap();
+    // SAFETY: plain integers and arrays of them; all-zero is valid, and
+    // PROC_PIDTBSDINFO writes exactly one proc_bsdinfo into the buffer of
+    // that size.
+    let info = unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let got = libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        );
+        assert_eq!(
+            got,
+            size,
+            "proc_pidinfo: {}",
+            std::io::Error::last_os_error()
+        );
+        info
+    };
+    let bg = info.pbi_flags & (0x8000 | 0x10000);
+    vec![
+        ("nice".to_owned(), nice.to_string()),
+        ("darwinbg".to_owned(), format!("{bg:#x}")),
+    ]
+}
+
+/// Windows: `winprio`, the process's priority class, and `affinity`, its
+/// affinity mask in hex.
+#[cfg(windows)]
+fn os_probe() -> Vec<(String, String)> {
+    use windows_sys::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass, GetProcessAffinityMask,
+        IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    };
+    // SAFETY: a pseudo-handle that needs no closing, and pointers to locals.
+    let (class, process) = unsafe {
+        let (mut process, mut system) = (0usize, 0usize);
+        assert_ne!(
+            GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system),
+            0
+        );
+        (GetPriorityClass(GetCurrentProcess()), process)
+    };
+    let class = match class {
+        IDLE_PRIORITY_CLASS => "Idle".to_owned(),
+        BELOW_NORMAL_PRIORITY_CLASS => "BelowNormal".to_owned(),
+        NORMAL_PRIORITY_CLASS => "Normal".to_owned(),
+        other => format!("{other:#x}"),
+    };
+    vec![
+        ("winprio".to_owned(), class),
+        ("affinity".to_owned(), format!("{process:#x}")),
+    ]
 }
 
 /// This test binary as `gate NAME-child`, inheriting the rest of the
@@ -216,7 +415,7 @@ fn lock_held(path: &Path) -> bool {
 fn gate(m: &Path, name: &str) -> i32 {
     File::create(m.join(format!("{name}.started"))).unwrap();
     // A case that ended removes `M`, possibly before this saw `ALL.go`.
-    while !m.join(format!("{name}.go")).exists() && !m.join("ALL.go").exists() && m.exists() {
+    while !may_exit(m, name) {
         thread::sleep(TICK);
     }
     fs::read_to_string(m.join(format!("{name}.exit")))
@@ -1719,4 +1918,618 @@ fn status_reads_well() {
         "{}",
         e.log("release")
     );
+}
+
+// Low compute mode.
+
+impl Env {
+    /// `gatr mode ARGS`, which must succeed; returns what it printed, its
+    /// stderr appended to `M/mode.log`.
+    fn mode(&self, args: &[&str]) -> String {
+        let mut cmd = self.gatr();
+        cmd.arg("mode")
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out = cmd.output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        let log = self.log_path("mode");
+        let mut all = fs::read_to_string(&log).unwrap_or_default();
+        all.push_str(&err);
+        fs::write(&log, all).unwrap();
+        assert_eq!(code(out.status), 0, "gatr mode {args:?}: {err}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    /// What a probe wrote to `M/FILE`, waiting for it.
+    fn probe(&self, file: &str) -> BTreeMap<String, String> {
+        let path = self.m.join(file);
+        self.wait_until(&format!("{file} is written"), || path.exists());
+        fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect()
+    }
+
+    /// Run the probe as a job named `name`, with every parallelism variable
+    /// set (`RUST_TEST_THREADS` below the cap, the rest above it) or, with
+    /// `unset`, none of them; returns what it saw.
+    fn probe_job(&self, name: &str, unset: bool) -> BTreeMap<String, String> {
+        let mut cmd = self.gatr_helper(&["job", "--"], "probe", name);
+        for var in PARALLELISM {
+            cmd.env_remove(var);
+        }
+        cmd.env_remove("MAKEFLAGS");
+        if !unset {
+            for var in PARALLELISM {
+                cmd.env(var, if var == "RUST_TEST_THREADS" { "1" } else { "7" });
+            }
+            cmd.env("MAKEFLAGS", "-k --no-print-directory");
+        }
+        assert_eq!(self.run(name, cmd), 0, "{}", self.log(name));
+        self.probe(&format!("{name}.probe"))
+    }
+}
+
+/// `value`'s entry in a probe, failing with the whole probe if missing.
+fn field<'a>(probe: &'a BTreeMap<String, String>, key: &str) -> &'a str {
+    probe
+        .get(key)
+        .unwrap_or_else(|| panic!("no {key} in the probe: {probe:?}"))
+}
+
+#[test]
+fn mode_set_and_print() {
+    let e = Env::new();
+    assert_eq!(e.mode(&[]), "normal");
+    assert!(e.status().lines().any(|l| l == "mode: normal"));
+    assert_eq!(e.status_json()["mode"], "normal");
+    assert_eq!(e.mode(&["low-compute"]), "low-compute");
+    assert_eq!(e.mode(&[]), "low-compute");
+    assert!(e.status().lines().any(|l| l == "mode: low-compute"));
+    assert_eq!(e.status_json()["mode"], "low-compute");
+    assert_eq!(e.mode(&["normal"]), "normal");
+    assert!(
+        !e.state.join("mode").exists(),
+        "mode normal left the mode file"
+    );
+    assert_eq!(e.mode(&[]), "normal");
+    assert_eq!(e.mode(&["gaming"]), "low-compute");
+    assert_eq!(e.mode(&[]), "low-compute");
+}
+
+#[test]
+fn mode_unknown_is_refused() {
+    let e = Env::new();
+    for m in ["normal", "low-compute"] {
+        assert_eq!(e.mode(&[m]), m);
+        assert_eq!(
+            e.run_gatr("turbo", &["mode", "turbo"]),
+            i32::from(exit::USAGE)
+        );
+        assert!(
+            e.logged("turbo", "turbo"),
+            "no reason given: {}",
+            e.log("turbo")
+        );
+        assert_eq!(
+            e.run_gatr("two", &["mode", "normal", "gaming"]),
+            i32::from(exit::USAGE)
+        );
+        assert_eq!(e.mode(&[]), m, "a refused mode changed the mode");
+        assert_eq!(e.state.join("mode").exists(), m == "low-compute");
+    }
+}
+
+#[test]
+fn mode_damaged_reads_low_compute() {
+    let e = Env::new();
+    fs::create_dir_all(&e.state).unwrap();
+    for content in ["normal-ish\n", "", "normal"] {
+        fs::write(e.state.join("mode"), content).unwrap();
+        fs::write(e.log_path("mode"), "").unwrap();
+        assert_eq!(e.mode(&[]), "low-compute", "mode file {content:?}");
+        assert!(
+            e.logged("mode", "unexpected mode file"),
+            "no warning for a mode file holding {content:?}: {}",
+            e.log("mode")
+        );
+    }
+    e.release("p");
+    let p = e.bg_gate(&["perf", "--"], "p");
+    assert_eq!(e.wait(p), i32::from(exit::LOW_COMPUTE), "{}", e.log("p"));
+    assert!(!e.started("p"), "perf ran with a damaged mode file");
+    assert_eq!(e.mode(&["normal"]), "normal");
+    assert!(
+        !e.state.join("mode").exists(),
+        "mode normal left the damaged mode file"
+    );
+}
+
+#[test]
+fn low_compute_job_env() {
+    let e = Env::new();
+    let normal = e.probe_job("normal", false);
+    let normal_unset = e.probe_job("normal-unset", true);
+    assert_eq!(e.mode(&["low-compute"]), "low-compute");
+    let low = e.probe_job("low", false);
+    let low_unset = e.probe_job("low-unset", true);
+    for var in PARALLELISM {
+        let above = if var == "RUST_TEST_THREADS" { "1" } else { "7" };
+        let capped = if var == "RUST_TEST_THREADS" { "1" } else { "2" };
+        assert_eq!(field(&normal, var), above, "{var} in normal mode");
+        assert_eq!(field(&low, var), capped, "{var} in low compute mode");
+        assert_eq!(field(&normal_unset, var), "unset", "{var} in normal mode");
+        assert_eq!(
+            field(&low_unset, var),
+            "2",
+            "unset {var} in low compute mode"
+        );
+    }
+    assert_eq!(field(&normal_unset, "MAKEFLAGS"), "unset");
+    assert_eq!(field(&low_unset, "MAKEFLAGS"), "-j2");
+    assert_eq!(field(&normal, "MAKEFLAGS"), "-k --no-print-directory");
+    assert_eq!(field(&low, "MAKEFLAGS"), "-k --no-print-directory -j2");
+    assert!(
+        !e.logged("normal", "low compute mode"),
+        "a job in normal mode ran as low compute: {}",
+        e.log("normal")
+    );
+    assert!(e.logged("low", "low compute mode: "), "{}", e.log("low"));
+}
+
+#[test]
+fn low_compute_makeflags_keep_variable_assignments_last() {
+    let e = Env::new();
+    assert_eq!(e.mode(&["low-compute"]), "low-compute");
+    for (i, (shape, want)) in [
+        ("k -- FOO=bar", "k -j2 -- FOO=bar"),
+        ("-j 1", "-j 1"),
+        ("--jobs=8", "--jobs=8 -j2"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("m{i}");
+        let mut cmd = e.gatr_helper(&["job", "--"], "probe", &name);
+        cmd.env("MAKEFLAGS", shape);
+        assert_eq!(e.run(&name, cmd), 0, "{}", e.log(&name));
+        let probe = e.probe(&format!("{name}.probe"));
+        assert_eq!(field(&probe, "MAKEFLAGS"), want, "MAKEFLAGS {shape:?}");
+    }
+}
+
+/// The CPUs a `Cpus_allowed_list` names, ascending.
+#[cfg(target_os = "linux")]
+fn cpu_set(list: &str) -> Vec<usize> {
+    list.split(',')
+        .flat_map(|part| {
+            let (lo, hi) = part.split_once('-').unwrap_or((part, part));
+            lo.parse::<usize>().unwrap()..=hi.parse::<usize>().unwrap()
+        })
+        .collect()
+}
+
+/// The two highest of `cpus`. Not on macOS, which has no CPU affinity.
+#[cfg(not(target_os = "macos"))]
+fn highest_two<T: Clone>(cpus: &[T]) -> Vec<T> {
+    cpus[cpus.len().saturating_sub(2)..].to_vec()
+}
+
+/// The CPUs set in an affinity mask printed as hex.
+#[cfg(windows)]
+fn mask_cpus(mask: &str) -> Vec<usize> {
+    let mask = usize::from_str_radix(mask.trim_start_matches("0x"), 16).unwrap();
+    (0..usize::BITS as usize)
+        .filter(|c| mask & (1 << c) != 0)
+        .collect()
+}
+
+/// Say on stderr that a check cannot tell low compute from normal here.
+fn cannot_tell(what: &str) {
+    eprintln!("note: {what}: this check cannot tell the modes apart on this machine");
+}
+
+/// The limits a probe that ran in low compute mode must show, against
+/// `own`, the test's own, per OS.
+fn assert_low(own: &BTreeMap<String, String>, low: &BTreeMap<String, String>, what: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let own_cpus = cpu_set(field(own, "cpus"));
+        if own_cpus.len() <= 2 {
+            cannot_tell("pinning to two CPUs");
+        }
+        assert_eq!(
+            cpu_set(field(low, "cpus")),
+            highest_two(&own_cpus),
+            "{what}: not pinned to the two highest CPUs"
+        );
+        assert_eq!(field(low, "nice"), "19", "{what}: niceness");
+        // Best-effort class (2) at level 7.
+        assert_eq!(
+            field(low, "io"),
+            ((2 << 13) | 7).to_string(),
+            "{what}: I/O priority"
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = own;
+        assert_eq!(field(low, "nice"), "19", "{what}: niceness");
+        assert_ne!(
+            field(low, "darwinbg"),
+            "0x0",
+            "{what}: not in the background band"
+        );
+    }
+    #[cfg(windows)]
+    {
+        let own_cpus = mask_cpus(field(own, "affinity"));
+        if own_cpus.len() <= 2 {
+            cannot_tell("pinning to two CPUs");
+        }
+        assert_eq!(field(low, "winprio"), "Idle", "{what}: priority class");
+        assert_eq!(
+            mask_cpus(field(low, "affinity")),
+            highest_two(&own_cpus),
+            "{what}: not pinned to the two highest CPUs"
+        );
+    }
+}
+
+/// The values a probe shows in normal mode, from a job that started in it.
+fn assert_unlimited(own: &BTreeMap<String, String>, probe: &BTreeMap<String, String>, what: &str) {
+    for key in ["cpus", "nice", "io", "darwinbg", "winprio", "affinity"] {
+        assert_eq!(probe.get(key), own.get(key), "{what}: {key}");
+    }
+}
+
+#[test]
+fn low_compute_job_limits() {
+    let e = Env::new();
+    let own = probe_values();
+    if own.get("nice").is_some_and(|n| n == "19") {
+        cannot_tell("niceness 19, the suite's own");
+    }
+    let normal = e.probe_job("normal", false);
+    assert_unlimited(&own, &normal, "a job in normal mode");
+    assert_eq!(e.mode(&["low-compute"]), "low-compute");
+    let low = e.probe_job("low", false);
+    assert_low(&own, &low, "a job in low compute mode");
+    let said = e.log("low");
+    if cfg!(target_os = "macos") {
+        assert!(said.contains("not pinned to CPUs"), "{said}");
+    } else {
+        assert!(said.contains(", pinned to CPUs "), "{said}");
+        assert!(!said.contains("not pinned"), "{said}");
+    }
+}
+
+#[test]
+fn low_compute_refuses_perf() {
+    let e = Env::new();
+    assert_eq!(e.mode(&["gaming"]), "low-compute");
+    e.release("p");
+    let p = e.bg_gate(&["perf", "--"], "p");
+    assert_eq!(e.wait(p), i32::from(exit::LOW_COMPUTE), "{}", e.log("p"));
+    assert!(!e.started("p"), "perf ran its command in low compute mode");
+    assert!(e.gate_free(), "perf kept the lock in low compute mode");
+    assert!(e.logged("p", "low compute mode is on"), "{}", e.log("p"));
+    let (status, out) = e.output("a", &["perf-acquire"]);
+    assert_eq!(status, i32::from(exit::LOW_COMPUTE), "{}", e.log("a"));
+    assert!(out.is_empty(), "perf-acquire printed an id: {out}");
+    assert!(e.logged("a", "low compute mode is on"), "{}", e.log("a"));
+    e.wait_until("the refused holder lets go", || e.gate_free());
+    assert!(
+        e.perf_json().is_none(),
+        "a refused measurement left a record"
+    );
+    assert_eq!(e.mode(&["normal"]), "normal");
+    e.release("q");
+    let q = e.bg_gate(&["perf", "--"], "q");
+    assert_eq!(e.wait(q), 0, "{}", e.log("q"));
+    assert!(e.started("q"), "perf did not run in normal mode");
+    let id = e.acquire(&[]);
+    assert_eq!(
+        e.run_gatr("release", &["perf-release", &id]),
+        0,
+        "{}",
+        e.log("release")
+    );
+}
+
+#[test]
+fn low_compute_ends_drain() {
+    let e = Env::new();
+    let j = e.bg_gate(&["job", "--"], "j");
+    e.wait_until("the job is running", || e.started("j"));
+    let p = e.bg_gate(&["perf", "--"], "p");
+    e.wait_until("the measurement says it waits for the job", || {
+        e.logged("p", "waiting for 1 running job")
+    });
+    assert_eq!(e.mode(&["low-compute"]), "low-compute");
+    assert!(
+        e.logged("mode", "waiting for the jobs to drain gives up"),
+        "mode does not say the draining measurement gives up: {}",
+        e.log("mode")
+    );
+    assert!(
+        e.logged("mode", "job "),
+        "mode does not name the running job: {}",
+        e.log("mode")
+    );
+    assert_eq!(e.wait(p), i32::from(exit::LOW_COMPUTE), "{}", e.log("p"));
+    assert!(e.logged("p", "low compute mode came on"), "{}", e.log("p"));
+    assert!(!e.started("p"), "the measurement ran in low compute mode");
+    assert!(e.gate_free(), "the measurement that gave up kept the lock");
+    assert!(
+        e.perf_json().is_none(),
+        "the measurement that gave up left its record"
+    );
+    assert_eq!(e.jobs_count(), 1, "the running job was not left alone");
+    e.release("j");
+    assert_eq!(e.wait(j), 0);
+}
+
+#[test]
+fn low_compute_lets_measurement_finish() {
+    let e = Env::new();
+    let id = e.acquire(&[]);
+    let b = e.bg_gate(&["perf", "--"], "b");
+    e.wait_until("the second measurement says it waits", || {
+        e.logged("b", "waiting: perf lock held")
+    });
+    assert_eq!(e.mode(&["low-compute"]), "low-compute");
+    assert!(
+        e.logged("mode", "a measurement already running keeps the perf lock"),
+        "{}",
+        e.log("mode")
+    );
+    assert_eq!(e.wait(b), i32::from(exit::LOW_COMPUTE), "{}", e.log("b"));
+    assert!(
+        !e.started("b"),
+        "the waiting measurement ran in low compute mode"
+    );
+    assert_eq!(
+        e.run_gatr("extend", &["perf-extend", &id, "--expires", "5"]),
+        0,
+        "{}",
+        e.log("extend")
+    );
+    assert_eq!(
+        e.run_gatr("release", &["perf-release", &id]),
+        0,
+        "{}",
+        e.log("release")
+    );
+    assert!(e.gate_free());
+}
+
+#[test]
+fn a_running_job_follows_the_mode() {
+    let e = Env::new();
+    let own = probe_values();
+    let r = e.spawn(
+        "r",
+        e.gatr_helper(&["job", "--what", "r", "--"], "probes", "r"),
+    );
+    let before = e.probe("r.0.probe");
+    // A process outside the job, holding the job's entry lock open as
+    // someone looking at it would.
+    let json: Value = serde_json::from_str(&fs::read_to_string(e.job_json("r")).unwrap()).unwrap();
+    let lock = e
+        .state
+        .join("jobs")
+        .join(format!("{}.lock", json["id"].as_str().unwrap()));
+    let mut cmd = Command::new(env::current_exe().unwrap());
+    cmd.args(HELPER_ARGS)
+        .env(ROLE, "probes")
+        .env(NAME, "o")
+        .env(DIR, &e.m)
+        .env(HOLD, &lock)
+        .stdin(Stdio::null());
+    let o = e.spawn("o", cmd);
+    let outside = e.probe("o.0.probe");
+    assert_unlimited(&own, &before, "a job started in normal mode");
+    assert_eq!(e.mode(&["normal"]), "normal");
+    assert!(
+        !e.logged("mode", "job "),
+        "a mode that did not change changed jobs: {}",
+        e.log("mode")
+    );
+
+    assert_eq!(e.mode(&["low-compute"]), "low-compute");
+    assert!(
+        !e.logged("mode", "WARNING"),
+        "the job's processes were not found: {}",
+        e.log("mode")
+    );
+    e.touch("r.1.ask");
+    e.touch("o.1.ask");
+    assert_low(
+        &own,
+        &e.probe("r.1.probe"),
+        "a running job once the mode came on",
+    );
+    assert_eq!(
+        e.probe("o.1.probe"),
+        outside,
+        "the mode changed a process outside the job"
+    );
+
+    assert_eq!(e.mode(&["normal"]), "normal");
+    e.touch("r.2.ask");
+    e.touch("o.2.ask");
+    let after = e.probe("r.2.probe");
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(after["cpus"], own["cpus"], "not back on every CPU");
+        assert_eq!(after["nice"], "19", "niceness was lowered unprivileged?");
+        assert!(e.logged("mode", "cannot lower it"), "{}", e.log("mode"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert_ne!(
+            after["darwinbg"], "0x0",
+            "taken out of a band it may have chosen"
+        );
+        assert_eq!(after["nice"], "19", "niceness was lowered unprivileged?");
+        assert!(e.logged("mode", "the background band"), "{}", e.log("mode"));
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(after["winprio"], "Normal", "priority class not restored");
+        assert_eq!(after["affinity"], own["affinity"], "not back on every CPU");
+    }
+    assert!(e.logged("mode", "parallelism caps"), "{}", e.log("mode"));
+    assert_eq!(
+        e.probe("o.2.probe"),
+        outside,
+        "the mode changed a process outside the job"
+    );
+    e.release("r");
+    e.release("o");
+    assert_eq!(e.wait(r), 0, "{}", e.log("r"));
+    assert_eq!(e.wait(o), 0, "{}", e.log("o"));
+}
+
+/// A thread that chose its own CPUs keeps them: low compute mode pins only
+/// threads still on the CPUs the job started with, and `gatr mode normal`
+/// widens only threads still on the CPUs it pinned them to. And a mode that
+/// does not change does nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_job_that_chose_its_cpus_keeps_them() {
+    let e = Env::new();
+    let own = probe_values();
+    let own_cpus = cpu_set(field(&own, "cpus"));
+    if own_cpus.len() <= 2 {
+        cannot_tell("a thread pinned below the two highest CPUs");
+    }
+    let mine = own_cpus[0].to_string();
+    let mut cmd = e.gatr_helper(&["job", "--what", "p", "--"], "probes", "p");
+    cmd.env(PIN, own_cpus[0].to_string());
+    let p = e.spawn("p", cmd);
+    assert_eq!(field(&e.probe("p.0.probe"), "cpus"), mine);
+    assert_eq!(e.mode(&["normal"]), "normal");
+    e.touch("p.1.ask");
+    assert_eq!(
+        field(&e.probe("p.1.probe"), "cpus"),
+        mine,
+        "mode normal in normal mode widened a job's own pinning"
+    );
+    assert_eq!(e.mode(&["low-compute"]), "low-compute");
+    e.touch("p.2.ask");
+    let low = e.probe("p.2.probe");
+    assert_eq!(
+        field(&low, "cpus"),
+        mine,
+        "low compute mode moved a pinned thread"
+    );
+    assert_eq!(field(&low, "nice"), "19", "the pinned job was not niced");
+    assert_eq!(e.mode(&["normal"]), "normal");
+    e.touch("p.3.ask");
+    assert_eq!(
+        field(&e.probe("p.3.probe"), "cpus"),
+        mine,
+        "mode normal widened a thread that chose its own CPUs"
+    );
+    e.release("p");
+    assert_eq!(e.wait(p), 0, "{}", e.log("p"));
+}
+
+/// A switch takes the `perf.lock` mutex, which a measurement ending its drain
+/// takes too (so that one seen draining sees the new mode), and which keeps
+/// two switches from writing the mode file at once.
+#[test]
+fn a_mode_switch_waits_for_the_perf_mutex() {
+    let e = Env::new();
+    fs::create_dir_all(&e.state).unwrap();
+    let mutex = lock_file(&e.state.join("perf.lock"));
+    mutex.lock().unwrap();
+    let mut cmd = e.gatr();
+    cmd.args(["mode", "low-compute"]);
+    let s = e.spawn("s", cmd);
+    e.stays_false("a switch went ahead while the perf mutex was held", || {
+        e.state.join("mode").exists()
+    });
+    mutex.unlock().unwrap();
+    assert_eq!(e.wait(s), 0, "{}", e.log("s"));
+    assert_eq!(e.mode(&[]), "low-compute");
+}
+
+/// What `gatr job` and `gatr mode` meet under the `perf.lock` mutex is
+/// logged once they let go of it: here a damaged mode file's warning.
+#[test]
+fn warnings_met_under_the_perf_mutex_are_logged() {
+    let e = Env::new();
+    fs::create_dir_all(&e.state).unwrap();
+    fs::write(e.state.join("mode"), "normal-ish\n").unwrap();
+    e.release("j");
+    let j = e.bg_gate(&["job", "--"], "j");
+    assert_eq!(e.wait(j), 0, "{}", e.log("j"));
+    assert!(e.logged("j", "unexpected mode file"), "{}", e.log("j"));
+    assert!(e.logged("j", "low compute mode: "), "{}", e.log("j"));
+    assert_eq!(e.mode(&["low-compute"]), "low-compute");
+    assert!(
+        e.logged("mode", "unexpected mode file"),
+        "{}",
+        e.log("mode")
+    );
+    // A switch that fails still says what it met: the mode file cannot be
+    // removed while a directory stands in its place.
+    fs::remove_file(e.state.join("mode")).unwrap();
+    fs::create_dir(e.state.join("mode")).unwrap();
+    assert_eq!(
+        e.run_gatr("failed", &["mode", "normal"]),
+        i32::from(exit::USAGE)
+    );
+    assert!(
+        e.logged("failed", "treating it as low-compute"),
+        "{}",
+        e.log("failed")
+    );
+    assert!(
+        e.logged("failed", "cannot switch to normal"),
+        "{}",
+        e.log("failed")
+    );
+}
+
+/// A job reads the mode under the same mutex, so that a switch either comes
+/// before it or finds it already limited.
+#[test]
+fn a_job_reads_the_mode_under_the_perf_mutex() {
+    let e = Env::new();
+    assert_eq!(e.mode(&["low-compute"]), "low-compute");
+    let mutex = lock_file(&e.state.join("perf.lock"));
+    mutex.lock().unwrap();
+    e.release("j");
+    let j = e.bg_gate(&["job", "--"], "j");
+    e.stays_false("a job started while the perf mutex was held", || {
+        e.started("j")
+    });
+    mutex.unlock().unwrap();
+    assert_eq!(e.wait(j), 0, "{}", e.log("j"));
+    assert!(e.started("j"));
+    assert!(e.logged("j", "low compute mode: "), "{}", e.log("j"));
+}
+
+#[cfg(unix)]
+#[test]
+fn makeflags_that_are_not_utf8_are_said_to_be_uncapped() {
+    use std::os::unix::ffi::OsStrExt;
+    let e = Env::new();
+    assert_eq!(e.mode(&["low-compute"]), "low-compute");
+    let mut cmd = e.gatr_helper(&["job", "--"], "probe", "n");
+    cmd.env("MAKEFLAGS", std::ffi::OsStr::from_bytes(b"-j8 \xff"));
+    assert_eq!(e.run("n", cmd), 0, "{}", e.log("n"));
+    assert!(
+        e.logged("n", "(MAKEFLAGS not capped: it is not UTF-8)"),
+        "{}",
+        e.log("n")
+    );
+    assert!(e.logged("n", "parallelism 2"), "{}", e.log("n"));
 }

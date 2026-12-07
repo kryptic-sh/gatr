@@ -8,7 +8,9 @@ mod cmd;
 pub mod exit;
 mod gate;
 mod identity;
+mod limit;
 mod log;
+mod mode;
 mod run;
 mod state;
 #[allow(unsafe_code)]

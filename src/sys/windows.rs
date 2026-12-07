@@ -1,5 +1,6 @@
 //! Windows: a detached holder, a console control handler while a command
-//! runs, and the job objects that keep a job's entry alive.
+//! runs, and the job objects that keep a job's entry alive and carry low
+//! compute mode's limits.
 //!
 //! Not run locally: CI's windows runner is the only verification.
 
@@ -20,18 +21,26 @@ use windows_sys::Win32::System::Console::{
     STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation, OpenJobObjectW,
-    QueryInformationJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_AFFINITY,
+    JOB_OBJECT_LIMIT_PRIORITY_CLASS, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_BASIC_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+    JobObjectBasicLimitInformation, OpenJobObjectW, QueryInformationJobObject,
+    SetInformationJobObject,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetProcessAffinityMask, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+};
 use windows_sys::core::BOOL;
 
 // Process creation flags (winbase.h), fixed by the Win32 ABI.
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-// Job object access right (winnt.h), fixed by the Win32 ABI.
+// Job object access rights (winnt.h), fixed by the Win32 ABI.
+const JOB_OBJECT_SET_ATTRIBUTES: u32 = 0x0002;
 const JOB_OBJECT_QUERY: u32 = 0x0004;
+
+/// The limits low compute mode puts on a job object.
+const LOW_COMPUTE_LIMITS: u32 = JOB_OBJECT_LIMIT_AFFINITY | JOB_OBJECT_LIMIT_PRIORITY_CLASS;
 
 /// Ctrl+C and Ctrl+Break reach every process on the console, the command too:
 /// gatr outlives them and reports the command's status. Close, logoff and
@@ -130,7 +139,7 @@ fn owned(raw: HANDLE) -> io::Result<OwnedHandle> {
 /// [`job_object_running`] after this process has died. It is created without
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: closing the handle ends nothing.
 pub struct JobObject {
-    _handle: OwnedHandle,
+    handle: OwnedHandle,
 }
 
 impl JobObject {
@@ -166,15 +175,121 @@ impl JobObject {
         if unsafe { AssignProcessToJobObject(handle.as_raw_handle(), GetCurrentProcess()) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(JobObject { _handle: handle })
+        Ok(JobObject { handle })
+    }
+
+    /// Put low compute mode's limits on this job object: every process in it
+    /// runs at the Idle priority class, on the CPUs of `affinity` only.
+    pub fn limit_low_compute(&self, affinity: usize) -> io::Result<()> {
+        limit_low_compute(&self.handle, affinity)
     }
 }
 
-/// The job object `name`, opened for queries, or `None` if there is none.
-fn open_job_object(name: &str) -> io::Result<Option<OwnedHandle>> {
+/// This process's affinity mask.
+pub fn process_affinity() -> io::Result<usize> {
+    let (mut process, mut system) = (0usize, 0usize);
+    // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no
+    // closing; both pointers are to writable locals.
+    if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(process)
+}
+
+/// Job object `job`'s basic limits.
+fn basic_limits(job: &OwnedHandle) -> io::Result<JOBOBJECT_BASIC_LIMIT_INFORMATION> {
+    let mut info = JOBOBJECT_BASIC_LIMIT_INFORMATION::default();
+    // SAFETY: `job` is an open job object handle; `info` is a writable buffer
+    // of exactly the size passed, of the type this class fills in.
+    let queried = unsafe {
+        QueryInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectBasicLimitInformation,
+            (&raw mut info).cast(),
+            size_of::<JOBOBJECT_BASIC_LIMIT_INFORMATION>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if queried == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+/// Set job object `job`'s basic limits to `info`. The job object applies them
+/// to the processes already in it at once.
+fn set_basic_limits(job: &OwnedHandle, info: &JOBOBJECT_BASIC_LIMIT_INFORMATION) -> io::Result<()> {
+    // SAFETY: `job` is an open job object handle; `info` is a complete
+    // structure of exactly the size passed, of the type this class takes.
+    let set = unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectBasicLimitInformation,
+            (&raw const *info).cast(),
+            size_of::<JOBOBJECT_BASIC_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if set == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Add low compute mode's limits to `job`'s, keeping any others it has.
+fn limit_low_compute(job: &OwnedHandle, affinity: usize) -> io::Result<()> {
+    let mut info = basic_limits(job)?;
+    info.LimitFlags |= LOW_COMPUTE_LIMITS;
+    info.Affinity = affinity;
+    info.PriorityClass = IDLE_PRIORITY_CLASS;
+    set_basic_limits(job, &info)
+}
+
+/// Lift low compute mode's limits from `job`, if it has them, and return
+/// whether it had. Its processes are first set to the Normal priority class
+/// on the CPUs of `affinity`, through the same limits, since lifting a limit
+/// leaves each process where the limit put it.
+fn lift_low_compute(job: &OwnedHandle, affinity: usize) -> io::Result<bool> {
+    let mut info = basic_limits(job)?;
+    if info.LimitFlags & LOW_COMPUTE_LIMITS == 0 {
+        return Ok(false);
+    }
+    info.LimitFlags |= LOW_COMPUTE_LIMITS;
+    info.Affinity = affinity;
+    info.PriorityClass = NORMAL_PRIORITY_CLASS;
+    set_basic_limits(job, &info)?;
+    info.LimitFlags &= !LOW_COMPUTE_LIMITS;
+    info.Affinity = 0;
+    info.PriorityClass = 0;
+    set_basic_limits(job, &info)?;
+    Ok(true)
+}
+
+/// What [`follow_mode`] should do to a job object.
+pub enum JobLimits {
+    /// Low compute mode's limits, on the CPUs of this affinity mask.
+    Low(usize),
+    /// None of them, back on the CPUs of this affinity mask.
+    Lifted(usize),
+}
+
+/// Change the limits of the running job object `name` to `limits`. `None` when
+/// there is no such job object; else whether its limits changed (lifting
+/// changes nothing on a job object that has none).
+pub fn follow_mode(name: &str, limits: JobLimits) -> io::Result<Option<bool>> {
+    let Some(job) = open_job_object(name, JOB_OBJECT_QUERY | JOB_OBJECT_SET_ATTRIBUTES)? else {
+        return Ok(None);
+    };
+    match limits {
+        JobLimits::Low(affinity) => limit_low_compute(&job, affinity).map(|()| Some(true)),
+        JobLimits::Lifted(affinity) => lift_low_compute(&job, affinity).map(Some),
+    }
+}
+
+/// The job object `name`, opened with `access`, or `None` if there is none.
+fn open_job_object(name: &str, access: u32) -> io::Result<Option<OwnedHandle>> {
     let name = wide(name);
     // SAFETY: `name` is NUL-terminated and outlives the call.
-    let raw = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, FALSE, name.as_ptr()) };
+    let raw = unsafe { OpenJobObjectW(access, FALSE, name.as_ptr()) };
     match owned(raw) {
         Ok(handle) => Ok(Some(handle)),
         Err(err) if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => Ok(None),
@@ -184,7 +299,7 @@ fn open_job_object(name: &str) -> io::Result<Option<OwnedHandle>> {
 
 /// Whether the job object `name` exists and has processes running in it.
 pub fn job_object_running(name: &str) -> io::Result<bool> {
-    let Some(handle) = open_job_object(name)? else {
+    let Some(handle) = open_job_object(name, JOB_OBJECT_QUERY)? else {
         return Ok(false);
     };
     let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
@@ -207,7 +322,7 @@ pub fn job_object_running(name: &str) -> io::Result<bool> {
 
 /// Whether this process runs in the job object `name`.
 pub fn in_job_object(name: &str) -> io::Result<bool> {
-    let Some(handle) = open_job_object(name)? else {
+    let Some(handle) = open_job_object(name, JOB_OBJECT_QUERY)? else {
         return Ok(false);
     };
     let mut member: BOOL = FALSE;

@@ -227,6 +227,7 @@ pub fn owner(id: String, host: String, what: Option<String>, command: &[OsString
         pid: std::process::id(),
         started: time::now(),
         job_object: None,
+        cpus: None,
     }
 }
 

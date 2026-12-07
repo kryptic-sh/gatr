@@ -9,7 +9,8 @@ use super::{Status, paths};
 use crate::exit;
 use crate::gate::{JobState, gate_held, scan_jobs};
 use crate::log::log;
-use crate::state::{Mode, Owner, PerfRecord, read_json, read_mode};
+use crate::mode::{Mode, read_mode};
+use crate::state::{Owner, PerfRecord, read_json};
 use crate::time;
 
 /// The measurement lock's state, as `--json` spells it.

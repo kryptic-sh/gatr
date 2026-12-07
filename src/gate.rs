@@ -36,6 +36,7 @@ use std::time::Duration;
 
 use crate::exit;
 use crate::log::log;
+use crate::mode::{Mode, read_mode, read_mode_quietly};
 use crate::state::{
     self, Owner, Paths, PerfKind, PerfRecord, read_json, remove_if_exists, with_perf_mutex,
     write_json,
@@ -88,17 +89,31 @@ fn lock_held_elsewhere(file: &File) -> io::Result<bool> {
 /// Whether a measurement holds `gate`. Takes it shared for an instant when
 /// none does.
 pub fn gate_held(paths: &Paths) -> io::Result<bool> {
+    let (held, warning) = gate_held_quietly(paths)?;
+    if let Some(warning) = warning {
+        log!("{warning}");
+    }
+    Ok(held)
+}
+
+/// [`gate_held`], returning what it would log (a failure to let go of the
+/// instant's hold) rather than writing it: for a caller holding a lock,
+/// which writes nothing until it has let go.
+pub fn gate_held_quietly(paths: &Paths) -> io::Result<(bool, Option<String>)> {
     let gate = match OpenOptions::new().read(true).open(&paths.gate) {
         Ok(gate) => gate,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((false, None)),
         Err(err) => return Err(err),
     };
     match gate.try_lock_shared() {
         Ok(()) => {
-            state::unlock(&gate, &paths.gate);
-            Ok(false)
+            let warning = gate
+                .unlock()
+                .err()
+                .map(|err| format!("cannot unlock {}: {err}", paths.gate.display()));
+            Ok((false, warning))
         }
-        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok((true, None)),
         Err(TryLockError::Error(err)) => Err(err),
     }
 }
@@ -224,6 +239,12 @@ impl Job {
                 None
             }
         }
+    }
+
+    /// The job object the job runs in, if it could be made.
+    #[cfg(windows)]
+    pub fn job_object(&self) -> Option<&sys::JobObject> {
+        self.job_object.as_ref()
     }
 
     /// Nothing to prepare on Windows: a lock there belongs to the process
@@ -539,6 +560,20 @@ pub fn enter_job(paths: &Paths, owner: &Owner) -> io::Result<Job> {
     }
 }
 
+/// What a measurement says when low compute mode comes on before it measures.
+const GAVE_WAY: &str = "low compute mode came on: giving up; nothing was measured";
+
+/// What the end of a drain found.
+enum Restamp {
+    /// The record is stamped with its expiry: measure.
+    Measuring,
+    /// The record lapsed or is another's.
+    Lost,
+    /// Low compute mode came on, with the mode file's warning if it is
+    /// damaged.
+    LowCompute(Option<String>),
+}
+
 /// How a measurement ended without measuring, as an exit status.
 pub type Refusal = i32;
 
@@ -547,6 +582,15 @@ pub struct Measurement {
     paths: Paths,
     gate: File,
     pub id: String,
+}
+
+/// [`exit::LOW_COMPUTE`] with `why` said, if low compute mode is on.
+fn low_compute(paths: &Paths, why: &str) -> Result<(), Refusal> {
+    if read_mode(paths) == Mode::LowCompute {
+        log!("{why}");
+        return Err(exit::LOW_COMPUTE.into());
+    }
+    Ok(())
 }
 
 /// Report that measurement `id` lost its lock `when`, and give the status.
@@ -560,6 +604,10 @@ impl Measurement {
     /// to drain (at most `drain_min` minutes), then start the expiry of
     /// `expires_min` minutes. `gone` is asked between looks and gives up
     /// (status [`exit::USAGE`]) when it says the requester has gone.
+    ///
+    /// Refused while low compute mode is on, and given up (releasing what it
+    /// holds) when it comes on before the drain has ended; both with
+    /// [`exit::LOW_COMPUTE`].
     pub fn acquire(
         paths: &Paths,
         owner: Owner,
@@ -572,11 +620,16 @@ impl Measurement {
             log!("{what}: {err}");
             exit::USAGE.into()
         };
+        low_compute(
+            paths,
+            "low compute mode is on: no measurements until the user runs `gatr mode normal`",
+        )?;
         let gate = paths
             .open_gate()
             .map_err(|e| fail("cannot open the gate", e))?;
         let mut waiting = WaitLog::default();
         loop {
+            low_compute(paths, GAVE_WAY)?;
             match gate.try_lock() {
                 Ok(()) => break,
                 Err(TryLockError::WouldBlock) => {}
@@ -630,6 +683,7 @@ impl Measurement {
         let nothing = "while it waited for the jobs to drain; nothing was measured";
         let mut last = BTreeSet::new();
         loop {
+            low_compute(&self.paths, GAVE_WAY)?;
             let jobs = scan_jobs(&self.paths, true).map_err(|err| {
                 log!("cannot read {}: {err}", self.paths.jobs.display());
                 Refusal::from(exit::USAGE)
@@ -669,22 +723,35 @@ impl Measurement {
             }
             sleep();
         }
+        // Under the mutex `gatr mode` switches under too: a measurement it
+        // saw draining as it turned the mode on sees the mode here.
         let restamped = with_perf_mutex(&self.paths, || {
             let Some(mut current) = read_json::<PerfRecord>(&self.paths.perf)? else {
-                return Ok(None);
+                return Ok(Restamp::Lost);
             };
             let now = time::now();
             if current.owner.id != self.id || current.lapsed(now) {
-                return Ok(None);
+                return Ok(Restamp::Lost);
+            }
+            // Its warning is logged once the mutex is let go.
+            if let (Mode::LowCompute, warning) = read_mode_quietly(&self.paths) {
+                return Ok(Restamp::LowCompute(warning));
             }
             current.draining = false;
             current.expires = Some(time::after_minutes(now, current.expires_min));
             write_json(&self.paths.perf, &current)?;
-            Ok(Some(current))
+            Ok(Restamp::Measuring)
         });
         match restamped {
-            Ok(Some(_)) => Ok(()),
-            Ok(None) => Err(lost(&self.id, nothing)),
+            Ok(Restamp::Measuring) => Ok(()),
+            Ok(Restamp::LowCompute(warning)) => {
+                if let Some(warning) = warning {
+                    log!("{warning}");
+                }
+                log!("{GAVE_WAY}");
+                Err(exit::LOW_COMPUTE.into())
+            }
+            Ok(Restamp::Lost) => Err(lost(&self.id, nothing)),
             Err(err) => {
                 log!("cannot rewrite {}: {err}", self.paths.perf.display());
                 Err(exit::USAGE.into())

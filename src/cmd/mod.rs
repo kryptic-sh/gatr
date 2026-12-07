@@ -4,6 +4,7 @@
 mod acquire;
 mod clean;
 mod job;
+mod mode;
 mod perf;
 mod status;
 
@@ -26,10 +27,7 @@ pub fn run(cmd: Command) -> Status {
         Command::PerfRelease { id } => acquire::perf_release(&id),
         Command::Status { json } => status::status(json),
         Command::Clean => clean::clean(),
-        Command::Mode { .. } => {
-            log!("mode is not implemented in this build");
-            Err(exit::USAGE.into())
-        }
+        Command::Mode { mode } => mode::mode(mode),
     };
     result.unwrap_or_else(|status| status)
 }
