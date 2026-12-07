@@ -19,11 +19,17 @@ fn spawn_failure(argv: &[OsString], err: &io::Error) -> i32 {
     }
 }
 
-fn command(argv: &[OsString]) -> Command {
+/// The [`Command`] that runs `argv`, `argv[0]` found as `std` finds it. On
+/// Windows gatr finds it itself (see [`crate::resolve::command`]).
+#[cfg(unix)]
+fn command(argv: &[OsString]) -> io::Result<Command> {
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
-    cmd
+    Ok(cmd)
 }
+
+#[cfg(windows)]
+use crate::resolve::command;
 
 /// Run `argv` in this process's process group, with `prepare` setting up its
 /// [`Command`] first, and return its exit status (128+N for signal N on
@@ -41,7 +47,10 @@ pub fn run<T>(argv: &[OsString], prepare: impl FnOnce(&mut Command) -> T) -> i32
             return exit::USAGE.into();
         }
     };
-    let mut cmd = command(argv);
+    let mut cmd = match command(argv) {
+        Ok(cmd) => cmd,
+        Err(err) => return spawn_failure(argv, &err),
+    };
     let kept = prepare(&mut cmd);
     let spawned = cmd.spawn();
     drop(kept);
@@ -71,7 +80,10 @@ pub fn run<T>(argv: &[OsString], prepare: impl FnOnce(&mut Command) -> T) -> i32
 #[cfg(unix)]
 pub fn run_direct(argv: &[OsString]) -> i32 {
     use std::os::unix::process::CommandExt;
-    let err = command(argv).exec();
+    let err = match command(argv) {
+        Ok(mut cmd) => cmd.exec(),
+        Err(err) => err,
+    };
     spawn_failure(argv, &err)
 }
 
@@ -86,7 +98,7 @@ pub fn run_direct(argv: &[OsString]) -> i32 {
             return exit::USAGE.into();
         }
     };
-    let status = command(argv).status();
+    let status = command(argv).and_then(|mut cmd| cmd.status());
     drop(guard);
     match status {
         Ok(status) => sys::exit_code(status),

@@ -8,6 +8,29 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- On Windows, `gatr job` and `gatr perf` now find their command the way a shell
+  does: a bare name is looked up in the directories of `PATH` in order, with
+  each `PATHEXT` extension (`.COM;.EXE;.BAT;.CMD` when unset), rather than in
+  gatr's own directory, `System32` and the Windows directory first and with
+  `.exe` only. `.cmd` and `.bat` shims such as `npm`, `npx`, `pnpm` and `yarn`
+  now run, through cmd.exe (an argument that cannot be passed to it safely, one
+  with a line break, exits 126), and a command on `PATH` is no longer shadowed
+  by `System32`'s `bash`, `tar`, `curl`, `sort` or `find`, or by a scoop shim
+  beside gatr.
+- On Windows, a script now runs under Git for Windows' bash instead of failing
+  with exit 126: a path to a file starting with `#!` (`./bench`), by the
+  interpreter that line names, or to a `.sh` file without one, as a bash script;
+  a `.sh` file on `PATH` runs the same way when named with its extension
+  (`bench.sh`). A bare `bash` means Git Bash too: the first `bash.exe` on `PATH`
+  that is not WSL's launcher (one under `%SystemRoot%` or in a `WindowsApps`
+  directory), else the `bin\bash.exe` or `usr\bin\bash.exe` under the install
+  root of the `git.exe` on `PATH`. WSL runs only when asked for with `wsl ...`.
+  Git Bash's arguments are quoted for its own command-line parsing, so they
+  arrive unglobbed and whole; one that is not valid Unicode exits 126. With no
+  Git Bash found, a script exits 126 and `bash` exits 127, each saying so.
+
 ## [0.1.0] - 2026-12-07
 
 First release. `gatr` replaces the bash `agent-lock` script and its PowerShell

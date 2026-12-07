@@ -53,6 +53,18 @@ Options stop at `--` or at the first word that is not an option, so
 - **`mode`** prints `normal` or `low-compute`; `mode low-compute` (or `gaming`)
   and `mode normal` switch it (see below).
 
+On Windows `job` and `perf` find a command the way a shell does: a bare name is
+looked up in the directories of `PATH`, in order (not in gatr's own directory,
+`System32` or the working directory first), with each `PATHEXT` extension, so
+`npm`, `npx` and other `.cmd` shims run. A script runs under Git for Windows'
+bash: a path to a file starting with `#!` by the interpreter it names, any other
+`.sh` file (by path, or on `PATH` with its extension) as a bash script. So does
+a bare `bash`: the first `bash.exe` on `PATH` that is not WSL's launcher (one
+under `%SystemRoot%` or in a `WindowsApps` directory), else the `bin\bash.exe`
+or `usr\bin\bash.exe` under the install root of the `git.exe` on `PATH`. WSL
+runs only when asked for with `wsl ...`. Without a Git Bash, a script exits 126
+and `bash` exits 127.
+
 Locks are the operating system's own file locks, which the kernel releases when
 their holder exits, however it exits: a killed measurement never holds anyone
 up, and a running job is never mistaken for a dead one. A measurement still held

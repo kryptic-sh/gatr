@@ -1,15 +1,16 @@
 //! Windows: a detached holder, a console control handler while a command
 //! runs, the job objects that keep a job's entry alive and carry low compute
-//! mode's limits, and the kind of drive the state lives on.
+//! mode's limits, the kind of drive the state lives on, and where the Windows
+//! directory is.
 //!
 //! Not run locally: CI's windows runner is the only verification.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
 use windows_sys::Win32::Foundation::{
@@ -29,6 +30,7 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectBasicLimitInformation, OpenJobObjectW, QueryInformationJobObject,
     SetInformationJobObject,
 };
+use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetProcessAffinityMask, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
 };
@@ -364,6 +366,28 @@ pub fn network_fs(path: &Path) -> io::Result<Option<String>> {
     Ok((kind == DRIVE_REMOTE).then(|| "a network drive".to_owned()))
 }
 
+/// The system's shared Windows directory (`C:\Windows`), as the system has
+/// it rather than the environment's `SystemRoot`. GetSystemWindowsDirectoryW
+/// rather than GetWindowsDirectoryW, which can answer a private one per user
+/// to a program that is not Terminal Server aware.
+pub fn windows_directory() -> io::Result<PathBuf> {
+    let mut dir = vec![0u16; MAX_LONG_PATH];
+    let size = u32::try_from(dir.len()).map_err(io::Error::other)?;
+    // SAFETY: `dir` is writable for `size` UTF-16 units, the size passed;
+    // GetSystemWindowsDirectoryW writes at most that many.
+    let len = unsafe { GetSystemWindowsDirectoryW(dir.as_mut_ptr(), size) };
+    if len == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // A length of `size` or more is the size it needed, when `dir` was too
+    // short: no path is that long, but read nothing past it if one were.
+    let len = usize::try_from(len).map_err(io::Error::other)?;
+    let Some(dir) = dir.get(..len).filter(|_| len < dir.len()) else {
+        return Err(io::Error::other("the Windows directory's path is too long"));
+    };
+    Ok(PathBuf::from(OsString::from_wide(dir)))
+}
+
 /// A command's exit code, all 32 bits of it.
 pub fn exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(crate::exit::USAGE.into())
@@ -395,6 +419,19 @@ mod tests {
     fn this_process_has_an_affinity_and_a_console_handler_comes_and_goes() {
         assert_ne!(process_affinity().unwrap(), 0);
         drop(SignalGuard::install().unwrap());
+    }
+
+    #[test]
+    fn the_windows_directory_is_system_roots() {
+        let dir = windows_directory().unwrap();
+        let root = std::env::var_os("SystemRoot").unwrap();
+        assert!(
+            dir.as_os_str().eq_ignore_ascii_case(&root),
+            "{} is not {}",
+            dir.display(),
+            root.to_string_lossy()
+        );
+        assert!(dir.join("System32").is_dir());
     }
 
     #[test]

@@ -11,6 +11,8 @@ mod identity;
 mod limit;
 mod log;
 mod mode;
+#[cfg(any(windows, test))]
+mod resolve;
 mod run;
 mod state;
 #[allow(unsafe_code)]
