@@ -8,6 +8,11 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-07
+
+First release. `gatr` replaces the bash `agent-lock` script and its PowerShell
+wrapper `agent-lock.ps1` with one native binary for Linux, macOS and Windows.
+
 ### Added
 
 - The `gatr` command surface: `job [--what TEXT] [--] COMMAND...`,
@@ -15,21 +20,19 @@ and this project adheres to
   `perf-acquire`, `perf-extend ID [--expires MIN]`, `perf-release ID`,
   `status [--json]`, `clean` and `mode [normal | low-compute | gaming]`. Options
   stop at `--` or at the first non-option word, `--expires` and `--drain` take
-  whole minutes, and an unknown option is a usage error (exit 2). Unlike
-  `agent-lock`, `job` takes no `--expires`: a job holds its place for as long as
-  it runs.
+  whole minutes, and an unknown option is a usage error (exit 2).
 - The lock protocol on the operating system's file locks (`flock`,
   `LockFileEx`), released by the kernel when their holder exits however it
   exits: a killed measurement frees the lock at once, and a running job is never
   removed, whatever its pid or start time. State lives in `GATR_DIR` (default
-  `~/.cache/gatr`, or `$XDG_CACHE_HOME/gatr` on Unix) as JSON records; nothing
-  reads `~/.cache/agent-locks`. A measurement also holds `perf/<id>.lock` for as
-  long as it holds the lock, so a process a killed measurement left running is
-  never taken for one inside the next measurement, and keeps its deadline in the
-  `gate` file's modification time, so one whose `perf.json` is missing or
-  damaged holds jobs back only until then; `status` shows it as held, owner
-  unknown. A damaged or truncated record never stops `gatr`, and `clean` removes
-  the `perf/<id>.lock` files of killed measurements.
+  `~/.cache/gatr`, or `$XDG_CACHE_HOME/gatr` on Unix) as JSON records. A
+  measurement also holds `perf/<id>.lock` for as long as it holds the lock, so a
+  process a killed measurement left running is never taken for one inside the
+  next measurement, and keeps its deadline in the `gate` file's modification
+  time, so one whose `perf.json` is missing or damaged holds jobs back only
+  until then; `status` shows it as held, owner unknown. A damaged or truncated
+  record never stops `gatr`, and `clean` removes the `perf/<id>.lock` files of
+  killed measurements.
 - `gatr` warns when the state directory is on a network filesystem (NFS,
   SMB/CIFS, FUSE, 9P, Ceph, AFS or Coda on Linux; a mount not marked local on
   macOS; a network drive on Windows), where its file locks are not dependable.
@@ -60,12 +63,12 @@ and this project adheres to
   the lowest best-effort I/O priority, on macOS at niceness 19 in the background
   band, on Windows at the Idle priority class on 2 CPUs through the job's job
   object. `gatr` sets them on itself before starting the command, so the command
-  needs no `nice` or `taskset` wrapper and can be anything a job can run. Unlike
-  `agent-lock`, jobs already running follow the mode: turning it on limits them,
-  and turning it off puts threads it pinned back on the job's CPUs (Linux; a
-  thread that chose its own CPUs keeps them) and restores the Normal priority
-  class (Windows). `perf` and `perf-acquire` are refused with exit 5, and one
-  still waiting for the lock or the drain gives up with 5.
+  needs no `nice` or `taskset` wrapper and can be anything a job can run. Jobs
+  already running follow the mode: turning it on limits them, and turning it off
+  puts them back on the job's CPUs (on Linux, a thread that chose its own CPUs
+  keeps them) and, on Windows, at the Normal priority class. `perf` and
+  `perf-acquire` are refused with exit 5, and one still waiting for the lock or
+  the drain gives up with 5.
 - `status` shows `mode:`, `perf:` and `jobs:` sections, with times in UTC ISO
   8601, and strips control characters and Unicode direction overrides from what
   the records hold (`--what`, the command, agent, session, repository and host),
@@ -88,3 +91,34 @@ and this project adheres to
   The `.deb`, `.rpm`, `.apk`, AUR and Homebrew packages install the bash, zsh
   and fish completions and the man page.
 - Minimum supported Rust: 1.89 (`rust-version` in `Cargo.toml`).
+- Differences from `agent-lock` that a migration has to account for:
+  - `job` takes no `--expires`: passing it is a usage error (exit 2). As under
+    `agent-lock`, a running job is never removed.
+  - A lapsed measurement is bypassed, not removed: once its deadline has passed
+    (above), jobs go ahead past it while it still holds the lock, and a second
+    measurement waits until it exits. `agent-lock` instead removed a perf lock
+    held too long, so another measurement could take it.
+  - `perf-acquire` starts a detached holder process (`gatr` again) that keeps
+    the lock until `perf-release`, its deadline or its death. Under `agent-lock`
+    the lock was files left on disk, which only its expiry freed.
+  - The state moved: `GATR_DIR`, default `~/.cache/gatr` (or
+    `$XDG_CACHE_HOME/gatr` on Unix, above), holds JSON records and the low
+    compute mode file, and nothing reads `AGENT_LOCK_DIR` or
+    `~/.cache/agent-locks`. The two tools share neither jobs, measurements nor
+    the mode: low compute mode switched with one does not throttle jobs started
+    by the other.
+  - Environment variables renamed from `AGENT_LOCK_*` to `GATR_*`: `GATR_DIR`,
+    `GATR_JOB_ID`, `GATR_PERF_ID`, `GATR_AGENT`, `GATR_SESSION` and `GATR_POLL`.
+    `GATR_POLL` takes seconds, fractions allowed, and defaults to 1 second
+    (`POLL_SECS`) where `agent-lock` polled every 15.
+  - No `.ps1` wrapper: on Windows `gatr` runs natively, without Git for Windows'
+    bash.
+  - Jobs already running follow low compute mode when it is switched on (above);
+    under `agent-lock` they kept what they started with. Switching it off puts
+    them back on the CPUs their job started with and, on Windows, at the Normal
+    priority class. On Linux, a thread that chose its own CPUs keeps them. They
+    keep niceness 19 (Unix), the background band (macOS) and the parallelism
+    caps already in their environment until they end.
+
+[Unreleased]: https://github.com/kryptic-sh/gatr/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/kryptic-sh/gatr/releases/tag/v0.1.0
