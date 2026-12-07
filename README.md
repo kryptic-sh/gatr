@@ -93,9 +93,9 @@ Ctrl+Break), then cleans up and exits with the command's status.
 
 The state lives in `GATR_DIR`, by default `~/.cache/gatr`
 (`$XDG_CACHE_HOME/gatr` when that is set, on Unix). `GATR_AGENT` and
-`GATR_SESSION` name the agent and session `status` shows, when the harness's own
-cannot be found. `GATR_POLL` sets the seconds between looks while waiting (1 by
-default).
+`GATR_SESSION` name the agent and session `status` shows, in place of the ones
+read from the harness. `GATR_POLL` sets the seconds between looks while waiting
+(1 by default).
 
 `status` prints what jobs and measurements recorded (`--what`, the command, the
 agent, session, repository and host) with control characters and Unicode
@@ -278,12 +278,37 @@ Windows and macOS have not been measured yet.
 
 ## Installation
 
-Install channels (crates.io, Homebrew, Scoop, AUR and pre-built archives) arrive
-with the first release. Until then, build from source:
+### Cargo (crates.io)
 
 ```sh
-cargo install --git https://github.com/kryptic-sh/gatr
+cargo install gatr
 ```
+
+### Homebrew (macOS)
+
+```sh
+brew install kryptic-sh/tap/gatr
+```
+
+### Scoop (Windows)
+
+```powershell
+scoop bucket add kryptic-sh https://github.com/kryptic-sh/scoop-bucket
+scoop install kryptic-sh/gatr
+```
+
+### Arch Linux (AUR)
+
+```sh
+paru -S gatr-bin
+# or
+yay -S gatr-bin
+```
+
+Pre-built archives (`.tar.gz`, `.zip`, `.deb`, `.rpm`, `.apk`) for Linux
+(`x86_64`, `aarch64`, gnu and musl), macOS (Apple Silicon and Intel), and
+Windows (`x86_64`, `aarch64`) are published on
+[GitHub Releases](https://github.com/kryptic-sh/gatr/releases).
 
 ## License
 

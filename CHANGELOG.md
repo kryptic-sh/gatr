@@ -78,3 +78,13 @@ and this project adheres to
   (not found) or 126.
 - `gatr --completions SHELL` (bash, zsh, fish, powershell, elvish, nushell) and
   `gatr --man` write shell completions and the roff man page to stdout.
+- Release channels: `cargo install gatr` (crates.io), the Homebrew formula
+  `kryptic-sh/tap/gatr` (macOS), the Scoop manifest `kryptic-sh/gatr` (Windows
+  `x86_64` and `aarch64`), the AUR package `gatr-bin` (`x86_64`, `aarch64`), and
+  GitHub release assets: `.tar.gz` archives for Linux (`x86_64`, `aarch64`, gnu
+  and musl) and macOS (Apple Silicon, Intel), `.zip` archives for Windows
+  (`x86_64`, `aarch64`), `.deb` and `.rpm` packages (`x86_64`, `aarch64`), an
+  Alpine `.apk` (`x86_64`), and a tarball of the shell completions and man page.
+  The `.deb`, `.rpm`, `.apk`, AUR and Homebrew packages install the bash, zsh
+  and fish completions and the man page.
+- Minimum supported Rust: 1.89 (`rust-version` in `Cargo.toml`).
