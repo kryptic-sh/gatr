@@ -1,6 +1,6 @@
 [package]
 name = "gatr"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 # std::fs::File::lock and its siblings, stable since 1.89.
 rust-version = "1.89"

@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-07
+
 ### Fixed
 
 - On Windows, `gatr job` and `gatr perf` now find their command the way a shell
@@ -22,14 +24,15 @@ and this project adheres to
 - On Windows, a script now runs under Git for Windows' bash instead of failing
   with exit 126: a path to a file starting with `#!` (`./bench`), by the
   interpreter that line names, or to a `.sh` file without one, as a bash script;
-  a `.sh` file on `PATH` runs the same way when named with its extension
-  (`bench.sh`). A bare `bash` means Git Bash too: the first `bash.exe` on `PATH`
-  that is not WSL's launcher (one under `%SystemRoot%` or in a `WindowsApps`
-  directory), else the `bin\bash.exe` or `usr\bin\bash.exe` under the install
-  root of the `git.exe` on `PATH`. WSL runs only when asked for with `wsl ...`.
-  Git Bash's arguments are quoted for its own command-line parsing, so they
-  arrive unglobbed and whole; one that is not valid Unicode exits 126. With no
-  Git Bash found, a script exits 126 and `bash` exits 127, each saying so.
+  a file on `PATH` named with its extension runs the same way, a `.sh` file or
+  any file starting with `#!` (`bench.sh`, `tool.py`). A bare `bash` means Git
+  Bash too: the first `bash.exe` on `PATH` that is not WSL's launcher (one under
+  `%SystemRoot%` or in a `WindowsApps` directory), else the `bin\bash.exe` or
+  `usr\bin\bash.exe` under the install root of the `git.exe` on `PATH`. WSL runs
+  only through `wsl ...` or an explicit path to its launcher. Git Bash's
+  arguments are quoted for its own command-line parsing, so they arrive
+  unglobbed and whole; one that is not valid Unicode exits 126. With no Git Bash
+  found, a script exits 126 and `bash` exits 127, each saying so.
 
 ## [0.1.0] - 2026-12-07
 
@@ -143,5 +146,6 @@ wrapper `agent-lock.ps1` with one native binary for Linux, macOS and Windows.
     keep niceness 19 (Unix), the background band (macOS) and the parallelism
     caps already in their environment until they end.
 
-[Unreleased]: https://github.com/kryptic-sh/gatr/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/kryptic-sh/gatr/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/kryptic-sh/gatr/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/kryptic-sh/gatr/releases/tag/v0.1.0
