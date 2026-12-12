@@ -45,6 +45,16 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
 
 ## Deferred
 
+- **Windows suspend detection in the queue uses `Instant`, which counts sleep.**
+  `queue::Watcher::look` restarts a reader's run of looks when the wall clock
+  and `Instant` disagree; on Windows std's `Instant` is QueryPerformanceCounter,
+  which keeps counting through standby and hibernate, so there only a suspend
+  longer than the reader's own allowance is caught. A live waiter can then be
+  judged stalled after a shorter suspend, but only with non-default `GATR_POLL`
+  values (the waiter polling more than about twice as slowly as the reader).
+  `QueryUnbiasedInterruptTime` excludes sleep and would close it; new platform
+  code, deferred from phase 07.
+
 - **GPU use is limited by nothing in low compute mode.** CPU affinity, priority
   and parallelism caps leave GPU work (compute shaders, CUDA, Vulkan benches)
   free to compete with a game. Neither bash nor gatr's plan addresses it; a
@@ -111,6 +121,13 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
   `#!`.
 
 ## Coverage notes
+
+- **The fair queue (phase 07) was not exercised across a real suspend or clock
+  step on any OS**, only through `queue::Watcher` unit tests with injected
+  clocks; its Windows and macOS behaviour rests on CI and on the platforms'
+  clock documentation. Old and new `gatr` versions running side by side during
+  an upgrade were not tested either: an old `gatr perf` ignores `queue/`, so it
+  can still jump queued jobs until every caller runs the new version.
 
 - **How quickly `status` lists a new job on Windows is not measured.** The bash
   `agent-lock` took several seconds there before a new job showed. `gatr job`
