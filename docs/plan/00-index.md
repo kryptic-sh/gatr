@@ -20,9 +20,10 @@ Open decisions, declined alternatives and coverage notes live in the
 - 04 — Low compute mode per OS — done
 - 05 — Benchmarks and hardening — done
 - 06 — Packaging, release, and dotfiles handoff — done
-- [07 — Fair queue between jobs and measurements](07-fair-queue.md) — in
-  progress
-- [08 — A machine budget for jobs, and a memory cap](08-job-budget.md) — planned
+- [07 — Fair queue between jobs and measurements](07-fair-queue.md) — built (on
+  main; release and handoff wait for phase 13)
+- [08 — A machine budget for jobs, and a memory cap](08-job-budget.md) — in
+  progress (job budget on main; memory cap parked on `wip/memory-cap`)
 - [09 — A GPU lock](09-gpu-lock.md) — planned
 - [10 — Jobs that do not block the caller](10-detached-jobs.md) — planned
 - [11 — Start estimates and a history log](11-status-eta-and-history.md) —

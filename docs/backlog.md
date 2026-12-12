@@ -6,6 +6,32 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
 
 ---
 
+## In progress (parked 2026-12-13)
+
+- **Memory cap, the second half of phase 08, is parked on `wip/memory-cap`**
+  (commit `00ecdc1`, one commit on top of `main` at `b53f0af`). It adds
+  `gatr limit memory SIZE|off` (`src/memory.rs`): a systemd user slice with
+  `MemoryMax` and `MemorySwapMax=0` on Linux, a parent job object on Windows, a
+  stated no-op on macOS. It also adds two CI steps: Linux re-runs the memory
+  tests under the user manager with linger enabled, and Windows runs them
+  outside nextest. Both require `GATR_TEST_REQUIRE_MEMORY_CAP=1` and check for
+  exactly 2 passed tests. Review rounds 1 and 2 found 5 blockers and then 1; all
+  are fixed on the branch. Review round 3 had not reported when the session
+  wrapped up. Left: a fresh review of the whole branch, then the full gate. Then
+  dispatch CI on the branch: the Windows code and both new CI steps have never
+  run, and it is unknown whether GitHub's ubuntu runner delegates the memory
+  controller to the user manager. Then fast-forward `main` and close phase 08.
+- **Release and handoff after phases 08–13.** The owner asked (2026-12-12) for
+  one release once phases 07–13 are all done, the next minor version, then
+  `paru` to update gatr on this machine. Until then the installed gatr has no
+  queue, so a sweep can still starve waiting jobs. After it ships:
+  - Update the global agent rules ("Performance measurements" in the dotfiles
+    repo's `.config/agents/AGENTS.md`): the fair queue, `status` showing the
+    queue, `perf-extend` refused with exit 6 while jobs wait, `--drain` bounding
+    the whole wait, `limit jobs`, `--slots` sizing, and the memory cap.
+  - Tell infr it can drop the two-minute pause between its sweep's runs.
+  - Tell grft the fair queue shipped.
+
 ## Settled decisions (2026-12-07)
 
 - **No compatibility with the bash `agent-lock` beyond command names and exit
