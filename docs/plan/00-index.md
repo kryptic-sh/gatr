@@ -20,3 +20,5 @@ Open decisions, declined alternatives and coverage notes live in the
 - 04 — Low compute mode per OS — done
 - 05 — Benchmarks and hardening — done
 - 06 — Packaging, release, and dotfiles handoff — done
+- [07 — Fair queue between jobs and measurements](07-fair-queue.md) — in
+  progress
