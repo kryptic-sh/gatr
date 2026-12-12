@@ -229,6 +229,7 @@ pub fn owner(id: String, host: String, what: Option<String>, command: &[OsString
         job_object: None,
         cpus: None,
         slots: None,
+        memory_capped: None,
     }
 }
 

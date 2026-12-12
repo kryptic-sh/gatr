@@ -149,6 +149,48 @@ jobs:
           tool: nextest
       - run: cargo nextest run --all-features --locked --no-fail-fast
       - run: cargo test --doc --all-features --locked
+      # The memory cap's tests need a systemd user manager that can move a job
+      # into a slice, and this runner's steps run in a system service, which it
+      # cannot move one from (above they skip, saying why). Linger starts the
+      # runner user's manager; the tests run again in a transient service of
+      # its own, with the environment the setup steps exported, where they must
+      # not skip. Both memory cap steps check how many tests ran, so a renamed
+      # test cannot turn the filter into a pass that ran nothing.
+      - name: memory cap tests under the user manager
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          for _ in $(seq 60); do
+            if systemctl --user show-environment >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          systemctl --user show-environment >/dev/null
+          env_args=(--setenv=GATR_TEST_REQUIRE_MEMORY_CAP=1)
+          for name in PATH HOME CARGO_HOME RUSTUP_HOME RUSTFLAGS CARGO_INCREMENTAL \
+            CARGO_PROFILE_DEV_DEBUG CARGO_TERM_COLOR RUST_BACKTRACE; do
+            if [ -n "${!name+set}" ]; then env_args+=("--setenv=$name=${!name}"); fi
+          done
+          log="$RUNNER_TEMP/memory-cap-tests.log"
+          systemd-run --user --wait --pipe --collect --quiet \
+            --working-directory="$PWD" "${env_args[@]}" \
+            cargo test --all-features --locked --test protocol memory 2>&1 | tee "$log"
+          grep -q '^test result: ok\. 2 passed;' "$log"
+      # nextest may run each test in a job object, where the Windows memory cap
+      # tests skip; plain cargo runs them in this step's own process tree.
+      - name: memory cap tests outside nextest
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          GATR_TEST_REQUIRE_MEMORY_CAP: '1'
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/memory-cap-tests.log"
+          cargo test --all-features --locked --test protocol memory 2>&1 | tee "$log"
+          grep -q '^test result: ok\. 2 passed;' "$log"
       # PowerShell mangled agent-lock.ps1's arguments (it ate `--` and read
       # 007 as the number 7); a native exe must get both as typed. The command
       # is cmd.exe copied as `--what.exe` (`/d` skips AutoRun): were the `--`

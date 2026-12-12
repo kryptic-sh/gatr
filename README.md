@@ -26,6 +26,7 @@ gatr status [--json]
 gatr clean
 gatr mode [normal | low-compute | gaming]
 gatr limit jobs [N | off]
+gatr limit memory [SIZE | off]
 ```
 
 Options stop at `--` or at the first word that is not an option, so
@@ -56,9 +57,9 @@ Options stop at `--` or at the first word that is not an option, so
   holder has not let go within 30 seconds (it is stopped or hung), it says so
   and exits 2; the holder lets go when it next looks.
 - **`status`** shows the mode, who holds the measurement lock, the running jobs,
-  the job budget and the slots in use, and the queue: each waiting job and
-  measurement in turn, with what it waits on and since when. `--json` prints the
-  same as one JSON object.
+  the job budget and the slots in use, the memory cap, and the queue: each
+  waiting job and measurement in turn, with what it waits on and since when.
+  `--json` prints the same as one JSON object.
 - **`clean`** removes what processes that ended left behind. Nothing else ever
   needs it: the kernel frees a dead process's locks at once, and the next
   measurement removes what it finds ended.
@@ -66,6 +67,9 @@ Options stop at `--` or at the first word that is not an option, so
   and `mode normal` switch it (see below).
 - **`limit jobs`** prints the job budget (a number of slots, or `off`);
   `limit jobs N` sets it and `limit jobs off` removes it (see below).
+- **`limit memory`** prints the memory cap for all jobs together (a size, or
+  `off`); `limit memory SIZE` sets it and `limit memory off` removes it (see
+  below).
 
 On Windows `job` and `perf` find a command the way a shell does: a bare name is
 looked up in the directories of `PATH`, in order (not in gatr's own directory,
@@ -314,6 +318,93 @@ still holds 1 slot; run it bare if it is not heavy work at all. A job's slots
 must cover everything its process tree runs, including any `gatr job` started
 inside it that has left it (closed `GATR_JOB_FD`): those run without slots of
 their own.
+
+## Memory cap
+
+`gatr limit memory SIZE` holds every job to one memory cap together, so that
+agent work as a whole cannot push the machine into swap or the OOM killer, which
+picks its victim anywhere, often outside the jobs. `gatr limit memory off`
+removes it, and `gatr limit memory` prints it. `SIZE` is a number followed by
+`K`, `M`, `G` or `T` for that power of 1024 (`512M`, `16G`), at least `64M`: the
+unit is required, since `16` read as 16 bytes would kill every job, and the
+floor leaves room for `gatr` itself, which runs under the cap, and a small
+command. It is the file `memory` in the state directory, a number of bytes,
+written under the `budget.lock` mutex as the budget is. With no cap, nothing
+changes. A file holding anything but a count of at least `64M` is no cap: each
+job says the cap does not apply, and `status` marks it damaged.
+
+Every job started while a cap is set joins one group per state directory, which
+holds the jobs in it to the cap together; its log says so, or says that the cap
+does not apply and why. Each job's entry records which (`memory_capped`).
+
+- **Linux:** the group is a systemd user slice, `gatr_<id>.slice`, with
+  `MemoryMax` at the cap and `MemorySwapMax=0`. Each job moves itself into a
+  scope of its own in the slice through the user manager (with
+  `OOMPolicy=continue`), so its command and everything that starts are in it.
+  Past the cap the kernel's OOM killer kills the largest process in the slice.
+  Once the command exits the job says how many of its processes were killed for
+  lack of memory, and under what cap:
+  `memory cap: N process(es) of this job were killed for lack of memory ...`.
+  The slice's settings are runtime ones
+  (`systemctl --user set-property --runtime`), applied again by each job as it
+  joins. It needs the cgroup v2 hierarchy and a systemd user manager
+  (`systemctl --user`, `busctl`) with the memory controller; without them, each
+  job says the cap does not apply. No root is needed, and gatr does not need to
+  run inside the user manager's own subtree: the manager moves it from one of
+  the user's login sessions too. From anywhere else (a system service, a
+  container) it cannot, and the job says the cap does not apply.
+  - **What counts:** everything the kernel charges to the slice, the jobs' page
+    cache and the tmpfs and shared memory pages they write (files in `/tmp` or
+    `/dev/shm`, on most distributions) included. Such pages stay charged to the
+    slice after the job that wrote them ends, so later jobs start with less, and
+    can be killed with nothing left to free; `status` shows what the slice uses
+    beside the cap. With `MemorySwapMax=0` none of it may be swapped out.
+  - **What it does not prevent:** the cap holds the jobs, not the machine. The
+    rest of the machine can still run out of memory and wake the kernel's OOM
+    killer anywhere. On distributions that run `systemd-oomd` with
+    `ManagedOOMMemoryPressure` on `user@.service`, oomd may kill a whole job's
+    scope under memory pressure (not verified).
+  - **Where the job runs:** a job moves out of the cgroup it started in. One
+    started from an SSH or TTY session now runs under the user manager, which
+    ends it when the user's last session ends unless linger is on
+    (`loginctl enable-linger`); the job warns when linger is off. One started
+    from a user service leaves that service's cgroup, and its limits and
+    accounting.
+- **Windows:** the group is a job object, `Local\gatr-memory-<id>`, with a job
+  memory limit of the cap; every job's own job object nests in it. The limit
+  counts committed memory, not resident memory, and an allocation that would
+  take the jobs past it fails. Like every job's job object, its name is in the
+  logon session's namespace, so each logon session has a group and a cap of its
+  own. Only a `gatr job` that runs in no job object joins it: one inside a job
+  object (many terminals, IDEs, agent harnesses and CI runners run their
+  processes in one; tools built on Node.js may too, since its libuv starts child
+  processes in a job object, which is not verified here) would make the group,
+  and so every later job, part of that job object, so it says the cap does not
+  apply instead.
+- **macOS** has no memory limit for a group of processes: each job says the cap
+  does not apply.
+
+`<id>` is a hash of the state directory's path, so two state directories never
+share a group.
+
+- **Changing the cap holds the running jobs too:** `limit memory` applies the
+  new cap to the group in place, and says how that went. A cap lowered below
+  what the running jobs use takes effect at once: on Linux the kernel kills
+  their processes until they fit, on Windows their next allocations fail. On
+  Linux `off` reverts the slice's settings and stops the slice when no job is in
+  it; when jobs still run in it, `gatr clean` stops it once they have ended. On
+  Windows the job object's limit changes while a job runs in it. A job that
+  started while no cap was set is not in the group, and stays outside it.
+- **Work that does not join:** a job inside another job is in that job's group
+  already. Work run inside a measurement (`GATR_PERF_ID`) is not capped, as it
+  holds no job slots: the measurement is the only work then, and a cap would
+  change what it measures. It says so when a cap is set.
+
+`status` shows `memory cap: SIZE for all jobs together` (or `memory cap: off`),
+with what the group uses on Linux (`, U in use`), and for each running job
+whether the cap applies to it. `status --json` adds a `memory` object (`cap` in
+bytes, `in_use` in bytes or `null`, `damaged`), and each job's record its
+`memory_capped`.
 
 ## Benchmarks
 

@@ -146,6 +146,47 @@ pub enum LimitCommand {
         #[arg(value_name = "N|off", value_parser = parse_budget)]
         budget: Option<BudgetArg>,
     },
+    /// Show the memory cap, or set it: how much memory the running jobs may
+    /// use together, or `off` for no cap.
+    Memory {
+        /// A size with a `K`, `M`, `G` or `T` suffix (powers of 1024), large
+        /// enough for `gatr` to run under, or `off`; omit it to show the
+        /// current cap.
+        #[arg(value_name = "SIZE|off", value_parser = parse_memory)]
+        cap: Option<MemoryArg>,
+    },
+}
+
+/// The memory cap `gatr limit memory` sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryArg {
+    /// No cap.
+    Off,
+    /// This many bytes for the jobs together.
+    Bytes(u64),
+}
+
+/// Parse a memory cap: `off`, or a size as [`crate::memory::parse_size`]
+/// takes it, of at least [`crate::memory::MIN_CAP`].
+fn parse_memory(s: &str) -> Result<MemoryArg, String> {
+    use crate::memory::{MIN_CAP, format_size, parse_size};
+    if s == "off" {
+        return Ok(MemoryArg::Off);
+    }
+    let Some(bytes) = parse_size(s) else {
+        return Err(
+            "takes a size with a K, M, G or T suffix (powers of 1024), such as \
+                    16G, or `off`"
+                .to_owned(),
+        );
+    };
+    if bytes < MIN_CAP {
+        return Err(format!(
+            "takes a cap of at least {}: gatr itself runs under it",
+            format_size(MIN_CAP)
+        ));
+    }
+    Ok(MemoryArg::Bytes(bytes))
 }
 
 /// The job budget `gatr limit jobs` sets.
@@ -490,6 +531,37 @@ mod tests {
         assert!(parse(&["limit", "jobs", "-2"]).is_err());
         assert!(parse(&["limit"]).is_err());
         assert!(parse(&["limit", "jobs", "2", "3"]).is_err());
+    }
+
+    #[test]
+    fn limit_memory_takes_a_size_or_off() {
+        let cap_of = |args: &[&str]| match parse(args).unwrap() {
+            Command::Limit {
+                limit: LimitCommand::Memory { cap },
+            } => cap,
+            other => panic!("expected limit memory, got {other:?}"),
+        };
+        assert_eq!(cap_of(&["limit", "memory"]), None);
+        assert_eq!(
+            cap_of(&["limit", "memory", "16G"]),
+            Some(MemoryArg::Bytes(16 << 30))
+        );
+        assert_eq!(
+            cap_of(&["limit", "memory", "64m"]),
+            Some(MemoryArg::Bytes(64 << 20))
+        );
+        assert_eq!(cap_of(&["limit", "memory", "off"]), Some(MemoryArg::Off));
+        for bad in [
+            "0", "16", "67108864", "63M", "65535K", "Off", "1.5G", "16GB", "16 G",
+        ] {
+            assert_eq!(
+                parse(&["limit", "memory", bad]).unwrap_err().kind(),
+                ErrorKind::ValueValidation,
+                "{bad:?}"
+            );
+        }
+        assert!(parse(&["limit", "memory", "-1G"]).is_err());
+        assert!(parse(&["limit", "memory", "1G", "2G"]).is_err());
     }
 
     #[test]

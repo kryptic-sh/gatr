@@ -10,6 +10,27 @@ and this project adheres to
 
 ### Added
 
+- A memory cap for all jobs together: `gatr limit memory SIZE` (with a `K`, `M`,
+  `G` or `T` suffix for powers of 1024, at least `64M`) sets it, as the file
+  `memory` in the state directory; `gatr limit memory off` removes it, and
+  `gatr limit memory` prints it. Every job started while it is set joins one
+  group per state directory, and its entry records whether the cap applies to it
+  (`memory_capped`). On Linux the group is a systemd user slice with `MemoryMax`
+  at the cap and `MemorySwapMax=0`, each job in a scope of its own that the user
+  manager moves it into, so past the cap the OOM killer kills the largest
+  process in the jobs; a job then says how many of its processes were killed for
+  lack of memory. A job started from a login session then runs under the user
+  manager, which ends it at logout unless linger is on; the job warns when it is
+  off. On Windows the group is a job object with a job memory limit on committed
+  memory, which every job's own job object nests in, joined only from a `gatr`
+  that runs in no job object. On macOS, or where the group cannot be joined,
+  each job says the cap does not apply. Changing the cap applies it to the
+  running jobs' group too, and lowering it below what they use kills them
+  (Linux) or fails their allocations (Windows) at once. Work run inside a
+  measurement is not capped. `gatr clean` stops a Linux slice left with no cap
+  and no job. `status` shows the cap, what the group uses (Linux) and, per job,
+  whether it applies; `status --json` adds a `memory` object (`cap`, `in_use`,
+  `damaged`).
 - A fair queue between waiters, in a new `queue/` directory of the state
   directory: a `gatr job` that finds a measurement holding the lock, and every
   `gatr perf` or `perf-acquire` before it first tries for it, takes a ticket

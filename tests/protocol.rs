@@ -100,6 +100,11 @@
 //! `a_measurement_behind_jobs_that_cannot_start_gives_up_after_its_drain`,
 //! `waiting_on_another_measurement_does_not_use_up_the_drain`, and
 //! `a_waiting_job_goes_before_the_next_measurement` under a budget too.
+//!
+//! Phase 08, the memory cap: `limit_memory_sets_shows_and_lifts_the_cap`,
+//! `a_job_past_the_memory_cap_is_killed_inside_the_group` (Linux, where a
+//! systemd user manager holds the group; see [`memory_cap_support`]),
+//! `a_job_past_the_memory_cap_cannot_allocate_inside_the_group` (Windows).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -146,6 +151,8 @@ const HELPER_ARGS: [&str; 4] = ["helper", "--exact", "--nocapture", "--quiet"];
 ///   time `M/NAME.K.ask` appears, until it may exit as `gate` does. With
 ///   `GATR_TEST_HOLD` set, it holds that file open meanwhile (see [`hold`]);
 ///   with `GATR_TEST_PIN` set (Linux), it first pins itself to that CPU.
+/// - `hog`: take [`HOG`] bytes and write to every one of them, then exit 0;
+///   exit [`HOG_REFUSED`] when the allocation is refused.
 /// - `crowd`: write its `GATR_TEST_SLOTS` to `M/crowd/NAME.slots`, and for
 ///   [`CROWD`] add up the slots of every such file, the most it saw written
 ///   to `M/NAME.seen` once it has removed its own.
@@ -228,6 +235,18 @@ fn helper() {
             crowd(&m, &name);
             0
         }
+        Some("hog") => {
+            let bytes = env::var(HOG).unwrap().parse().unwrap();
+            let mut hog: Vec<u8> = Vec::new();
+            if hog.try_reserve_exact(bytes).is_err() {
+                std::process::exit(HOG_REFUSED);
+            }
+            // Written, not only reserved: Linux commits a page on its first
+            // write.
+            hog.resize(bytes, 1);
+            assert!(hog.iter().step_by(4096).all(|&b| b == 1));
+            0
+        }
         other => panic!("unknown helper role {other:?}"),
     };
     std::process::exit(code);
@@ -235,6 +254,13 @@ fn helper() {
 
 /// A file the `probes` helper holds open.
 const HOLD: &str = "GATR_TEST_HOLD";
+
+/// How many bytes the `hog` helper takes.
+const HOG: &str = "GATR_TEST_HOG";
+
+/// The `hog` helper's status when its allocation is refused, as it is on
+/// Windows past a job memory limit.
+const HOG_REFUSED: i32 = 3;
 
 /// A CPU the `probes` helper pins all its threads to (Linux).
 #[cfg(target_os = "linux")]
@@ -3887,4 +3913,362 @@ fn waiting_on_another_measurement_does_not_use_up_the_drain() {
         e.release("m");
         assert_eq!(e.wait(m), 0, "{}", e.log("m"));
     }
+}
+
+/// The memory cap the cases below set: far below what any machine running
+/// them has, far above what `gatr` and a test helper take.
+const CAP: &str = "64M";
+const CAP_BYTES: u64 = 64 << 20;
+
+/// What the `hog` helper takes past [`CAP`].
+#[cfg(any(target_os = "linux", windows))]
+const PAST_CAP: u64 = 4 * CAP_BYTES;
+
+impl Env {
+    /// `gatr limit memory ARGS`, which must succeed; returns what it printed,
+    /// its stderr appended to `M/limit-memory.log`.
+    fn limit_memory(&self, args: &[&str]) -> String {
+        let mut cmd = self.gatr();
+        cmd.args(["limit", "memory"])
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out = cmd.output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        let log = self.log_path("limit-memory");
+        let mut all = fs::read_to_string(&log).unwrap_or_default();
+        all.push_str(&err);
+        fs::write(&log, all).unwrap();
+        assert_eq!(code(out.status), 0, "gatr limit memory {args:?}: {err}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    /// `gatr job -- <hog NAME>`, taking `bytes`, to its end: its status.
+    #[cfg(any(target_os = "linux", windows))]
+    fn hog(&self, name: &str, bytes: u64) -> i32 {
+        let mut cmd = self.gatr_helper(&["job", "--what", name, "--"], "hog", name);
+        cmd.env(HOG, bytes.to_string());
+        self.run(name, cmd)
+    }
+}
+
+/// Lifts the memory cap a case set, even when the case fails: on Linux that
+/// also takes the limit gatr set off its systemd slice and stops it, so
+/// nothing of the case is left in the user manager. A slice is stopped only
+/// once no job is in it, so the case's jobs are let go and waited for first.
+struct CapLifted<'a>(&'a Env);
+
+impl Drop for CapLifted<'_> {
+    fn drop(&mut self) {
+        let e = self.0;
+        e.touch("ALL.go");
+        let end = Instant::now() + TIMEOUT;
+        for (_, child) in e.children.borrow_mut().iter_mut() {
+            while child.try_wait().ok().flatten().is_none() && Instant::now() < end {
+                thread::sleep(TICK);
+            }
+        }
+        let _ = e.gatr().args(["limit", "memory", "off"]).output();
+    }
+}
+
+/// Whether this machine can hold the jobs this test runs to a memory cap,
+/// looked at without `gatr`, as `gatr` needs it: `Err` says what is missing.
+///
+/// - Linux: the cgroup v2 hierarchy alone, with the memory controller; this
+///   process in one of this user's login sessions or under its user manager,
+///   whence the manager can move the jobs it starts; a systemd user manager
+///   that answers, `busctl`, and the memory controller (with swap
+///   accounting) delegated to the manager's subtree.
+/// - Windows: this process in no job object, which the jobs it starts would
+///   be in too.
+/// - macOS: never.
+///
+/// With `GATR_TEST_REQUIRE_MEMORY_CAP` set, a machine without it fails the
+/// cases that need it rather than skipping them, so a CI runner set up for
+/// them cannot pass by losing the setup.
+fn memory_cap_support() -> Result<(), String> {
+    let support = memory_cap_missing();
+    if let Err(missing) = &support
+        && env::var_os("GATR_TEST_REQUIRE_MEMORY_CAP").is_some()
+    {
+        panic!("GATR_TEST_REQUIRE_MEMORY_CAP is set, but {missing}");
+    }
+    support
+}
+
+#[cfg(target_os = "linux")]
+fn memory_cap_missing() -> Result<(), String> {
+    let answers = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let has_memory = |path: &Path| {
+        fs::read_to_string(path).is_ok_and(|c| c.split_whitespace().any(|c| c == "memory"))
+    };
+    if !has_memory(Path::new("/sys/fs/cgroup/cgroup.controllers")) {
+        return Err("no cgroup v2 hierarchy with the memory controller alone".to_owned());
+    }
+    let uid = rustix::process::getuid().as_raw();
+    let user = format!("/user.slice/user-{uid}.slice/");
+    let cgroup = fs::read_to_string("/proc/self/cgroup").unwrap();
+    let path = cgroup
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .unwrap_or("");
+    let first = path
+        .strip_prefix(&user)
+        .and_then(|rest| rest.split('/').next());
+    let movable = first.is_some_and(|f| {
+        f == format!("user@{uid}.service") || (f.starts_with("session-") && f.ends_with(".scope"))
+    });
+    if !movable {
+        return Err(format!(
+            "this test runs in cgroup {path}, whence the user manager cannot move a job"
+        ));
+    }
+    if !answers("systemctl", &["--user", "show-environment"]) {
+        return Err("no systemd user manager answers `systemctl --user`".to_owned());
+    }
+    if !answers("busctl", &["--version"]) {
+        return Err("no `busctl`".to_owned());
+    }
+    let manager = PathBuf::from(format!("/sys/fs/cgroup{user}user@{uid}.service"));
+    if !has_memory(&manager.join("cgroup.subtree_control")) {
+        return Err(format!(
+            "the memory controller is not delegated to {}",
+            manager.display()
+        ));
+    }
+    if !manager.join("memory.swap.max").exists() {
+        return Err(format!("{} accounts no swap", manager.display()));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn memory_cap_missing() -> Result<(), String> {
+    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut member = 0;
+    // SAFETY: a pseudo-handle that needs no closing, a null job handle (any
+    // job), and a pointer to a local.
+    assert_ne!(
+        unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut member) },
+        0
+    );
+    if member != 0 {
+        return Err("this test runs in a job object, as the jobs it starts would".to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn memory_cap_missing() -> Result<(), String> {
+    Err("macOS has no memory limit for a group of processes".to_owned())
+}
+
+#[test]
+fn limit_memory_sets_shows_and_lifts_the_cap() {
+    let e = Env::new();
+    let _lifted = CapLifted(&e);
+    assert_eq!(e.limit_memory(&[]), "off");
+    // Below the minimum, or with no unit: refused, the cap left as it was.
+    for tiny in ["16", "67108864", "63M"] {
+        let (status, _) = e.output("tiny", &["limit", "memory", tiny]);
+        assert_eq!(status, i32::from(exit::USAGE), "limit memory {tiny}");
+    }
+    assert!(!e.state.join("memory").exists());
+    assert_eq!(e.limit_memory(&[CAP]), CAP);
+    assert_eq!(
+        fs::read_to_string(e.state.join("memory")).unwrap(),
+        format!("{CAP_BYTES}\n")
+    );
+    assert_eq!(e.limit_memory(&[]), CAP);
+    let a = e.bg_gate(&["job", "--what", "a", "--"], "a");
+    e.wait_until("the job runs", || e.started("a"));
+    let status = e.status_json();
+    assert_eq!(status["memory"]["cap"], CAP_BYTES);
+    assert_eq!(status["memory"]["damaged"], false);
+    let capped = &status["jobs"][0]["record"]["memory_capped"];
+    let applies = memory_cap_support().is_ok();
+    assert_eq!(capped, applies, "{}", e.log("a"));
+    // What the group uses is known on Linux, while the job runs in it.
+    let in_use = &status["memory"]["in_use"];
+    if cfg!(target_os = "linux") && applies {
+        assert!(in_use.as_u64().is_some_and(|n| n > 0), "{in_use}");
+    } else {
+        assert_eq!(in_use, &Value::Null);
+    }
+    let said = if applies {
+        format!("memory cap: {CAP} for all jobs together")
+    } else {
+        "memory cap: does not apply to this job".to_owned()
+    };
+    assert!(e.logged("a", &said), "{}", e.log("a"));
+    let human = e.status();
+    assert!(
+        human.contains(&format!("memory cap: {CAP} for all jobs together")),
+        "{human}"
+    );
+    assert_eq!(human.contains(" in use\n"), !in_use.is_null(), "{human}");
+    let per_job = if applies {
+        ", memory cap applies"
+    } else {
+        ", memory cap DOES NOT apply (see its log)"
+    };
+    assert!(human.contains(per_job), "{human}");
+    // Changed while the job runs: on Linux its slice takes the new cap.
+    assert_eq!(e.limit_memory(&["128M"]), "128M");
+    #[cfg(target_os = "linux")]
+    if applies {
+        assert_eq!(slice_limit(&e, a), (128u64 << 20).to_string());
+    }
+    // A damaged file is no cap, and says so.
+    fs::write(e.state.join("memory"), "lots\n").unwrap();
+    let status = e.status_json();
+    assert_eq!(status["memory"]["cap"], Value::Null);
+    assert_eq!(status["memory"]["damaged"], true);
+    assert_eq!(e.limit_memory(&["off"]), "off");
+    assert!(!e.state.join("memory").exists());
+    #[cfg(target_os = "linux")]
+    if applies {
+        assert_eq!(slice_limit(&e, a), "max");
+    }
+    let status = e.status_json();
+    assert_eq!(status["memory"]["cap"], Value::Null);
+    assert_eq!(status["memory"]["damaged"], false);
+    assert!(e.status().contains("memory cap: off\n"));
+    e.release("a");
+    assert_eq!(e.wait(a), 0, "{}", e.log("a"));
+    // Lifted while the job ran, the slice was left running; `clean` stops it
+    // once the job has ended.
+    #[cfg(target_os = "linux")]
+    if applies {
+        assert!(
+            e.logged("limit-memory", "jobs still run in it"),
+            "{}",
+            e.log("limit-memory")
+        );
+        assert_eq!(e.run_gatr("clean", &["clean"]), 0, "{}", e.log("clean"));
+        assert!(
+            e.logged("clean", "stopped the empty memory group gatr_"),
+            "{}",
+            e.log("clean")
+        );
+    }
+    // Started with no cap: its entry says nothing of one.
+    let b = e.bg_gate(&["job", "--what", "b", "--"], "b");
+    e.wait_until("the job runs", || e.started("b"));
+    assert_eq!(
+        e.status_json()["jobs"][0]["record"]["memory_capped"],
+        Value::Null
+    );
+    assert!(!e.logged("b", "memory cap"), "{}", e.log("b"));
+    e.release("b");
+    assert_eq!(e.wait(b), 0, "{}", e.log("b"));
+}
+
+/// The `memory.max` of the systemd slice background `gatr` `idx` runs in.
+#[cfg(target_os = "linux")]
+fn slice_limit(e: &Env, idx: usize) -> String {
+    let cgroup = fs::read_to_string(format!("/proc/{}/cgroup", e.pid(idx))).unwrap();
+    let path = cgroup
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .unwrap()
+        .to_owned();
+    let scope = Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
+    fs::read_to_string(scope.parent().unwrap().join("memory.max"))
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_job_past_the_memory_cap_is_killed_inside_the_group() {
+    let e = Env::new();
+    let _lifted = CapLifted(&e);
+    e.limit_memory(&[CAP]);
+    let status = e.hog("hog", PAST_CAP);
+    if let Err(missing) = memory_cap_support() {
+        // Not skipped silently: the job must say the cap does not apply.
+        assert!(
+            e.logged("hog", "memory cap: does not apply to this job"),
+            "{}",
+            e.log("hog")
+        );
+        eprintln!("SKIPPED the kill under the memory cap: {missing}");
+        return;
+    }
+    assert_eq!(status, 128 + 9, "not killed: {}", e.log("hog"));
+    let log = e.log("hog");
+    assert!(
+        log.contains(&format!("memory cap: {CAP} for all jobs together")),
+        "{log}"
+    );
+    assert!(
+        log.contains("memory cap: 1 process(es) of this job were killed for lack of memory")
+            && log.contains(&format!("(now {CAP};")),
+        "{log}"
+    );
+    // Lifted with no job in it, its slice is stopped: systemd would keep an
+    // empty one loaded.
+    let slice = log
+        .split("in systemd slice ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("the job names its slice")
+        .trim_end_matches(';')
+        .to_owned();
+    let active = || {
+        let out = Command::new("systemctl")
+            .args([
+                "--user",
+                "show",
+                "--value",
+                "--property=ActiveState",
+                &slice,
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    assert_eq!(active(), "active", "{slice}");
+    e.limit_memory(&["off"]);
+    assert_eq!(active(), "inactive", "{slice}: {}", e.log("limit-memory"));
+    // The cap, nothing else, killed it: without one the same job runs.
+    assert_eq!(e.hog("free", PAST_CAP), 0, "{}", e.log("free"));
+    assert!(!e.logged("free", "memory cap"), "{}", e.log("free"));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_job_past_the_memory_cap_cannot_allocate_inside_the_group() {
+    let e = Env::new();
+    let _lifted = CapLifted(&e);
+    e.limit_memory(&[CAP]);
+    let status = e.hog("hog", PAST_CAP);
+    if let Err(missing) = memory_cap_support() {
+        // Not skipped silently: the job must say the cap does not apply.
+        assert!(
+            e.logged("hog", "memory cap: does not apply to this job"),
+            "{}",
+            e.log("hog")
+        );
+        eprintln!("SKIPPED the refusal under the memory cap: {missing}");
+        return;
+    }
+    assert_eq!(status, HOG_REFUSED, "{}", e.log("hog"));
+    let said =
+        format!("memory cap: {CAP} of committed memory for all jobs together, in job object");
+    assert!(e.logged("hog", &said), "{}", e.log("hog"));
+    // The cap, nothing else, refused it: without one the same job runs.
+    e.limit_memory(&["off"]);
+    assert_eq!(e.hog("free", PAST_CAP), 0, "{}", e.log("free"));
 }

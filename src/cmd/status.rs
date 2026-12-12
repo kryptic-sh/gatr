@@ -1,6 +1,6 @@
 //! `gatr status`: the mode, the measurement lock, the running jobs, the job
-//! budget and the queue of waiters, for people or (`--json`) for agents and
-//! scripts. It changes nothing.
+//! budget, the memory cap and the queue of waiters, for people or (`--json`)
+//! for agents and scripts. It changes nothing.
 
 use std::io::{self, Write};
 use std::time::SystemTime;
@@ -12,6 +12,7 @@ use crate::budget::{self, read_budget_quietly};
 use crate::exit;
 use crate::gate::{JobState, gate_held, holder, scan_jobs};
 use crate::log::log;
+use crate::memory::{self, format_reading, format_size, read_cap_quietly};
 use crate::mode::{Mode, read_mode};
 use crate::queue::{TicketRecord, TicketView, WaiterKind, Watched, ahead_of_kind, scan_queue};
 use crate::state::{Owner, PerfRecord, sanitize};
@@ -79,6 +80,20 @@ struct BudgetView {
     damaged: bool,
 }
 
+/// The memory cap for all jobs together.
+#[derive(Serialize)]
+struct MemoryView {
+    /// The cap in bytes; `None` without one.
+    cap: Option<u64>,
+    /// The bytes the jobs' group uses now, where the system says (Linux,
+    /// while its slice runs): tmpfs pages that jobs which have ended left
+    /// behind count too, and leave the jobs less.
+    in_use: Option<u64>,
+    /// The `memory` file is damaged (or cannot be read): no cap applies,
+    /// though one was set.
+    damaged: bool,
+}
+
 /// A waiter, in queue order.
 #[derive(Serialize)]
 struct QueueEntry {
@@ -105,6 +120,7 @@ struct Report {
     perf: PerfView,
     jobs: Vec<JobEntry>,
     budget: BudgetView,
+    memory: MemoryView,
     queue: Vec<QueueEntry>,
 }
 
@@ -153,6 +169,15 @@ pub fn status(json: bool) -> Result<Status, Status> {
         over: slots.is_some_and(|n| budget::over(&views, n)),
         damaged: warning.is_some(),
     };
+    let (cap, warning) = read_cap_quietly(&paths);
+    if let Some(warning) = &warning {
+        log!("{warning}");
+    }
+    let memory = MemoryView {
+        in_use: cap.and_then(|_| memory::in_use(&paths)),
+        cap,
+        damaged: warning.is_some(),
+    };
     let jobs = views
         .into_iter()
         .map(|view| JobEntry {
@@ -178,6 +203,7 @@ pub fn status(json: bool) -> Result<Status, Status> {
         perf,
         jobs,
         budget,
+        memory,
         queue,
     };
     let text = if json {
@@ -304,6 +330,22 @@ fn human(report: &Report) -> String {
             ));
         }
     }
+    match (report.memory.cap, report.memory.damaged) {
+        (Some(cap), _) => s.push_str(&format!(
+            "memory cap: {} for all jobs together{}\n",
+            format_size(cap),
+            report
+                .memory
+                .in_use
+                .map(|n| format!(", {} in use", format_reading(n)))
+                .unwrap_or_default()
+        )),
+        (None, true) => s.push_str(
+            "memory cap: none [DAMAGED: the memory file cannot be read as a cap; \
+             no cap applies]\n",
+        ),
+        (None, false) => s.push_str("memory cap: off\n"),
+    }
     for job in &report.jobs {
         let tag = match job.state {
             EntryState::Running => "",
@@ -314,10 +356,11 @@ fn human(report: &Report) -> String {
             Some(owner) => {
                 s.push_str(&format!("  - {}{tag}\n", owner.describe()));
                 s.push_str(&format!(
-                    "    since {}, pid {}{}\n",
+                    "    since {}, pid {}{}{}\n",
                     time::iso8601(owner.started),
                     owner.pid,
-                    slots_held(budget, owner)
+                    slots_held(budget, owner),
+                    memory_capped(&report.memory, owner)
                 ));
                 s.push_str(&format!("    $ {}\n", owner.command_line()));
             }
@@ -373,5 +416,16 @@ fn slots_held(budget: &BudgetView, owner: &Owner) -> String {
     match budget.slots {
         Some(_) => format!(", {} slot(s)", budget::slots_of(Some(owner))),
         None => String::new(),
+    }
+}
+
+/// `, memory cap applies` or `, memory cap DOES NOT apply` for a running job
+/// while a cap is set, else nothing.
+fn memory_capped(memory: &MemoryView, owner: &Owner) -> &'static str {
+    match (memory.cap, owner.memory_capped) {
+        (None, _) => "",
+        (Some(_), Some(true)) => ", memory cap applies",
+        (Some(_), Some(false)) => ", memory cap DOES NOT apply (see its log)",
+        (Some(_), None) => ", memory cap DOES NOT apply (it started before the cap was set)",
     }
 }

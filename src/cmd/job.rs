@@ -10,6 +10,7 @@ use crate::gate::{self, Job, inside_job, inside_perf, named_job_running};
 use crate::identity;
 use crate::limit;
 use crate::log::log;
+use crate::memory;
 use crate::mode::{LOW_COMPUTE_CPUS, Mode, read_mode_quietly};
 use crate::run;
 use crate::state::{Owner, Paths, with_perf_mutex};
@@ -22,7 +23,11 @@ pub fn job(what: Option<String>, slots: u32, command: &[OsString]) -> Result<Sta
     // covered; one that left it (closed `GATR_JOB_FD`) registers, and if the
     // outer job waits for it while a measurement drains, both wait until the
     // measurement's `--drain` gives up.
-    if inside_job(&paths).is_some() || inside_perf(&paths).is_some() {
+    if inside_job(&paths).is_some() {
+        return Ok(run::run_direct(command));
+    }
+    if let Some(perf) = inside_perf(&paths) {
+        memory::note_inside_measurement(&paths, &perf);
         return Ok(run::run_direct(command));
     }
     // Started from inside a job this process is no longer part of: it
@@ -39,8 +44,12 @@ pub fn job(what: Option<String>, slots: u32, command: &[OsString]) -> Result<Sta
     };
     let host = identity::host();
     let id = identity::new_id(&host);
+    // Joined before it registers: on Windows the group's job object must be
+    // this process's before its own job object is made, which nests in it.
+    let membership = memory::join(&paths, &id);
     let owner = Owner {
         cpus: limit::own_cpus(),
+        memory_capped: membership.capped,
         slots: Some(match budgeted {
             Budgeted::Yes => slots,
             Budgeted::Nested => 0,
@@ -63,6 +72,7 @@ pub fn job(what: Option<String>, slots: u32, command: &[OsString]) -> Result<Sta
         start_in_mode(&paths, &entry, share, cmd);
         entry.share(cmd)
     });
+    membership.report_exit();
     drop(entry);
     Ok(status)
 }

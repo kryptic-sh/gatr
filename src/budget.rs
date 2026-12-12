@@ -369,6 +369,7 @@ mod tests {
             job_object: None,
             cpus: None,
             slots,
+            memory_capped: None,
         }
     }
 

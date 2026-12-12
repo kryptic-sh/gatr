@@ -16,6 +16,10 @@
 //! - `budget`: the job budget, a number of job slots on one line, present
 //!   while one is set; `budget.lock`: the mutex every job's admission and
 //!   every change of the budget take (see `budget.rs`).
+//! - `memory`: the memory cap for all jobs together, a number of bytes on one
+//!   line, present while one is set, written under the `budget.lock` mutex;
+//!   `memory.lock`: the mutex every job joining the jobs' memory group, and
+//!   every change of the cap applied to that group, take (see `memory.rs`).
 //! - `.NAME.tmp`: a record being written, renamed over `NAME` when complete.
 
 use std::borrow::Cow;
@@ -60,6 +64,9 @@ pub struct Paths {
     /// The job budget (see `budget.rs`).
     pub budget: PathBuf,
     pub budget_mutex: PathBuf,
+    /// The memory cap (see `memory.rs`).
+    pub memory: PathBuf,
+    pub memory_mutex: PathBuf,
 }
 
 /// Why the state directory could not be found.
@@ -106,6 +113,8 @@ impl Paths {
             mode: dir.join("mode"),
             budget: dir.join("budget"),
             budget_mutex: dir.join("budget.lock"),
+            memory: dir.join("memory"),
+            memory_mutex: dir.join("memory.lock"),
             dir,
         }
     }
@@ -311,6 +320,13 @@ pub fn with_budget_mutex<T>(paths: &Paths, f: impl FnOnce() -> io::Result<T>) ->
     with_mutex(&paths.budget_mutex, f)
 }
 
+/// Run `f` holding the `memory.lock` mutex, which every job joining the
+/// jobs' memory group takes, and every change of the cap applied to that
+/// group (see `memory.rs`).
+pub fn with_memory_mutex<T>(paths: &Paths, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    with_mutex(&paths.memory_mutex, f)
+}
+
 /// Run `f` holding the kernel lock on `path` exclusive, waiting for it.
 fn with_mutex<T>(path: &Path, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     let mutex = open_lock_file(path)?;
@@ -348,6 +364,11 @@ pub struct Owner {
     /// an entry without it holds one (see `budget.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slots: Option<u32>,
+    /// Whether the memory cap applies to a job: set when a cap was set as it
+    /// started, `true` when it runs in the jobs' memory group (see
+    /// `memory.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_capped: Option<bool>,
 }
 
 impl Owner {
@@ -507,6 +528,7 @@ mod tests {
                 job_object: None,
                 cpus: None,
                 slots: None,
+                memory_capped: None,
             },
             kind: PerfKind::Perf,
             draining,

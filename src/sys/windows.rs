@@ -1,7 +1,7 @@
 //! Windows: a detached holder, a console control handler while a command
 //! runs, the job objects that keep a job's entry alive and carry low compute
-//! mode's limits, the kind of drive the state lives on, and where the Windows
-//! directory is.
+//! mode's limits, the job object that holds every job to the memory cap, the
+//! kind of drive the state lives on, and where the Windows directory is.
 //!
 //! Not run locally: CI's windows runner is the only verification.
 
@@ -25,10 +25,11 @@ use windows_sys::Win32::System::Console::{
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_AFFINITY,
-    JOB_OBJECT_LIMIT_PRIORITY_CLASS, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JOBOBJECT_BASIC_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
-    JobObjectBasicLimitInformation, OpenJobObjectW, QueryInformationJobObject,
-    SetInformationJobObject,
+    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_PRIORITY_CLASS,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_LIMIT_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+    JobObjectBasicLimitInformation, JobObjectExtendedLimitInformation, OpenJobObjectW,
+    QueryInformationJobObject, SetInformationJobObject,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::{
@@ -44,6 +45,7 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const DRIVE_REMOTE: u32 = 4;
 // Job object access rights (winnt.h), fixed by the Win32 ABI.
 const JOB_OBJECT_SET_ATTRIBUTES: u32 = 0x0002;
+const JOB_OBJECT_ASSIGN_PROCESS: u32 = 0x0001;
 const JOB_OBJECT_QUERY: u32 = 0x0004;
 
 /// The limits low compute mode puts on a job object.
@@ -133,6 +135,121 @@ fn owned(raw: HANDLE) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
 }
 
+/// An inheritable handle to the job object `name`, created when there is
+/// none: with all access, whether it was created or opened.
+fn create_inheritable(name: &str) -> io::Result<(OwnedHandle, bool)> {
+    let name = wide(name);
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: TRUE,
+    };
+    // SAFETY: SetLastError only sets this thread's last error. Cleared so
+    // that ERROR_ALREADY_EXISTS below can only come from this call. Both
+    // pointers are valid for CreateJobObjectW: `attributes` is a complete
+    // SECURITY_ATTRIBUTES, `name` is NUL-terminated.
+    let raw = unsafe {
+        SetLastError(0);
+        CreateJobObjectW(&attributes, name.as_ptr())
+    };
+    // Read before anything else can change the thread's last error.
+    let existed = io::Error::last_os_error().raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32);
+    Ok((owned(raw)?, existed))
+}
+
+/// Add this process to job object `job`.
+fn assign_self(job: &OwnedHandle) -> io::Result<()> {
+    // SAFETY: `job` is an open job object handle with JOB_OBJECT_ASSIGN_PROCESS
+    // access, and GetCurrentProcess returns a pseudo-handle that needs no
+    // closing.
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The job object that holds every job to the memory cap (see `memory.rs`):
+/// each job's own job object nests in it (nested jobs, Windows 8 and later),
+/// so its job memory limit holds the committed memory (not the resident
+/// memory) of all of them together. Its `Local\` name makes it one group per
+/// logon session.
+///
+/// Its handle is inheritable, for the reason [`JobObject`]'s is: its name
+/// lasts while a handle is open, and the jobs' commands keep it open.
+pub struct MemoryGroup {
+    handle: OwnedHandle,
+}
+
+impl MemoryGroup {
+    /// The job object `name`, created (with no limits) when there is none.
+    pub fn open_or_create(name: &str) -> io::Result<MemoryGroup> {
+        create_inheritable(name).map(|(handle, _)| MemoryGroup { handle })
+    }
+
+    /// The job object `name`, or `None` when no job holds it open. Opened
+    /// with every right its methods use, joining included.
+    pub fn open(name: &str) -> io::Result<Option<MemoryGroup>> {
+        let access = JOB_OBJECT_ASSIGN_PROCESS | JOB_OBJECT_QUERY | JOB_OBJECT_SET_ATTRIBUTES;
+        Ok(open_job_object(name, access)?.map(|handle| MemoryGroup { handle }))
+    }
+
+    /// Hold the processes in it to `cap` bytes of committed memory together,
+    /// or (`None`) lift that limit, keeping every other limit it has. The
+    /// limit holds the processes already in it at once.
+    pub fn set_limit(&self, cap: Option<u64>) -> io::Result<()> {
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let size = size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+        // SAFETY: `handle` is an open job object handle with query access;
+        // `info` is a writable buffer of exactly the size passed, of the type
+        // this class fills in.
+        let queried = unsafe {
+            QueryInformationJobObject(
+                self.handle.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw mut info).cast(),
+                size,
+                std::ptr::null_mut(),
+            )
+        };
+        if queried == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        match cap {
+            Some(cap) => {
+                info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+                info.JobMemoryLimit = usize::try_from(cap).map_err(io::Error::other)?;
+            }
+            None => {
+                info.BasicLimitInformation.LimitFlags &= !JOB_OBJECT_LIMIT_JOB_MEMORY;
+                info.JobMemoryLimit = 0;
+            }
+        }
+        // SAFETY: as above, with set-attributes access; `info` is a complete
+        // structure of exactly the size passed, of the type this class takes.
+        let set = unsafe {
+            SetInformationJobObject(
+                self.handle.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size,
+            )
+        };
+        if set == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Add this process to it, before its own job object is made: that one
+    /// then nests in this one. A process may join a job only while that job
+    /// is empty or already in the process's own chain of nested jobs; and
+    /// the first to join from inside a job would make the group a child of
+    /// that job, so `memory.rs` joins only from a process in none.
+    pub fn join(&self) -> io::Result<()> {
+        assign_self(&self.handle)
+    }
+}
+
 /// A named job object this process has joined, so that the command it spawns
 /// next, and everything that command starts, are members too: membership is
 /// inherited, and no member can leave. Joining before spawning, rather than
@@ -153,35 +270,14 @@ impl JobObject {
     /// Create the job object `name` and add this process to it. A name that
     /// is taken already is refused: the job object would not be this job's.
     pub fn create_and_join(name: &str) -> io::Result<JobObject> {
-        let name = wide(name);
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: std::ptr::null_mut(),
-            bInheritHandle: TRUE,
-        };
-        // SAFETY: SetLastError only sets this thread's last error. Cleared so
-        // that ERROR_ALREADY_EXISTS below can only come from this call. Both
-        // pointers are valid for CreateJobObjectW: `attributes` is a complete
-        // SECURITY_ATTRIBUTES, `name` is NUL-terminated.
-        let raw = unsafe {
-            SetLastError(0);
-            CreateJobObjectW(&attributes, name.as_ptr())
-        };
-        // Read before anything else can change the thread's last error.
-        let existed =
-            io::Error::last_os_error().raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32);
-        let handle = owned(raw)?;
+        let (handle, existed) = create_inheritable(name)?;
         if existed {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "another job object has that name",
             ));
         }
-        // SAFETY: `handle` is an open job object handle with all access, and
-        // GetCurrentProcess returns a pseudo-handle that needs no closing.
-        if unsafe { AssignProcessToJobObject(handle.as_raw_handle(), GetCurrentProcess()) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        assign_self(&handle)?;
         Ok(JobObject { handle })
     }
 
@@ -325,6 +421,18 @@ pub fn job_object_running(name: &str) -> io::Result<bool> {
         return Err(io::Error::last_os_error());
     }
     Ok(info.ActiveProcesses > 0)
+}
+
+/// Whether this process runs in any job object at all.
+pub fn in_any_job_object() -> io::Result<bool> {
+    let mut member: BOOL = FALSE;
+    // SAFETY: a null job handle asks about any job, as IsProcessInJob
+    // documents; GetCurrentProcess returns a pseudo-handle that needs no
+    // closing; `member` is a writable BOOL.
+    if unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut member) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(member != FALSE)
 }
 
 /// Whether this process runs in the job object `name`.

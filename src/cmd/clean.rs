@@ -10,6 +10,7 @@ use super::{Status, paths};
 use crate::exit;
 use crate::gate::{JobState, scan_jobs};
 use crate::log::log;
+use crate::memory;
 use crate::queue::scan_queue;
 use crate::state::{PerfRecord, is_tmp_name, read_json, remove_if_exists, with_perf_mutex};
 
@@ -82,6 +83,14 @@ pub fn clean() -> Result<Status, Status> {
             format!("cannot clean {}", paths.perf_locks.display()),
             Err(err),
         );
+    }
+
+    // A memory group left running with no cap and no job in it (`limit
+    // memory off` found jobs still in it).
+    match memory::clean(&paths) {
+        Ok(Some(group)) => log!("stopped the empty memory group {group}"),
+        Ok(None) => {}
+        Err(err) => report("cannot stop the empty memory group".to_owned(), Err(err)),
     }
 
     for dir in [&paths.dir, &paths.jobs, &paths.queue, &paths.perf_locks] {
