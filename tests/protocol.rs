@@ -3146,6 +3146,7 @@ fn perf_extend_is_refused_while_a_job_waits() {
 }
 
 /// The queue entry `status --json` lists for the waiter doing `what`.
+#[cfg(unix)]
 fn queued(e: &Env, what: &str) -> Value {
     e.status_json()["queue"]
         .as_array()
