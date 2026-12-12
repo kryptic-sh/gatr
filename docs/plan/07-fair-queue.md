@@ -95,6 +95,7 @@ mode. There is no daemon and no messaging between sessions.
   `status` shows the queue; `perf-extend` can be refused with the new status
   while jobs wait; a sweep needs no pause between runs. Through the dotfiles
   repo and `krypt update`, never the deployed copies.
-- Release as 0.2.0 (a new exit status and a new state directory layout). Then
-  tell infr it can drop the two-minute pause from its sweep, and tell grft it
-  has shipped.
+- Released together with phases 08–13 (the owner's call, 2026-12-12), as the
+  next minor version: a new exit status and a new state directory layout. Then
+  update gatr on this machine with `paru`, tell infr it can drop the two-minute
+  pause from its sweep, and tell grft it has shipped.

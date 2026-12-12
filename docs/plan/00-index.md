@@ -22,3 +22,11 @@ Open decisions, declined alternatives and coverage notes live in the
 - 06 — Packaging, release, and dotfiles handoff — done
 - [07 — Fair queue between jobs and measurements](07-fair-queue.md) — in
   progress
+- [08 — A machine budget for jobs, and a memory cap](08-job-budget.md) — planned
+- [09 — A GPU lock](09-gpu-lock.md) — planned
+- [10 — Jobs that do not block the caller](10-detached-jobs.md) — planned
+- [11 — Start estimates and a history log](11-status-eta-and-history.md) —
+  planned
+- [12 — Priorities, with ageing](12-priorities.md) — planned
+- [13 — Show jobs blocked on a build directory lock](13-cargo-lock-visibility.md)
+  — planned
