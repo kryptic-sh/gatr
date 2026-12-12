@@ -45,6 +45,28 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
 
 ## Deferred
 
+- **A nested job that left its parent runs without job slots** (phase 08). When
+  `GATR_JOB_ID` names a running job this process is no longer part of (Unix,
+  inherited descriptors closed, e.g. Python's `subprocess` with `close_fds`),
+  `gatr job` registers it with no slots so it cannot deadlock waiting for its
+  own parent's slot. A harness that starts many such children, or a daemon that
+  keeps the variable, therefore runs past the budget for as long as the named
+  job runs. A stricter check would admit it only when the named job's recorded
+  pid is an ancestor of this process.
+- **A process stopped inside the budget mutex blocks every job.** Every
+  admission takes `budget.lock` with a blocking lock, budget set or not, so a
+  `gatr job` stopped (SIGSTOP, a suspend of its terminal) in that short window
+  holds every other `gatr job` on the machine until it resumes or dies.
+  `perf.lock` has the same shape. A `try_lock` loop with a stall report would at
+  least name it.
+- **A measurement whose queue ticket could not be written can keep resetting an
+  older measurement's drain clock** (phase 08). Without its ticket it does not
+  see the older one as ahead, takes `gate` exclusive on each poll, and each such
+  look reads to the older one as waiting on another measurement, which resets
+  its `--drain` clock. It only follows a logged failure to write `queue/`. By
+  design, a chain of measurements behind a job that cannot start waits about one
+  `--drain` each.
+
 - **Windows suspend detection in the queue uses `Instant`, which counts sleep.**
   `queue::Watcher::look` restarts a reader's run of looks when the wall clock
   and `Instant` disagree; on Windows std's `Instant` is QueryPerformanceCounter,
