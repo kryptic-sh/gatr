@@ -3,22 +3,52 @@
 //! however it exits. Liveness is "is the lock held", never "is the pid alive";
 //! on Windows a job's entry is also alive while its job object has processes.
 //!
-//! - **Job:** take `gate` shared → register an entry (`jobs/<id>.lock`,
-//!   locked exclusive before it becomes visible, then `jobs/<id>.json`) →
-//!   release `gate` → run the command, which keeps the entry alive → remove
-//!   the entry once nothing of the job runs (or leave it for the next drain or
-//!   `clean`, when something the command started still does).
-//! - **Measurement:** take `gate` exclusive → store its deadline in `gate`
-//!   ([`state::set_gate_deadline`]) → lock `perf/<id>.lock` → write
-//!   `perf.json` (draining) → wait until every entry's lock can be taken
-//!   (each one taken is a job that ended: its files are removed) → restamp
-//!   `perf.json` and the deadline with its expiry → run → release
-//!   (`perf/<id>.lock` first, then `gate`).
+//! - **Job:** take `gate` shared (queued while a measurement holds it) →
+//!   register an entry (`jobs/<id>.lock`, locked exclusive before it becomes
+//!   visible, then `jobs/<id>.json`) → release `gate` → run the command,
+//!   which keeps the entry alive → remove the entry once nothing of the job
+//!   runs (or leave it for the next drain or `clean`, when something the
+//!   command started still does).
+//! - **Measurement:** take `gate` exclusive, in its turn (see the queue,
+//!   below) → store its deadline in `gate` ([`state::set_gate_deadline`]) →
+//!   lock `perf/<id>.lock` → write `perf.json` (draining) → wait until every
+//!   entry's lock can be taken (each one taken is a job that ended: its files
+//!   are removed) → restamp `perf.json` and the deadline with its expiry →
+//!   run → release (`perf/<id>.lock` first, then `gate`).
 //!
 //! They cannot overlap: a job registers only while holding `gate` shared and a
 //! measurement drains only while holding it exclusive, so when a drain starts
 //! every job past the gate already has its entry, and no new one can
 //! register.
+//!
+//! **The queue.** Waiters take turns through tickets in `queue/` (see
+//! `queue.rs`), not by whoever looks first once `gate` is let go. A job takes
+//! one when it finds a measurement holding `gate`, and gives it back once
+//! registered; a measurement takes one before it first tries `gate`, and gives
+//! it back once it holds `gate` or gives up.
+//!
+//! A ticket holds others back only while it counts: its waiter is alive and
+//! still looking ([`TicketView::counts`]). One whose waiter stopped looking (a
+//! stopped process), as a measurement watched it, is stalled, and holds
+//! nobody back until it looks again.
+//!
+//! 1. Waiting jobs go before any waiting measurement: a measurement that has
+//!    taken `gate` exclusive looks at the queue before it stores its deadline,
+//!    and lets go and waits again while a job ticket counts. Jobs never wait
+//!    for a queued measurement, only for the one holding `gate`, so every job
+//!    waiting as a hold ends registers before the next measurement drains.
+//! 2. Measurements go in arrival order: one tries `gate` only while no
+//!    measurement ticket older than its own ([`queue::Key`]) counts, and looks
+//!    again once it holds `gate`, for one whose record landed meanwhile.
+//! 3. Neither starves: a job ticket exists only while a measurement holds
+//!    `gate` (or for the instant between a job finding it held and
+//!    registering), so a measurement waits only for the jobs queued behind
+//!    the last hold, which register within a look or two of its release, and
+//!    a stopped waiter of either kind stops counting once it is stalled.
+//! 4. Jobs still go past a lapsed measurement, and give their ticket back
+//!    once registered.
+//! 5. `perf-extend` refuses to move a hold's expiry later while a job ticket
+//!    counts ([`exit::QUEUED`]).
 //!
 //! The one exception is a measurement past its deadline
 //! ([`PerfRecord::deadline`]): it is alive (else the kernel would have freed
@@ -40,11 +70,14 @@ use std::os::fd::OwnedFd;
 use std::process::Command;
 use std::sync::OnceLock;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::exit;
 use crate::log::log;
 use crate::mode::{Mode, read_mode, read_mode_quietly};
+use crate::queue::{
+    self, Ticket, TicketView, WaiterKind, Watcher, ahead_of, queued_jobs, scan_queue,
+};
 use crate::state::{
     self, Owner, Paths, PerfKind, PerfRecord, read_json, remove_if_exists, set_gate_deadline,
     with_perf_mutex, write_json,
@@ -630,22 +663,59 @@ impl WaitLog {
         }
         self.last = Some(key);
     }
+
+    /// A measurement waiting for `ahead`, queued before it.
+    pub fn ahead(&mut self, ahead: &TicketView) {
+        let key = format!("ahead {}", ahead.id);
+        if self.last.as_ref() == Some(&key) {
+            return;
+        }
+        log!("waiting: queued behind measurement {}", ahead.describe());
+        self.last = Some(key);
+    }
+
+    /// A measurement letting the queued `jobs` go first.
+    pub fn jobs_first(&mut self, jobs: &[&TicketView]) {
+        let ids: Vec<_> = jobs.iter().map(|j| j.id.as_str()).collect();
+        let key = format!("jobs {}", ids.join(" "));
+        if self.last.as_ref() == Some(&key) {
+            return;
+        }
+        log!("waiting: {} queued job(s) go first:", jobs.len());
+        for job in jobs {
+            log!("  {}", job.describe());
+        }
+        self.last = Some(key);
+    }
 }
 
 /// Register a job, waiting while a measurement holds the lock and going past
-/// one that lapsed.
+/// one that lapsed. Queued (see the module doc) from the first look that
+/// finds the lock held until it has registered.
 pub fn enter_job(paths: &Paths, owner: &Owner) -> io::Result<Job> {
     let gate = paths.open_gate()?;
     let mut waiting = WaitLog::default();
+    let mut queued = false;
+    let mut ticket = None;
     loop {
         match gate.try_lock_shared() {
             Ok(()) => {
                 let job = Job::register(paths, owner);
+                // Before `gate` is let go: a measurement that takes it next
+                // must not find the ticket of a job that has registered.
+                drop(ticket);
                 gate.unlock()?;
                 return job;
             }
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(err)) => return Err(err),
+        }
+        if !queued {
+            ticket = Ticket::join(paths, owner, WaiterKind::Job);
+            queued = true;
+        }
+        if let Some(ticket) = &mut ticket {
+            ticket.stamp();
         }
         let held = holder(paths);
         if held.lapsed(time::now()) {
@@ -653,6 +723,7 @@ pub fn enter_job(paths: &Paths, owner: &Owner) -> io::Result<Job> {
             // `gate` let go meanwhile: the entry is in place, so whoever takes
             // it next drains after it. A plain registration, not a bypass.
             if gate.try_lock_shared().is_ok() {
+                drop(ticket);
                 gate.unlock()?;
                 return Ok(job);
             }
@@ -723,10 +794,11 @@ fn lost(id: &str, when: &str) -> Refusal {
 }
 
 impl Measurement {
-    /// Take the lock for `owner`: wait for `gate`, then for the running jobs
-    /// to drain (at most `drain_min` minutes), then start the expiry of
-    /// `expires_min` minutes. `gone` is asked between looks and gives up
-    /// (status [`exit::USAGE`]) when it says the requester has gone.
+    /// Take the lock for `owner`: wait for `gate` in its turn (see the
+    /// module doc), then for the running jobs to drain (at most `drain_min`
+    /// minutes), then start the expiry of `expires_min` minutes. `gone` is
+    /// asked between looks and gives up (status [`exit::USAGE`]) when it says
+    /// the requester has gone.
     ///
     /// Refused while low compute mode is on, and given up (releasing what it
     /// holds) when it comes on before the drain has ended; both with
@@ -751,26 +823,71 @@ impl Measurement {
             .open_gate()
             .map_err(|e| fail("cannot open the gate", e))?;
         let mut waiting = WaitLog::default();
+        // Given back (dropped) once `gate` is held, or on giving up.
+        let mut ticket = Ticket::join(paths, &owner, WaiterKind::Measurement);
+        let key = ticket
+            .as_ref()
+            .map_or_else(|| queue::Key::now(&owner.id), |t| t.key().clone());
+        let read_queue = || {
+            scan_queue(paths, true)
+                .map_err(|e| fail(&format!("cannot read {}", paths.queue.display()), e))
+        };
+        // Judges stalled waiters by what this measurement itself watched, not
+        // by the wall clock alone (see `queue.rs`).
+        let mut watcher = Watcher::default();
         loop {
             low_compute(paths, GAVE_WAY)?;
-            match gate.try_lock() {
-                Ok(()) => break,
-                Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Error(err)) => return Err(fail("cannot lock the gate", err)),
+            if let Some(ticket) = &mut ticket {
+                ticket.stamp();
             }
-            // Held shared only means jobs are registering, for an instant:
-            // nothing to say. Held exclusive is another measurement.
-            if gate.try_lock_shared().is_ok() {
-                gate.unlock()
-                    .map_err(|e| fail("cannot unlock the gate", e))?;
+            let watched = watcher.look(SystemTime::now(), Instant::now());
+            if let Some(ahead) = ahead_of(&read_queue()?, &key, watched) {
+                waiting.ahead(ahead);
             } else {
-                waiting.holder(&holder(paths));
+                match gate.try_lock() {
+                    Ok(()) => {
+                        // Looked at again holding `gate`, before the deadline
+                        // is stored: until then no job takes this measurement
+                        // for one holding. Rule 2 again, for a measurement
+                        // whose record landed since the look above; then rule
+                        // 1.
+                        let queue = read_queue().inspect_err(|_| {
+                            state::unlock(&gate, &paths.gate);
+                        })?;
+                        let ahead = ahead_of(&queue, &key, watched);
+                        let jobs = queued_jobs(&queue, watched);
+                        if ahead.is_none() && jobs.is_empty() {
+                            break;
+                        }
+                        gate.unlock()
+                            .map_err(|e| fail("cannot unlock the gate", e))?;
+                        match ahead {
+                            Some(ahead) => waiting.ahead(ahead),
+                            None => waiting.jobs_first(&jobs),
+                        }
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        // Held shared only means jobs are registering, for an
+                        // instant: nothing to say. Held exclusive is another
+                        // measurement.
+                        if gate.try_lock_shared().is_ok() {
+                            gate.unlock()
+                                .map_err(|e| fail("cannot unlock the gate", e))?;
+                        } else {
+                            waiting.holder(&holder(paths));
+                        }
+                    }
+                    Err(TryLockError::Error(err)) => {
+                        return Err(fail("cannot lock the gate", err));
+                    }
+                }
             }
             if gone() {
                 return Err(exit::USAGE.into());
             }
             sleep();
         }
+        drop(ticket);
         let id = owner.id.clone();
         let record = PerfRecord {
             owner,

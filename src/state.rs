@@ -8,6 +8,10 @@
 //! - `perf/<id>.lock`: held by measurement `<id>` for as long as it holds
 //!   `gate`, so that its record and its id are known to be its own.
 //! - `jobs/<id>.lock` + `jobs/<id>.json`: one pair per running job.
+//! - `queue/<id>.<kind>.lock` + `queue/<id>.<kind>.json`: one pair per waiter,
+//!   `<kind>` `job` for a job waiting for a measurement, `measurement` for a
+//!   measurement waiting to take `gate`. The lock file's modification time is
+//!   when the waiter counts as stalled unless it looks again (see `queue.rs`).
 //! - `mode`: present while low compute mode is on (see `mode.rs`).
 //! - `.NAME.tmp`: a record being written, renamed over `NAME` when complete.
 
@@ -47,6 +51,8 @@ pub struct Paths {
     /// The measurements' own locks, `perf/<id>.lock`.
     pub perf_locks: PathBuf,
     pub jobs: PathBuf,
+    /// The waiters' tickets (see `queue.rs`).
+    pub queue: PathBuf,
     pub mode: PathBuf,
 }
 
@@ -90,6 +96,7 @@ impl Paths {
             perf_mutex: dir.join("perf.lock"),
             perf_locks: dir.join("perf"),
             jobs: dir.join("jobs"),
+            queue: dir.join("queue"),
             mode: dir.join("mode"),
             dir,
         }
@@ -98,6 +105,7 @@ impl Paths {
     /// Create the directories if they are missing.
     pub fn ensure(&self) -> io::Result<()> {
         fs::create_dir_all(&self.jobs)?;
+        fs::create_dir_all(&self.queue)?;
         fs::create_dir_all(&self.perf_locks)
     }
 
@@ -152,6 +160,15 @@ pub fn open_lock_file(path: &Path) -> io::Result<File> {
 /// `path` is locked by a live holder or was left by one that ended, and
 /// whoever can take its lock may remove it.
 pub fn create_locked(path: &Path) -> io::Result<File> {
+    create_locked_with(path, |_| Ok(()))
+}
+
+/// [`create_locked`], running `prepare` on the locked file before it is
+/// renamed into place, so that what it sets is there when anyone sees it.
+pub fn create_locked_with(
+    path: &Path,
+    prepare: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<File> {
     let tmp = tmp_path(path);
     let file = OpenOptions::new()
         .read(true)
@@ -159,7 +176,7 @@ pub fn create_locked(path: &Path) -> io::Result<File> {
         .create_new(true)
         .open(&tmp)?;
     let placed = match file.try_lock() {
-        Ok(()) => fs::rename(&tmp, path),
+        Ok(()) => prepare(&file).and_then(|()| fs::rename(&tmp, path)),
         Err(TryLockError::WouldBlock) => Err(io::Error::other(
             "a new lock file was locked by another process",
         )),
@@ -175,7 +192,7 @@ pub fn create_locked(path: &Path) -> io::Result<File> {
 /// The latest deadline [`set_gate_deadline`] stores, 9999-12-31T23:59:59Z:
 /// every OS can represent it, where a later one could overflow `SystemTime`.
 /// A deadline that late holds jobs back as long as any later one would.
-const LATEST_DEADLINE: u64 = 253_402_300_799;
+pub const LATEST_DEADLINE: u64 = 253_402_300_799;
 
 /// Make `deadline` (Unix seconds) the deadline anyone can read with
 /// [`gate_deadline`], through `gate`, an open handle to the gate file.

@@ -10,6 +10,7 @@ use super::{Status, paths};
 use crate::exit;
 use crate::gate::{JobState, scan_jobs};
 use crate::log::log;
+use crate::queue::scan_queue;
 use crate::state::{PerfRecord, is_tmp_name, read_json, remove_if_exists, with_perf_mutex};
 
 /// Seconds after which a temporary file is left over: a record is written and
@@ -37,6 +38,15 @@ pub fn clean() -> Result<Status, Status> {
             }
         }
         Err(err) => report(format!("cannot read {}", paths.jobs.display()), Err(err)),
+    }
+
+    match scan_queue(&paths, true) {
+        Ok(tickets) => {
+            for ticket in tickets.iter().filter(|t| !t.live) {
+                log!("removed the ticket of gone waiter {}", ticket.describe());
+            }
+        }
+        Err(err) => report(format!("cannot read {}", paths.queue.display()), Err(err)),
     }
 
     // A measurement record with nobody holding `gate` was left by one that
@@ -74,7 +84,7 @@ pub fn clean() -> Result<Status, Status> {
         );
     }
 
-    for dir in [&paths.dir, &paths.jobs, &paths.perf_locks] {
+    for dir in [&paths.dir, &paths.jobs, &paths.queue, &paths.perf_locks] {
         if let Err(err) = remove_old_tmp(dir) {
             report(format!("cannot clean {}", dir.display()), Err(err));
         }
@@ -147,7 +157,8 @@ fn remove_old_tmp(dir: &Path) -> io::Result<()> {
             continue;
         }
         // A lock file is locked before it is renamed into place: one still
-        // held belongs to a live job or measurement, however old it is.
+        // held belongs to a live job, measurement or waiter, however old it
+        // is.
         remove_if_free(&entry.path())?;
     }
     Ok(())

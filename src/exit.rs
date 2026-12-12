@@ -13,3 +13,7 @@ pub const DRAIN: u8 = 4;
 
 /// `perf` or `perf-acquire` refused or gave up because low compute mode is on.
 pub const LOW_COMPUTE: u8 = 5;
+
+/// `perf-extend` refused to move the expiry later while jobs are queued
+/// behind the measurement; the hold keeps the expiry it had.
+pub const QUEUED: u8 = 6;

@@ -1,7 +1,9 @@
-//! `gatr status`: the mode, the measurement lock, and the running jobs, for
-//! people or (`--json`) for agents and scripts. It changes nothing.
+//! `gatr status`: the mode, the measurement lock, the running jobs and the
+//! queue of waiters, for people or (`--json`) for agents and scripts. It
+//! changes nothing.
 
 use std::io::{self, Write};
+use std::time::SystemTime;
 
 use serde::Serialize;
 
@@ -10,6 +12,7 @@ use crate::exit;
 use crate::gate::{JobState, gate_held, holder, scan_jobs};
 use crate::log::log;
 use crate::mode::{Mode, read_mode};
+use crate::queue::{TicketView, WaiterKind, Watched, ahead_of, scan_queue};
 use crate::state::{Owner, PerfRecord, sanitize};
 use crate::time;
 
@@ -60,11 +63,30 @@ struct JobEntry {
     record: Option<Owner>,
 }
 
+/// A waiter, in queue order.
+#[derive(Serialize)]
+struct QueueEntry {
+    id: String,
+    kind: WaiterKind,
+    /// Its waiter has stopped looking: it holds nobody back until it looks
+    /// again.
+    stalled: bool,
+    /// The id of the measurement it waits for: the measurement queued just
+    /// before it that holds it back (measurements only), else the one
+    /// holding the lock. `None` when the lock is free or its holder has no
+    /// record.
+    waiting_on: Option<String>,
+    /// When it started waiting (Unix seconds).
+    since: Option<u64>,
+    record: Option<Owner>,
+}
+
 #[derive(Serialize)]
 struct Report {
     mode: Mode,
     perf: PerfView,
     jobs: Vec<JobEntry>,
+    queue: Vec<QueueEntry>,
 }
 
 pub fn status(json: bool) -> Result<Status, Status> {
@@ -113,10 +135,19 @@ pub fn status(json: bool) -> Result<Status, Status> {
             record: view.owner,
         })
         .collect();
+    let tickets = scan_queue(&paths, false)
+        .map_err(|e| fail(format!("cannot read {}", paths.queue.display()), e))?;
+    let holder_id = perf.record.as_ref().map(|r| r.owner.id.clone());
+    // Judged by the wall clock, for display: a one-shot look has watched
+    // nothing, so a waiter can show stalled after a suspend before it has
+    // looked again, though no measurement would pass it then.
+    let wall = Some(Watched::wall_clock(SystemTime::now()));
+    let queue = queue_entries(tickets, holder_id, wall);
     let report = Report {
         mode: read_mode(&paths),
         perf,
         jobs,
+        queue,
     };
     let text = if json {
         let mut text = serde_json::to_string_pretty(&report)
@@ -131,6 +162,38 @@ pub fn status(json: bool) -> Result<Status, Status> {
         .and_then(|()| out.flush())
         .map_err(|e| fail("cannot write the status".to_owned(), e))?;
     Ok(0)
+}
+
+/// The live tickets as entries, each with what it waits on: a job on the
+/// holder, a measurement on the measurement queued before it that holds it
+/// back ([`ahead_of`]), else the holder.
+fn queue_entries(
+    tickets: Vec<TicketView>,
+    holder_id: Option<String>,
+    wall: Option<Watched>,
+) -> Vec<QueueEntry> {
+    let waiting_on: Vec<_> = tickets
+        .iter()
+        .map(|t| match (t.kind, &t.record) {
+            (WaiterKind::Measurement, Some(r)) => {
+                ahead_of(&tickets, &r.key(), wall).map(|a| a.id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    tickets
+        .into_iter()
+        .zip(waiting_on)
+        .filter(|(t, _)| t.live)
+        .map(|(t, ahead)| QueueEntry {
+            kind: t.kind,
+            stalled: t.stalled(wall),
+            waiting_on: ahead.or_else(|| holder_id.clone()),
+            id: t.id,
+            since: t.record.as_ref().map(|r| r.since),
+            record: t.record.map(|r| r.owner),
+        })
+        .collect()
 }
 
 /// The report for people.
@@ -192,6 +255,39 @@ fn human(report: &Report) -> String {
                 s.push_str(&format!("    $ {}\n", owner.command_line()));
             }
             None => s.push_str(&format!("  - {} (registering){tag}\n", sanitize(&job.id))),
+        }
+    }
+    s.push_str(&format!("queue: {} waiting\n", report.queue.len()));
+    let held = perf.state != PerfState::Free;
+    for waiter in &report.queue {
+        let kind = match waiter.kind {
+            WaiterKind::Job => "job",
+            WaiterKind::Measurement => "measurement",
+        };
+        let tag = if waiter.stalled {
+            " [STALLED: it stopped looking; it holds nobody back]"
+        } else {
+            ""
+        };
+        let on = match &waiter.waiting_on {
+            Some(id) => format!("waiting on {}", sanitize(id)),
+            None if held => "waiting on the perf lock".to_owned(),
+            None => "next".to_owned(),
+        };
+        match (&waiter.record, waiter.since) {
+            (Some(owner), Some(since)) => {
+                s.push_str(&format!("  - {kind}: {}{tag}\n", owner.describe()));
+                s.push_str(&format!(
+                    "    since {}, {on}, pid {}\n",
+                    time::iso8601(since),
+                    owner.pid
+                ));
+                s.push_str(&format!("    $ {}\n", owner.command_line()));
+            }
+            _ => s.push_str(&format!(
+                "  - {kind}: {} (queuing), {on}{tag}\n",
+                sanitize(&waiter.id)
+            )),
         }
     }
     s

@@ -42,11 +42,15 @@ Options stop at `--` or at the first word that is not an option, so
   the lock after `perf-acquire` exits. Run the commands to measure with
   `GATR_PERF_ID=<id>` set, so that `gatr job` calls inside them run directly.
 - **`perf-extend ID`** moves the lock's expiry to `--expires` minutes from now.
+  While jobs are queued behind the measurement it refuses to move the expiry
+  later, naming them, and exits 6; the hold keeps the expiry it had. Shortening
+  it, and extending it with no job queued, work as before.
 - **`perf-release ID`** releases it, and returns once the lock is free. If the
   holder has not let go within 30 seconds (it is stopped or hung), it says so
   and exits 2; the holder lets go when it next looks.
-- **`status`** shows the mode, who holds the measurement lock, and the running
-  jobs; `--json` prints the same as one JSON object.
+- **`status`** shows the mode, who holds the measurement lock, the running jobs,
+  and the queue: each waiting job and measurement in turn, with what it waits on
+  and since when. `--json` prints the same as one JSON object.
 - **`clean`** removes what processes that ended left behind. Nothing else ever
   needs it: the kernel frees a dead process's locks at once, and the next
   measurement removes what it finds ended.
@@ -71,6 +75,25 @@ up, and a running job is never mistaken for a dead one. A measurement still held
 30 minutes past its expiry (or past the end of its drain) is taken to be stuck:
 jobs stop waiting for it, and it exits 3 when it notices. A second measurement
 still waits until the first one has exited.
+
+Waiters take turns rather than racing for the lock when it is released. Each
+takes a ticket in the state directory's `queue/`: a job when it finds a
+measurement holding the lock, a measurement before it first tries for it. Jobs
+waiting when a measurement releases the lock all start before the next
+measurement takes it, so measurements run back to back never starve them, and
+need no pause between runs. Measurements take the lock in the order they
+arrived. Jobs that queued behind a hold start within a look or two of its
+release, so the next measurement waits only for those, then drains them as
+usual. A ticket holds others back only while its waiter is alive and still
+looking: each waiter restamps its ticket on every look. One that stops (a
+stopped process) is stalled once a measurement has itself watched it go several
+of its polls without looking (`STALL_LOOKS` in `src/queue.rs`, never less than
+`STALL_MIN`), so a clock step stalls no one, nor, with the clocks Rust's
+standard library uses today, does a suspend of the machine on Linux or macOS; on
+Windows only a suspend longer than the measurement's own allowance is told
+apart. A stalled ticket holds nobody back, and `status` marks it, until its
+waiter looks again. One a killed waiter left holds nobody back either, and the
+next look (or `clean`) removes it.
 
 A job stays registered for as long as its command runs, even when `gatr` itself
 is killed. On Unix the command inherits the entry's lock, as a descriptor whose
@@ -287,6 +310,7 @@ Windows and macOS have not been measured yet.
 | 3             | the measurement's lock lapsed before it was released, or `ID` holds no lock |
 | 4             | `perf`/`perf-acquire` gave up waiting for jobs; nothing measured            |
 | 5             | `perf`/`perf-acquire` refused or gave up: low compute mode is on            |
+| 6             | `perf-extend` refused to extend the lock: jobs are queued behind it         |
 
 ## Installation
 

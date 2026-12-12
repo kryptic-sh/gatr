@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::{Status, ensure, refuse_inside_job, resolve, setup};
 use crate::cli::{HOLD_SUBCOMMAND, MeasureOpts};
@@ -29,6 +29,7 @@ use crate::exit;
 use crate::gate::{self, Measurement, gate_held, inside_perf, measurement_live_quietly, read_perf};
 use crate::identity;
 use crate::log::{self, PARENT_LOG_PREFIX, log};
+use crate::queue::{TicketView, Watched, queued_jobs, scan_queue_quietly};
 use crate::state::{
     DRAIN_MIN, PERF_EXPIRES_MIN, PerfKind, PerfRecord, read_json, remove_if_exists,
     set_gate_deadline, with_perf_mutex, write_json,
@@ -234,10 +235,12 @@ pub fn hold(opts: MeasureOpts) -> Result<Status, Status> {
 /// What `perf-extend` found under the mutex.
 enum Extend {
     NotHeld,
-    /// The measurement's own lock could not be tried: why.
+    /// The measurement's own lock, or the queue, could not be looked at: why.
     Untried(String),
     Lapsed,
     Draining,
+    /// Refused: the expiry would move later while these jobs are queued.
+    Queued(Vec<TicketView>),
     Extended(u64),
 }
 
@@ -264,6 +267,7 @@ pub fn perf_extend(id: &str, expires: Option<u32>) -> Result<Status, Status> {
     let minutes = expires.unwrap_or(PERF_EXPIRES_MIN);
     // Logged once the mutex is let go.
     let mut said = None;
+    let mut queue_said = Vec::new();
     let found = with_perf_mutex(&paths, || {
         let Some(mut record) = read_json::<PerfRecord>(&paths.perf)? else {
             return Ok(Extend::NotHeld);
@@ -286,12 +290,38 @@ pub fn perf_extend(id: &str, expires: Option<u32>) -> Result<Status, Status> {
             return Ok(Extend::Draining);
         }
         let expires = time::after_minutes(now, minutes);
+        // Jobs never take the mutex, so one that queues just after this
+        // look still waits for the new expiry: the refusal covers the jobs
+        // already queued, not one arriving in that instant.
+        if record.expires.is_none_or(|current| expires > current) {
+            let queue = match scan_queue_quietly(&paths, false) {
+                Ok((queue, warnings)) => {
+                    queue_said = warnings;
+                    queue
+                }
+                Err(err) => {
+                    return Ok(Extend::Untried(format!(
+                        "cannot read {}: {err}",
+                        paths.queue.display()
+                    )));
+                }
+            };
+            // Judged by the wall clock: a one-shot look has watched nothing.
+            // After a suspend or a forward clock step a waiting job can then
+            // look stalled before it has looked again, and an extension get
+            // through that it would not a moment later.
+            let wall = Some(Watched::wall_clock(SystemTime::now()));
+            let jobs: Vec<_> = queued_jobs(&queue, wall).into_iter().cloned().collect();
+            if !jobs.is_empty() {
+                return Ok(Extend::Queued(jobs));
+            }
+        }
         record.expires = Some(expires);
         set_gate_deadline(&paths.open_gate()?, record.deadline())?;
         write_json(&paths.perf, &record)?;
         Ok(Extend::Extended(expires))
     });
-    if let Some(warning) = said {
+    for warning in said.into_iter().chain(queue_said) {
         log!("{warning}");
     }
     let found = found.map_err(|err| {
@@ -301,6 +331,17 @@ pub fn perf_extend(id: &str, expires: Option<u32>) -> Result<Status, Status> {
         ))
     })?;
     match found {
+        Extend::Queued(jobs) => {
+            log!(
+                "perf lock {id} keeps its expiry: {} job(s) are queued behind it, \
+                 and an extension would keep them waiting longer:",
+                jobs.len()
+            );
+            for job in &jobs {
+                log!("  {}", job.describe());
+            }
+            Err(exit::QUEUED.into())
+        }
         Extend::Extended(expires) => {
             log!("perf lock {id} now expires at {}", time::iso8601(expires));
             Ok(0)

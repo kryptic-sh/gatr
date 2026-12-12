@@ -11,6 +11,7 @@ mod identity;
 mod limit;
 mod log;
 mod mode;
+mod queue;
 #[cfg(any(windows, test))]
 mod resolve;
 mod run;

@@ -79,6 +79,13 @@
 //! `damaged_job_records_never_panic`, `status_sanitises_what_it_prints`,
 //! `clean_removes_unlocked_measurement_locks`,
 //! `an_untried_measurement_lock_is_named_and_refused` (Unix).
+//!
+//! Phase 07, the fair queue: `a_waiting_job_goes_before_the_next_measurement`
+//! (the starvation repro), `measurements_go_in_arrival_order`,
+//! `a_killed_waiters_ticket_holds_nobody_back`, `status_lists_the_queue`,
+//! `perf_extend_is_refused_while_a_job_waits`,
+//! `a_stalled_queued_job_holds_nobody_back`,
+//! `a_stalled_measurement_ahead_holds_nobody_back` (Unix).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -2793,4 +2800,431 @@ fn makeflags_that_are_not_utf8_are_said_to_be_uncapped() {
         e.log("n")
     );
     assert!(e.logged("n", "parallelism 2"), "{}", e.log("n"));
+}
+
+// The fair queue (phase 07).
+
+/// `GATR_POLL` for a waiter that must not win a race by looking first: one
+/// that has just looked does not look again for this many seconds, while
+/// everything else looks every [`POLL`].
+const SLOW_POLL: &str = "5";
+
+impl Env {
+    /// [`bg_gate`](Self::bg_gate), looking only every [`SLOW_POLL`] seconds
+    /// while it waits.
+    fn bg_gate_slow(&self, args: &[&str], gate: &str) -> usize {
+        let mut cmd = self.gatr_helper(args, "gate", gate);
+        cmd.env("GATR_POLL", SLOW_POLL);
+        self.spawn(gate, cmd)
+    }
+}
+
+/// The starvation repro: a measurement holds the lock, a job waits, and the
+/// next measurement is waiting already as the lock is released, or starts
+/// right after. The job looks again only [`SLOW_POLL`] seconds after it
+/// first said it waits, so whoever looks first after the release is always
+/// the second measurement: the job must still register before it drains.
+#[test]
+fn a_waiting_job_goes_before_the_next_measurement() {
+    for late in [false, true] {
+        let case = if late {
+            "second measurement started after the release"
+        } else {
+            "second measurement waiting at the release"
+        };
+        let e = Env::new();
+        let p = e.bg_gate(&["perf", "--"], "p");
+        e.wait_until("the first measurement runs", || e.started("p"));
+        let early = (!late).then(|| {
+            let q = e.bg_gate(&["perf", "--"], "q");
+            e.wait_until("the second measurement says it waits", || {
+                e.logged("q", "waiting: perf lock held")
+            });
+            q
+        });
+        let j = e.bg_gate_slow(&["job", "--"], "j");
+        e.wait_until("the job says it waits for the perf lock", || {
+            e.logged("j", "waiting: perf lock held")
+        });
+        e.release("p");
+        assert_eq!(e.wait(p), 0, "{}", e.log("p"));
+        let q = early.unwrap_or_else(|| e.bg_gate(&["perf", "--"], "q"));
+        e.wait_until("the job or the second measurement starts", || {
+            e.started("j") || e.started("q")
+        });
+        assert!(
+            !e.started("q"),
+            "{case}: the second measurement ran before the waiting job registered: {}",
+            e.log("q")
+        );
+        e.wait_until("the second measurement drains the job", || {
+            e.logged("q", "waiting for 1 running job")
+        });
+        e.stays_false("the second measurement ran beside the job", || {
+            e.started("q")
+        });
+        e.release("j");
+        assert_eq!(e.wait(j), 0, "{}", e.log("j"));
+        e.wait_until("the second measurement runs after the job", || {
+            e.started("q")
+        });
+        e.release("q");
+        assert_eq!(e.wait(q), 0, "{case}: {}", e.log("q"));
+    }
+}
+
+#[test]
+fn measurements_go_in_arrival_order() {
+    let e = Env::new();
+    let p = e.bg_gate(&["perf", "--"], "p");
+    e.wait_until("the first measurement runs", || e.started("p"));
+    // Queued first, but looking again only SLOW_POLL after it says it waits:
+    // the one queued after it always looks first after the release.
+    let a = e.bg_gate_slow(&["perf", "--"], "a");
+    e.wait_until("the second measurement says it waits", || {
+        e.logged("a", "waiting: perf lock held")
+    });
+    let b = e.bg_gate(&["perf", "--"], "b");
+    e.wait_until("the third measurement says it waits", || {
+        e.logged("b", "waiting: ")
+    });
+    e.release("p");
+    assert_eq!(e.wait(p), 0, "{}", e.log("p"));
+    e.wait_until("the second or the third measurement runs", || {
+        e.started("a") || e.started("b")
+    });
+    assert!(
+        e.started("a"),
+        "the third measurement ran before the second, queued before it: {}",
+        e.log("b")
+    );
+    assert!(e.logged("b", "queued behind measurement"), "{}", e.log("b"));
+    e.stays_false("two measurements ran at once", || e.started("b"));
+    e.release("a");
+    assert_eq!(e.wait(a), 0, "{}", e.log("a"));
+    e.wait_until("the third measurement runs after the second", || {
+        e.started("b")
+    });
+    e.release("b");
+    assert_eq!(e.wait(b), 0, "{}", e.log("b"));
+}
+
+/// The ticket lock files under `queue/`, not counting temporary files.
+fn ticket_locks(e: &Env) -> Vec<PathBuf> {
+    fs::read_dir(e.state.join("queue")).map_or_else(
+        |_| Vec::new(),
+        |dir| {
+            dir.map(|entry| entry.unwrap().path())
+                .filter(|p| {
+                    let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                    name.ends_with(".lock") && !name.starts_with('.')
+                })
+                .collect()
+        },
+    )
+}
+
+#[test]
+fn a_killed_waiters_ticket_holds_nobody_back() {
+    let e = Env::new();
+    let p = e.bg_gate(&["perf", "--"], "p");
+    e.wait_until("the first measurement runs", || e.started("p"));
+    let j = e.bg_gate(&["job", "--"], "j");
+    e.wait_until("the job says it waits", || {
+        e.logged("j", "waiting: perf lock held")
+    });
+    let a = e.bg_gate(&["perf", "--"], "a");
+    e.wait_until("the second measurement says it waits", || {
+        e.logged("a", "waiting: perf lock held")
+    });
+    let tickets = ticket_locks(&e);
+    assert_eq!(tickets.len(), 2, "the waiters are not queued: {tickets:?}");
+    e.kill(j);
+    e.kill(a);
+    e.freed("the killed waiters' tickets are free", || {
+        tickets.iter().all(|t| !lock_held(t))
+    });
+    assert_eq!(e.status_json()["queue"].as_array().unwrap().len(), 0);
+    let b = e.bg_gate(&["perf", "--"], "b");
+    e.wait_until("the third measurement says it waits", || {
+        e.logged("b", "waiting: perf lock held")
+    });
+    e.release("p");
+    assert_eq!(e.wait(p), 0, "{}", e.log("p"));
+    e.wait_until("the third measurement runs past the dead tickets", || {
+        e.started("b")
+    });
+    assert!(
+        !e.logged("b", "queued"),
+        "a dead ticket held the measurement back: {}",
+        e.log("b")
+    );
+    assert!(
+        fs::read_dir(e.state.join("queue"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "the measurement's look left dead tickets"
+    );
+    e.release("b");
+    assert_eq!(e.wait(b), 0, "{}", e.log("b"));
+
+    // Left without anyone looking: `clean` removes them, not a live one.
+    let queue = e.state.join("queue");
+    let dead = [queue.join("dead.job.lock"), queue.join("dead.job.json")];
+    for path in &dead {
+        File::create(path).unwrap();
+    }
+    let live_path = queue.join("live.measurement.lock");
+    let live = lock_file(&live_path);
+    live.lock().unwrap();
+    assert_eq!(e.run_gatr("clean", &["clean"]), 0, "{}", e.log("clean"));
+    for path in &dead {
+        assert!(!path.exists(), "clean kept {}", path.display());
+    }
+    assert!(live_path.exists(), "clean removed a live waiter's ticket");
+    live.unlock().unwrap();
+}
+
+#[test]
+fn status_lists_the_queue() {
+    let e = Env::new();
+    let before = now();
+    let id = e.acquire(&["--what", "held"]);
+    let j = e.bg_gate(&["job", "--what", "queued build", "--"], "j");
+    e.wait_until("the job says it waits", || {
+        e.logged("j", "waiting: perf lock held")
+    });
+    let a = e.bg_gate(&["perf", "--what", "first bench", "--"], "a");
+    e.wait_until("the second measurement says it waits", || {
+        e.logged("a", "waiting: perf lock held")
+    });
+    let b = e.bg_gate(&["perf", "--what", "second bench", "--"], "b");
+    e.wait_until("the third measurement says it waits", || {
+        e.logged("b", "waiting: queued behind")
+    });
+    let after = now();
+    let json = e.status_json();
+    let queue = json["queue"].as_array().unwrap();
+    let seen: Vec<_> = queue
+        .iter()
+        .map(|w| {
+            (
+                w["kind"].as_str().unwrap(),
+                w["record"]["what"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("job", "queued build"),
+            ("measurement", "first bench"),
+            ("measurement", "second bench"),
+        ],
+        "{json:#}"
+    );
+    let a_id = queue[1]["id"].as_str().unwrap();
+    assert_eq!(queue[0]["waiting_on"], id.as_str());
+    assert_eq!(queue[1]["waiting_on"], id.as_str());
+    assert_eq!(queue[2]["waiting_on"], a_id);
+    for waiter in queue {
+        let since = waiter["since"].as_u64().unwrap();
+        assert!((before..=after).contains(&since), "since {since}: {json:#}");
+        assert_eq!(waiter["id"], waiter["record"]["id"]);
+        assert_eq!(waiter["stalled"], false);
+    }
+    assert_eq!(json["jobs"].as_array().unwrap().len(), 0);
+    let status = e.status();
+    for want in [
+        "jobs: 0 running".to_owned(),
+        "queue: 3 waiting".to_owned(),
+        "  - job: ".to_owned(),
+        ": queued build\n".to_owned(),
+        "  - measurement: ".to_owned(),
+        format!(", waiting on {id}, pid "),
+        format!(", waiting on {a_id}, pid "),
+    ] {
+        assert!(status.contains(&want), "status lacks {want:?}: {status}");
+    }
+    let since = status
+        .lines()
+        .filter(|l| l.contains(", waiting on "))
+        .find_map(|l| l.trim().strip_prefix("since "))
+        .unwrap_or_else(|| panic!("no since line for a waiter: {status}"));
+    assert!(is_iso_utc(&since[..20]), "since {since:?}");
+
+    assert_eq!(
+        e.run_gatr("release", &["perf-release", &id]),
+        0,
+        "{}",
+        e.log("release")
+    );
+    e.wait_until("the queued job runs", || e.started("j"));
+    e.wait_until("the second measurement drains the job", || {
+        e.logged("a", "waiting for 1 running job")
+    });
+    let json = e.status_json();
+    assert_eq!(json["jobs"][0]["state"], "running", "{json:#}");
+    assert_eq!(json["jobs"][0]["record"]["what"], "queued build");
+    let queue = json["queue"].as_array().unwrap();
+    assert_eq!(queue.len(), 1, "{json:#}");
+    assert_eq!(queue[0]["record"]["what"], "second bench");
+    assert_eq!(queue[0]["waiting_on"], a_id);
+    let status = e.status();
+    assert!(
+        status.contains("jobs: 1 running") && status.contains("queue: 1 waiting"),
+        "{status}"
+    );
+    e.release("j");
+    assert_eq!(e.wait(j), 0, "{}", e.log("j"));
+    e.release("a");
+    assert_eq!(e.wait(a), 0, "{}", e.log("a"));
+    e.release("b");
+    assert_eq!(e.wait(b), 0, "{}", e.log("b"));
+    assert!(e.status().contains("queue: 0 waiting"));
+}
+
+#[test]
+fn perf_extend_is_refused_while_a_job_waits() {
+    let e = Env::new();
+    let id = e.acquire(&[]);
+    let expires = || e.perf_json().unwrap()["expires"].as_u64().unwrap();
+    let before = expires();
+    let j = e.bg_gate(&["job", "--what", "queued build", "--"], "j");
+    e.wait_until("the job says it waits", || {
+        e.logged("j", "waiting: perf lock held")
+    });
+    assert_eq!(
+        e.run_gatr("extend", &["perf-extend", &id, "--expires", "90"]),
+        i32::from(exit::QUEUED),
+        "{}",
+        e.log("extend")
+    );
+    assert!(
+        e.logged("extend", "1 job(s) are queued") && e.logged("extend", ": queued build"),
+        "the refusal does not name the waiting job: {}",
+        e.log("extend")
+    );
+    assert_eq!(expires(), before, "a refused extension moved the expiry");
+
+    let t = now();
+    assert_eq!(
+        e.run_gatr("shorten", &["perf-extend", &id, "--expires", "1"]),
+        0,
+        "{}",
+        e.log("shorten")
+    );
+    let shortened = expires();
+    assert!(
+        (t + 60..before).contains(&shortened),
+        "shortening to a minute from now moved the expiry to {shortened} (from {before})"
+    );
+
+    e.kill(j);
+    let tickets = ticket_locks(&e);
+    e.freed("the killed job's ticket is free", || {
+        tickets.iter().all(|t| !lock_held(t))
+    });
+    let t = now();
+    assert_eq!(
+        e.run_gatr("extend2", &["perf-extend", &id, "--expires", "90"]),
+        0,
+        "{}",
+        e.log("extend2")
+    );
+    assert!(
+        expires() >= t + 90 * 60,
+        "an extension with nothing queued did not move the expiry"
+    );
+    assert_eq!(
+        e.run_gatr("release", &["perf-release", &id]),
+        0,
+        "{}",
+        e.log("release")
+    );
+}
+
+/// The queue entry `status --json` lists for the waiter doing `what`.
+fn queued(e: &Env, what: &str) -> Value {
+    e.status_json()["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["record"]["what"] == what)
+        .cloned()
+        .unwrap_or_else(|| panic!("nobody queued doing {what}"))
+}
+
+/// A queued job that stops looking (stopped here) holds the next measurement
+/// back only until its ticket is stalled, keeps the ticket meanwhile, and
+/// counts again once resumed.
+#[cfg(unix)]
+#[test]
+fn a_stalled_queued_job_holds_nobody_back() {
+    let e = Env::new();
+    let p = e.bg_gate(&["perf", "--"], "p");
+    e.wait_until("the first measurement runs", || e.started("p"));
+    let j = e.bg_gate(&["job", "--what", "stopped build", "--"], "j");
+    e.wait_until("the job says it waits", || {
+        e.logged("j", "waiting: perf lock held")
+    });
+    e.stop(e.pid(j));
+    e.release("p");
+    assert_eq!(e.wait(p), 0, "{}", e.log("p"));
+    let q = e.bg_gate(&["perf", "--"], "q");
+    e.wait_until("the second measurement runs past the stalled job", || {
+        e.started("q")
+    });
+    assert!(
+        e.logged("q", "1 queued job(s) go first") && e.logged("q", ": stopped build"),
+        "the measurement did not let the job go first while it still looked: {}",
+        e.log("q")
+    );
+    let stalled = queued(&e, "stopped build");
+    assert_eq!(stalled["stalled"], true, "{stalled:#}");
+    assert!(e.status().contains("[STALLED"));
+    assert_eq!(ticket_locks(&e).len(), 1, "a stalled ticket was removed");
+    e.cont(e.pid(j));
+    e.wait_until("the resumed job counts again", || {
+        queued(&e, "stopped build")["stalled"] == false
+    });
+    e.release("q");
+    assert_eq!(e.wait(q), 0, "{}", e.log("q"));
+    e.wait_until("the resumed job runs", || e.started("j"));
+    e.release("j");
+    assert_eq!(e.wait(j), 0, "{}", e.log("j"));
+}
+
+/// A queued measurement that stops looking holds the measurements queued
+/// after it back only until its ticket is stalled.
+#[cfg(unix)]
+#[test]
+fn a_stalled_measurement_ahead_holds_nobody_back() {
+    let e = Env::new();
+    let p = e.bg_gate(&["perf", "--"], "p");
+    e.wait_until("the first measurement runs", || e.started("p"));
+    let a = e.bg_gate(&["perf", "--what", "stopped bench", "--"], "a");
+    e.wait_until("the second measurement says it waits", || {
+        e.logged("a", "waiting: perf lock held")
+    });
+    e.stop(e.pid(a));
+    let b = e.bg_gate(&["perf", "--"], "b");
+    e.wait_until("the third measurement waits behind the second", || {
+        e.logged("b", "queued behind measurement")
+    });
+    e.wait_until("the stopped measurement's ticket is stalled", || {
+        queued(&e, "stopped bench")["stalled"] == true
+    });
+    e.release("p");
+    assert_eq!(e.wait(p), 0, "{}", e.log("p"));
+    e.wait_until("the third measurement runs past the stalled one", || {
+        e.started("b")
+    });
+    e.cont(e.pid(a));
+    e.release("b");
+    assert_eq!(e.wait(b), 0, "{}", e.log("b"));
+    e.wait_until("the resumed measurement runs", || e.started("a"));
+    e.release("a");
+    assert_eq!(e.wait(a), 0, "{}", e.log("a"));
 }

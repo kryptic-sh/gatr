@@ -8,6 +8,38 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- A fair queue between waiters, in a new `queue/` directory of the state
+  directory: a `gatr job` that finds a measurement holding the lock, and every
+  `gatr perf` or `perf-acquire` before it first tries for it, takes a ticket
+  there (`queue/<id>.<kind>.lock`, held while it waits, and
+  `queue/<id>.<kind>.json`, `<kind>` being `job` or `measurement`). A ticket
+  holds others back only while its waiter is alive and still looking: one whose
+  waiter is stopped is stalled once a measurement has watched it miss several of
+  its polls, and holds nobody back until it looks again; a clock step stalls no
+  one, nor, with the clocks Rust's standard library uses today, does a suspend
+  on Linux or macOS (on Windows, only a suspend longer than the measurement's
+  own allowance is told apart). A killed waiter's ticket is removed by the next
+  look at the queue or by `clean`.
+- `status` lists the queue in arrival order (`queue: N waiting`): each waiter's
+  kind, owner, what it runs, what it waits on (the holder's id, or the
+  measurement queued ahead of it) and since when. `status --json` adds a `queue`
+  array with `id`, `kind`, `stalled`, `waiting_on`, `since` and `record`.
+  Waiting jobs are not counted as running.
+- Exit status 6 (`exit::QUEUED`): `perf-extend` refuses to move a hold's expiry
+  later while jobs are queued behind it, naming them, and the hold keeps the
+  expiry it had. Shortening it, and extending it with no job queued, work as
+  before.
+
+### Changed
+
+- Jobs waiting when a measurement releases the lock now all start before the
+  next measurement takes it. Before, whoever looked first after the release won,
+  so a `gatr perf` started right after another one (a benchmark sweep) took the
+  lock again and starved waiting jobs without bound. Measurements now take the
+  lock in the order they started waiting, not by whoever looks first.
+
 ## [0.1.1] - 2026-12-07
 
 ### Fixed
