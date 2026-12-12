@@ -427,6 +427,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "takes the blocking budget.lock flock, which Miri cannot emulate"
+    )]
     fn an_admission_waits_for_the_budget_mutex() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::at(dir.path().join("state"));
@@ -450,6 +454,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "takes the blocking budget.lock flock, which Miri cannot emulate"
+    )]
     fn a_change_of_budget_waits_for_the_budget_mutex() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::at(dir.path().join("state"));
@@ -488,6 +496,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "takes the blocking budget.lock flock, which Miri cannot emulate"
+    )]
     fn the_budget_file_reads_writes_and_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::at(dir.path().join("state"));
