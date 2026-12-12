@@ -252,10 +252,13 @@ pub struct Ticket {
 }
 
 impl Ticket {
-    /// Queue `owner` as a waiter of `kind`, arriving now.
-    pub fn take(paths: &Paths, owner: &Owner, kind: WaiterKind) -> io::Result<Ticket> {
+    /// Queue `owner` as a waiter of `kind`, arriving now. On a failure a
+    /// ticket made so far comes back with the error, for the caller to drop
+    /// (which removes it, and may log).
+    fn place(paths: &Paths, owner: &Owner, kind: WaiterKind) -> Result<Ticket, Unplaced> {
         let key = Key::now(&owner.id);
-        let lock = state::create_locked_with(&lock_path(paths, &owner.id, kind), stamp_file)?;
+        let lock = state::create_locked_with(&lock_path(paths, &owner.id, kind), stamp_file)
+            .map_err(|err| Unplaced { err, ticket: None })?;
         // From here the ticket is visible: dropped on failure, it removes
         // itself again.
         let ticket = Ticket {
@@ -271,22 +274,48 @@ impl Ticket {
             arrived: ticket.key.arrived,
             stall_ms: u64::try_from(stall_allowance().as_millis()).unwrap_or(u64::MAX),
         };
-        write_json(&json_path(paths, &owner.id, kind), &record)?;
-        Ok(ticket)
+        match write_json(&json_path(paths, &owner.id, kind), &record) {
+            Ok(()) => Ok(ticket),
+            Err(err) => Err(Unplaced {
+                err,
+                ticket: Some(Box::new(ticket)),
+            }),
+        }
     }
 
-    /// [`take`](Self::take), or `None` with the failure logged: the waiter
+    /// Queue `owner` as a waiter of `kind`, arriving now ([`place`](Self::place)),
+    /// or `None` with the failure logged: the waiter
     /// then waits without a place in the queue, as it would have before
     /// there was one.
     pub fn join(paths: &Paths, owner: &Owner, kind: WaiterKind) -> Option<Ticket> {
-        Ticket::take(paths, owner, kind)
-            .inspect_err(|err| {
-                log!(
+        let joined = Ticket::join_quietly(paths, owner, kind);
+        drop(joined.leftover);
+        if let Some(said) = joined.said {
+            log!("{said}");
+        }
+        joined.ticket
+    }
+
+    /// [`join`](Self::join), returning what it would log rather than writing
+    /// it: for a caller holding the `budget.lock` mutex, which writes nothing
+    /// until it has let go. A ticket made before a failure comes back as
+    /// [`Joined::leftover`], for the caller to drop once it has let go.
+    pub fn join_quietly(paths: &Paths, owner: &Owner, kind: WaiterKind) -> Joined {
+        match Ticket::place(paths, owner, kind) {
+            Ok(ticket) => Joined {
+                ticket: Some(ticket),
+                said: None,
+                leftover: None,
+            },
+            Err(Unplaced { err, ticket }) => Joined {
+                ticket: None,
+                said: Some(format!(
                     "cannot queue in {} ({err}): waiting without a place in the queue",
                     paths.queue.display()
-                );
-            })
-            .ok()
+                )),
+                leftover: ticket,
+            },
+        }
     }
 
     pub fn key(&self) -> &Key {
@@ -309,6 +338,22 @@ impl Ticket {
             Err(_) => {}
         }
     }
+}
+
+/// A ticket that could not be placed: why, and the ticket made so far.
+struct Unplaced {
+    err: io::Error,
+    ticket: Option<Box<Ticket>>,
+}
+
+/// What [`Ticket::join_quietly`] made.
+pub struct Joined {
+    /// The ticket, if it could be placed.
+    pub ticket: Option<Ticket>,
+    /// Why it could not, to log.
+    pub said: Option<String>,
+    /// A ticket made before the failure: dropping it removes it, and may log.
+    pub leftover: Option<Box<Ticket>>,
 }
 
 impl Drop for Ticket {
@@ -388,9 +433,21 @@ pub fn ahead_of<'a>(
     key: &Key,
     watched: Option<Watched>,
 ) -> Option<&'a TicketView> {
+    ahead_of_kind(queue, WaiterKind::Measurement, key, watched)
+}
+
+/// The waiter of `kind` queued last before `key` that counts, to a reader
+/// that has `watched`: [`ahead_of`] for measurements, and for jobs the one a
+/// job waits behind under a job budget (see `budget.rs`).
+pub fn ahead_of_kind<'a>(
+    queue: &'a [TicketView],
+    kind: WaiterKind,
+    key: &Key,
+    watched: Option<Watched>,
+) -> Option<&'a TicketView> {
     queue
         .iter()
-        .filter(|t| t.counts(watched) && t.kind == WaiterKind::Measurement)
+        .filter(|t| t.counts(watched) && t.kind == kind)
         .filter_map(|t| Some((t.record.as_ref()?.key(), t)))
         .filter(|(k, _)| k < key)
         .max_by(|(a, _), (b, _)| a.cmp(b))
@@ -542,6 +599,15 @@ mod tests {
             started: 0,
             job_object: None,
             cpus: None,
+            slots: None,
+        }
+    }
+
+    /// A ticket for `owner` of `kind`, which must be placed.
+    fn take(paths: &Paths, owner: &Owner, kind: WaiterKind) -> Ticket {
+        match Ticket::place(paths, owner, kind) {
+            Ok(ticket) => ticket,
+            Err(unplaced) => panic!("cannot place a ticket: {}", unplaced.err),
         }
     }
 
@@ -565,8 +631,8 @@ mod tests {
     #[test]
     fn a_ticket_is_live_while_held_and_gone_once_dropped() {
         let (_dir, paths) = queue_dir();
-        let first = Ticket::take(&paths, &owner("first"), WaiterKind::Measurement).unwrap();
-        let second = Ticket::take(&paths, &owner("second"), WaiterKind::Job).unwrap();
+        let first = take(&paths, &owner("first"), WaiterKind::Measurement);
+        let second = take(&paths, &owner("second"), WaiterKind::Job);
         assert!(first.key() < second.key());
         let views = scan_queue(&paths, true).unwrap();
         let seen: Vec<_> = views
@@ -592,7 +658,7 @@ mod tests {
     #[test]
     fn a_ticket_past_its_stamp_is_stalled_kept_and_counts_again_once_stamped() {
         let (_dir, paths) = queue_dir();
-        let mut ticket = Ticket::take(&paths, &owner("w"), WaiterKind::Job).unwrap();
+        let mut ticket = take(&paths, &owner("w"), WaiterKind::Job);
         ticket.lock.set_modified(UNIX_EPOCH).unwrap();
         let wall = Some(Watched::wall_clock(SystemTime::now()));
         let views = scan_queue(&paths, true).unwrap();

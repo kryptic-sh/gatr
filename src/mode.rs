@@ -19,7 +19,7 @@ pub const LOW_COMPUTE_CPUS: usize = 2;
 const LOW_COMPUTE_TEXT: &str = "low-compute";
 
 /// The parallelism variables of the common build tools, capped while low
-/// compute mode is on.
+/// compute mode is on, and to a job's share of the CPUs under a job budget.
 pub const PARALLELISM_VARS: [&str; 5] = [
     "CARGO_BUILD_JOBS",
     "RUST_TEST_THREADS",
@@ -100,12 +100,14 @@ pub fn write_mode(paths: &Paths, mode: Mode) -> io::Result<()> {
     }
 }
 
-/// The variables to set in a low compute job's environment, read through
-/// `get`: each parallelism variable capped at [`LOW_COMPUTE_CPUS`] (a lower
+/// The variables to set in a job's environment to hold it to a parallelism of
+/// `n`, read through `get`: each parallelism variable capped at `n` (a lower
 /// count already set is kept, as `RUST_TEST_THREADS=1` serializes tests that
 /// need it), and `MAKEFLAGS` with a `-j` cap, left out when it is not UTF-8.
-pub fn capped_env(get: impl Fn(&str) -> Option<OsString>) -> Vec<(&'static str, OsString)> {
-    let n = LOW_COMPUTE_CPUS;
+pub fn capped_env(
+    get: impl Fn(&str) -> Option<OsString>,
+    n: usize,
+) -> Vec<(&'static str, OsString)> {
     let mut vars: Vec<(&'static str, OsString)> = PARALLELISM_VARS
         .iter()
         .filter(|var| !count_within(get(var).as_deref(), n))
@@ -207,7 +209,7 @@ mod tests {
             ("CMAKE_BUILD_PARALLEL_LEVEL", "2"),
         ]
         .into();
-        let vars = capped_env(|k| set.get(k).map(OsString::from));
+        let vars = capped_env(|k| set.get(k).map(OsString::from), LOW_COMPUTE_CPUS);
         let got: HashMap<_, _> = vars.into_iter().collect();
         assert_eq!(got.get("CARGO_BUILD_JOBS"), Some(&OsString::from("2")));
         assert_eq!(got.get("RUST_TEST_THREADS"), None);
@@ -216,7 +218,7 @@ mod tests {
         assert_eq!(got.get("CMAKE_BUILD_PARALLEL_LEVEL"), None);
         assert_eq!(got.get("MAKEFLAGS"), Some(&OsString::from("-j2")));
 
-        let unset: HashMap<_, _> = capped_env(|_| None).into_iter().collect();
+        let unset: HashMap<_, _> = capped_env(|_| None, LOW_COMPUTE_CPUS).into_iter().collect();
         for var in PARALLELISM_VARS {
             assert_eq!(unset.get(var), Some(&OsString::from("2")), "{var}");
         }

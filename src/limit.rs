@@ -19,7 +19,9 @@ use std::process::Command;
 
 use crate::gate::{Job, JobState, scan_jobs};
 use crate::log::log;
-use crate::mode::{LOW_COMPUTE_CPUS, capped_env};
+#[cfg(not(target_os = "macos"))]
+use crate::mode::LOW_COMPUTE_CPUS;
+use crate::mode::capped_env;
 use crate::state::{Paths, env_nonempty};
 use crate::sys;
 
@@ -55,24 +57,44 @@ fn cpu_list(cpus: &[usize]) -> String {
 
 /// Prepare a job that starts in low compute mode: limit this process (on
 /// Windows, the job's job object) so that the command inherits it, and cap
-/// the parallelism variables in `cmd`'s environment. Returns the line saying
-/// what was applied, for the caller to log once it holds no lock.
-pub fn job_start(job: &Job, cmd: &mut Command) -> String {
+/// the parallelism variables in `cmd`'s environment at `n` (at most
+/// [`LOW_COMPUTE_CPUS`]; lower under a job budget that gives the job less),
+/// `why` saying which set it. Returns the line saying what was applied, for
+/// the caller to log once it holds no lock.
+pub fn job_start(job: &Job, cmd: &mut Command, n: usize, why: &str) -> String {
+    let parallelism = cap_parallelism(cmd, n, why);
+    let applied = limit_job_start(job);
+    format!("low compute mode: {}, {parallelism}", applied.join(", "))
+}
+
+/// Cap the parallelism variables in `cmd`'s environment at `n`, and say so:
+/// `parallelism N`, then `why` (which cap set it, if that needs saying), then
+/// a note on a `MAKEFLAGS` left uncapped.
+pub fn cap_parallelism(cmd: &mut Command, n: usize, why: &str) -> String {
     let get = |name: &str| -> Option<OsString> { env_nonempty(name) };
-    let vars = capped_env(get);
+    let vars = capped_env(get, n);
     let makeflags = vars.iter().any(|(var, _)| *var == "MAKEFLAGS");
     for (var, value) in vars {
         cmd.env(var, value);
     }
-    let applied = limit_job_start(job);
     format!(
-        "low compute mode: {}, parallelism {LOW_COMPUTE_CPUS}{}",
-        applied.join(", "),
+        "parallelism {n}{why}{}",
         if makeflags {
             ""
         } else {
             " (MAKEFLAGS not capped: it is not UTF-8)"
         }
+    )
+}
+
+/// How many CPUs a job's share of the budget is counted from: those its
+/// `gatr job` could use as it started (`recorded`, from [`own_cpus`]), else,
+/// where none are recorded (macOS, which has no CPU affinity, or a failed
+/// read), the parallelism the standard library says is available, else one.
+pub fn cpu_count(recorded: Option<&[usize]>) -> usize {
+    recorded.map_or_else(
+        || std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
+        <[usize]>::len,
     )
 }
 

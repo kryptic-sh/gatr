@@ -27,6 +27,38 @@ and this project adheres to
   measurement queued ahead of it) and since when. `status --json` adds a `queue`
   array with `id`, `kind`, `stalled`, `waiting_on`, `since` and `record`.
   Waiting jobs are not counted as running.
+- A job budget: `gatr limit jobs N` sets a machine-wide number of job slots (the
+  file `budget` in the state directory), `gatr limit jobs off` removes it, and
+  `gatr limit jobs` prints it. With no budget, nothing changes.
+  `gatr job --slots K` (1 by default) declares the slots a job holds, recorded
+  in its entry as `slots`. Under a budget a job starts only while the running
+  jobs' slots plus its own fit; otherwise it waits in the queue in arrival
+  order, so a narrow job never overtakes a wide one queued before it, and a job
+  wider than the whole budget runs alone once nothing else runs. Admission is
+  serialized by a new `budget.lock` mutex in the state directory, so jobs
+  started together never exceed the budget. A damaged budget file reads as 1
+  slot, with a warning. Setting or lowering the budget stops no running job.
+  Under a budget, jobs and measurements go in arrival order: a measurement lets
+  every job queued before it go first, fitting or not, so every job queued
+  during a hold starts before the next measurement takes the lock, and a job
+  queued after it waits for it. A running job whose entry cannot be read holds
+  the whole budget. A `gatr job` started from inside a running job it has left
+  (`GATR_JOB_FD` closed) registers holding no slots and waits for none, rather
+  than wait for the slot its parent holds. `--drain` bounds a measurement's
+  whole wait for jobs, the jobs queued before it included: one clock starts the
+  first time it waits for jobs and runs on through the drain, stopping only
+  while it waits on another measurement, and when it runs out the measurement
+  exits 4 naming the jobs still queued or running.
+- Under a job budget, a job's build-tool parallelism variables
+  (`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `RAYON_NUM_THREADS`, `GOMAXPROCS`,
+  `CMAKE_BUILD_PARALLEL_LEVEL`, and `-j` in `MAKEFLAGS`) are capped at its share
+  of the CPUs it may run on, `CPUs × K / N` (at least 1); in low compute mode
+  the lower of that and low compute mode's cap applies.
+- `status` shows the job budget and the slots in use, and says when the running
+  jobs hold more than the budget; `status --json` adds a `budget` object with
+  `slots`, `in_use`, `over` and `damaged` (a budget file that reads as 1 slot
+  because it is damaged). A job waiting for slots is listed in the queue as
+  waiting for job slots, or on the job queued before it.
 - Exit status 6 (`exit::QUEUED`): `perf-extend` refuses to move a hold's expiry
   later while jobs are queued behind it, naming them, and the hold keeps the
   expiry it had. Shortening it, and extending it with no job queued, work as
@@ -34,6 +66,14 @@ and this project adheres to
 
 ### Changed
 
+- `perf --drain` and `perf-acquire --drain` now bound a measurement's whole wait
+  for jobs, not only the drain after it takes the lock. One clock starts the
+  first time the measurement waits for jobs (it lets the jobs queued before it
+  register first) and runs on through the drain, so the record's `drain_until`
+  counts from that start. The clock stops while the measurement waits on another
+  measurement, and starts afresh at its next wait for jobs. When it runs out the
+  measurement exits 4, naming the jobs still queued or running. A measurement
+  that finds the lock held shared (jobs registering) now says so once.
 - Jobs waiting when a measurement releases the lock now all start before the
   next measurement takes it. Before, whoever looked first after the release won,
   so a `gatr perf` started right after another one (a benchmark sweep) took the

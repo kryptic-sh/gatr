@@ -86,6 +86,20 @@
 //! `perf_extend_is_refused_while_a_job_waits`,
 //! `a_stalled_queued_job_holds_nobody_back`,
 //! `a_stalled_measurement_ahead_holds_nobody_back` (Unix).
+//!
+//! Phase 08, the job budget:
+//! `over_budget_the_next_job_queues_and_starts_when_slots_free`,
+//! `wide_and_narrow_jobs_keep_arrival_order`,
+//! `a_job_wider_than_the_budget_runs_alone`,
+//! `concurrent_admissions_never_exceed_the_budget`,
+//! `parallelism_follows_the_budget_share`,
+//! `limit_jobs_off_restores_unlimited`,
+//! `a_measurement_lets_jobs_queued_before_it_have_their_slots`,
+//! `jobs_queued_during_a_hold_go_before_the_next_measurement_under_a_budget`,
+//! `a_nested_job_that_left_its_parent_waits_for_no_slots` (Unix),
+//! `a_measurement_behind_jobs_that_cannot_start_gives_up_after_its_drain`,
+//! `waiting_on_another_measurement_does_not_use_up_the_drain`, and
+//! `a_waiting_job_goes_before_the_next_measurement` under a budget too.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -132,6 +146,9 @@ const HELPER_ARGS: [&str; 4] = ["helper", "--exact", "--nocapture", "--quiet"];
 ///   time `M/NAME.K.ask` appears, until it may exit as `gate` does. With
 ///   `GATR_TEST_HOLD` set, it holds that file open meanwhile (see [`hold`]);
 ///   with `GATR_TEST_PIN` set (Linux), it first pins itself to that CPU.
+/// - `crowd`: write its `GATR_TEST_SLOTS` to `M/crowd/NAME.slots`, and for
+///   [`CROWD`] add up the slots of every such file, the most it saw written
+///   to `M/NAME.seen` once it has removed its own.
 #[test]
 fn helper() {
     let Some(role) = env::var_os(ROLE) else {
@@ -206,6 +223,10 @@ fn helper() {
                     break 0;
                 }
             }
+        }
+        Some("crowd") => {
+            crowd(&m, &name);
+            0
         }
         other => panic!("unknown helper role {other:?}"),
     };
@@ -2225,7 +2246,12 @@ impl Env {
     /// set (`RUST_TEST_THREADS` below the cap, the rest above it) or, with
     /// `unset`, none of them; returns what it saw.
     fn probe_job(&self, name: &str, unset: bool) -> BTreeMap<String, String> {
-        let mut cmd = self.gatr_helper(&["job", "--"], "probe", name);
+        self.probe_job_with(name, &["job", "--"], unset)
+    }
+
+    /// [`probe_job`](Self::probe_job), started as `gatr ARGS`.
+    fn probe_job_with(&self, name: &str, args: &[&str], unset: bool) -> BTreeMap<String, String> {
+        let mut cmd = self.gatr_helper(args, "probe", name);
         for var in PARALLELISM {
             cmd.env_remove(var);
         }
@@ -2824,15 +2850,30 @@ impl Env {
 /// right after. The job looks again only [`SLOW_POLL`] seconds after it
 /// first said it waits, so whoever looks first after the release is always
 /// the second measurement: the job must still register before it drains.
+/// Under a job budget, jobs and measurements go in arrival order instead:
+/// the job still goes first when the second measurement starts after the
+/// release, but a second measurement queued before the job goes before it.
 #[test]
 fn a_waiting_job_goes_before_the_next_measurement() {
-    for late in [false, true] {
-        let case = if late {
-            "second measurement started after the release"
-        } else {
-            "second measurement waiting at the release"
-        };
+    for (late, budget) in [
+        (false, None),
+        (true, None),
+        (true, Some("2")),
+        (false, Some("2")),
+    ] {
+        let case = format!(
+            "{}{}",
+            if late {
+                "second measurement started after the release"
+            } else {
+                "second measurement waiting at the release"
+            },
+            budget.map_or_else(String::new, |b| format!(", under a budget of {b}"))
+        );
         let e = Env::new();
+        if let Some(budget) = budget {
+            assert_eq!(e.limit(&[budget]), budget);
+        }
         let p = e.bg_gate(&["perf", "--"], "p");
         e.wait_until("the first measurement runs", || e.started("p"));
         let early = (!late).then(|| {
@@ -2852,6 +2893,20 @@ fn a_waiting_job_goes_before_the_next_measurement() {
         e.wait_until("the job or the second measurement starts", || {
             e.started("j") || e.started("q")
         });
+        if budget.is_some() && !late {
+            assert!(
+                !e.started("j"),
+                "{case}: the job ran before the measurement queued before it: {}",
+                e.log("j")
+            );
+            e.stays_false("the job ran beside the measurement", || e.started("j"));
+            e.release("q");
+            assert_eq!(e.wait(q), 0, "{case}: {}", e.log("q"));
+            e.wait_until("the job runs after the measurement", || e.started("j"));
+            e.release("j");
+            assert_eq!(e.wait(j), 0, "{case}: {}", e.log("j"));
+            continue;
+        }
         assert!(
             !e.started("q"),
             "{case}: the second measurement ran before the waiting job registered: {}",
@@ -3228,4 +3283,608 @@ fn a_stalled_measurement_ahead_holds_nobody_back() {
     e.wait_until("the resumed measurement runs", || e.started("a"));
     e.release("a");
     assert_eq!(e.wait(a), 0, "{}", e.log("a"));
+}
+
+// The job budget (phase 08).
+
+/// The slots a `crowd` helper says it holds.
+const SLOTS: &str = "GATR_TEST_SLOTS";
+
+/// How long a `crowd` helper runs, watching who runs beside it: long against
+/// [`POLL`], so that jobs admitted together are seen together.
+const CROWD: Duration = Duration::from_millis(500);
+
+/// The `crowd` helper (see [`helper`]).
+fn crowd(m: &Path, name: &str) {
+    let dir = m.join("crowd");
+    fs::create_dir_all(&dir).unwrap();
+    let slots: u64 = env::var(SLOTS).unwrap().parse().unwrap();
+    let mine = dir.join(format!("{name}.slots"));
+    // Renamed into place whole, so a reader never sees it empty.
+    let tmp = dir.join(format!("{name}.tmp"));
+    fs::write(&tmp, slots.to_string()).unwrap();
+    fs::rename(&tmp, &mine).unwrap();
+    let end = Instant::now() + CROWD;
+    let mut most = 0;
+    while Instant::now() < end {
+        let held: u64 = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|x| x == "slots"))
+            // One removed since the listing has ended: it holds nothing.
+            .filter_map(|path| fs::read_to_string(path).ok())
+            .map(|text| text.parse::<u64>().unwrap())
+            .sum();
+        most = most.max(held);
+        thread::sleep(TICK);
+    }
+    fs::remove_file(&mine).unwrap();
+    fs::write(m.join(format!("{name}.seen")), most.to_string()).unwrap();
+}
+
+impl Env {
+    /// `gatr limit jobs ARGS`, which must succeed; returns what it printed,
+    /// its stderr appended to `M/limit.log`.
+    fn limit(&self, args: &[&str]) -> String {
+        let mut cmd = self.gatr();
+        cmd.args(["limit", "jobs"])
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out = cmd.output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        let log = self.log_path("limit");
+        let mut all = fs::read_to_string(&log).unwrap_or_default();
+        all.push_str(&err);
+        fs::write(&log, all).unwrap();
+        assert_eq!(code(out.status), 0, "gatr limit jobs {args:?}: {err}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    /// `gatr job --slots SLOTS --what NAME -- <gate NAME>` in the background.
+    fn bg_job(&self, name: &str, slots: u32) -> usize {
+        let slots = slots.to_string();
+        self.bg_gate(&["job", "--slots", &slots, "--what", name, "--"], name)
+    }
+
+    /// The queue entries `status --json` lists, as (what, waiting on).
+    fn queue_seen(&self) -> Vec<(String, Value)> {
+        self.status_json()["queue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| {
+                (
+                    w["record"]["what"].as_str().unwrap_or_default().to_owned(),
+                    w["waiting_on"].clone(),
+                )
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn over_budget_the_next_job_queues_and_starts_when_slots_free() {
+    let e = Env::new();
+    assert_eq!(e.limit(&[]), "off");
+    assert_eq!(e.limit(&["2"]), "2");
+    assert_eq!(e.limit(&[]), "2");
+    let a = e.bg_job("a", 1);
+    let b = e.bg_job("b", 1);
+    e.wait_until("both jobs run", || e.started("a") && e.started("b"));
+    let c = e.bg_job("c", 1);
+    e.wait_until("the third job says it waits for slots", || {
+        e.logged("c", "waiting: 2 of 2 job slot(s) in use; this job needs 1")
+    });
+    e.stays_false("a job started over the budget", || e.started("c"));
+    let json = e.status_json();
+    assert_eq!(json["budget"]["slots"], 2, "{json:#}");
+    assert_eq!(json["budget"]["in_use"], 2, "{json:#}");
+    assert_eq!(json["budget"]["over"], false, "{json:#}");
+    assert_eq!(json["jobs"].as_array().unwrap().len(), 2, "{json:#}");
+    assert_eq!(e.queue_seen(), [("c".to_owned(), Value::Null)]);
+    assert_eq!(json["queue"][0]["record"]["slots"], 1, "{json:#}");
+    let status = e.status();
+    for want in [
+        "jobs: 2 running",
+        "budget: 2 of 2 job slot(s) in use\n",
+        ", 1 slot(s)\n",
+        "queue: 1 waiting",
+        "  - job: ",
+        "waiting for job slots",
+    ] {
+        assert!(status.contains(want), "status lacks {want:?}: {status}");
+    }
+    e.release("a");
+    assert_eq!(e.wait(a), 0, "{}", e.log("a"));
+    e.wait_until("the waiting job starts once a slot frees", || {
+        e.started("c")
+    });
+    let json = e.status_json();
+    assert_eq!(json["budget"]["in_use"], 2, "{json:#}");
+    assert_eq!(json["queue"].as_array().unwrap().len(), 0, "{json:#}");
+    assert!(e.logged("c", "job budget: 1 of 2 slot(s), parallelism "));
+    e.release("b");
+    e.release("c");
+    assert_eq!(e.wait(b), 0, "{}", e.log("b"));
+    assert_eq!(e.wait(c), 0, "{}", e.log("c"));
+    assert_eq!(e.status_json()["budget"]["in_use"], 0);
+}
+
+/// A narrow job that would fit does not overtake a wide one queued before
+/// it.
+#[test]
+fn wide_and_narrow_jobs_keep_arrival_order() {
+    let e = Env::new();
+    assert_eq!(e.limit(&["2"]), "2");
+    let a = e.bg_job("a", 1);
+    e.wait_until("the first job runs", || e.started("a"));
+    let w = e.bg_job("w", 2);
+    e.wait_until("the wide job waits for slots", || {
+        e.logged("w", "waiting: 1 of 2 job slot(s) in use; this job needs 2")
+    });
+    let n = e.bg_job("n", 1);
+    e.wait_until("the narrow job waits behind the wide one", || {
+        e.logged("n", "waiting: queued behind job ")
+    });
+    assert!(e.logged("n", ": w\n"), "{}", e.log("n"));
+    e.stays_false("the narrow job overtook the wide one", || e.started("n"));
+    let w_id = e.status_json()["queue"][0]["id"].clone();
+    assert_eq!(
+        e.queue_seen(),
+        [("w".to_owned(), Value::Null), ("n".to_owned(), w_id)]
+    );
+    e.release("a");
+    assert_eq!(e.wait(a), 0, "{}", e.log("a"));
+    e.wait_until("the wide job starts once the slots free", || e.started("w"));
+    e.stays_false("the narrow job ran beside the wide one", || e.started("n"));
+    e.release("w");
+    assert_eq!(e.wait(w), 0, "{}", e.log("w"));
+    e.wait_until("the narrow job starts after the wide one", || {
+        e.started("n")
+    });
+    e.release("n");
+    assert_eq!(e.wait(n), 0, "{}", e.log("n"));
+}
+
+#[test]
+fn a_job_wider_than_the_budget_runs_alone() {
+    let e = Env::new();
+    assert_eq!(e.limit(&["2"]), "2");
+    let a = e.bg_job("a", 1);
+    e.wait_until("the first job runs", || e.started("a"));
+    let w = e.bg_job("w", 3);
+    e.wait_until("the wide job waits", || {
+        e.logged("w", "this job needs 3, more than the budget")
+    });
+    e.stays_false("the wide job ran beside another", || e.started("w"));
+    e.release("a");
+    assert_eq!(e.wait(a), 0, "{}", e.log("a"));
+    e.wait_until("the wide job runs alone", || e.started("w"));
+    let json = e.status_json();
+    assert_eq!(json["budget"]["in_use"], 3, "{json:#}");
+    assert_eq!(
+        json["budget"]["over"], false,
+        "a wide job alone is not over"
+    );
+    let n = e.bg_job("n", 1);
+    e.wait_until("the next job waits for the wide one", || {
+        e.logged("n", "waiting: 3 of 2 job slot(s) in use")
+    });
+    e.stays_false("a job ran beside the wide one", || e.started("n"));
+    e.release("w");
+    assert_eq!(e.wait(w), 0, "{}", e.log("w"));
+    e.wait_until("the next job runs", || e.started("n"));
+    e.release("n");
+    assert_eq!(e.wait(n), 0, "{}", e.log("n"));
+}
+
+/// Jobs started at the same instant never hold more than the budget between
+/// them, by what each saw running beside it. Started together with nothing
+/// queued, they take no ticket: only the `budget.lock` mutex keeps their
+/// admissions apart.
+#[test]
+fn concurrent_admissions_never_exceed_the_budget() {
+    const JOBS: u32 = 8;
+    const BUDGET: u64 = 3;
+    let e = Env::new();
+    assert_eq!(e.limit(&[&BUDGET.to_string()]), BUDGET.to_string());
+    let mut cmds: Vec<_> = (0..JOBS)
+        .map(|i| {
+            let name = format!("crowd{i}");
+            let slots = (1 + i % 2).to_string();
+            let mut cmd = e.gatr_helper(&["job", "--slots", &slots, "--"], "crowd", &name);
+            cmd.env(SLOTS, slots);
+            (name, cmd)
+        })
+        .collect();
+    // Built first, so that they are spawned back to back.
+    let jobs: Vec<_> = cmds
+        .drain(..)
+        .map(|(name, cmd)| (name.clone(), e.spawn(&name, cmd)))
+        .collect();
+    let mut most = 0;
+    for (name, idx) in jobs {
+        assert_eq!(e.wait(idx), 0, "{}", e.log(&name));
+        let seen: u64 = fs::read_to_string(e.m.join(format!("{name}.seen")))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            seen <= BUDGET,
+            "{name} saw {seen} slots held at once, over the budget of {BUDGET}"
+        );
+        most = most.max(seen);
+    }
+    // Every job sees itself, so the most seen is at least one job's slots;
+    // the whole budget is what jobs running together reach.
+    assert_eq!(
+        most, BUDGET,
+        "the jobs never filled the budget together: the check saw nothing"
+    );
+}
+
+/// The CPUs a job's share is counted from, as this process sees them: those
+/// it may run on (Linux, Windows), else the parallelism available (macOS).
+fn cpu_count(own: &BTreeMap<String, String>) -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        cpu_set(field(own, "cpus")).len()
+    }
+    #[cfg(windows)]
+    {
+        mask_cpus(field(own, "affinity")).len()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = own;
+        thread::available_parallelism().unwrap().get()
+    }
+}
+
+#[test]
+fn parallelism_follows_the_budget_share() {
+    const BUDGET: u32 = 4;
+    let e = Env::new();
+    let cpus = cpu_count(&probe_values());
+    if cpus < 2 * BUDGET as usize {
+        cannot_tell("shares of the CPUs that differ from one slot to two");
+    }
+    let share = |slots: u32, budget: u32| {
+        (cpus * slots.min(budget) as usize / budget as usize)
+            .max(1)
+            .to_string()
+    };
+    assert_eq!(e.limit(&[&BUDGET.to_string()]), BUDGET.to_string());
+    for (name, slots) in [("one", 1), ("two", 2), ("wide", BUDGET + 5)] {
+        let n = slots.to_string();
+        let probe = e.probe_job_with(name, &["job", "--slots", &n, "--"], true);
+        let want = share(slots, BUDGET);
+        for var in PARALLELISM {
+            assert_eq!(field(&probe, var), want, "{var} of a {slots}-slot job");
+        }
+        assert_eq!(field(&probe, "MAKEFLAGS"), format!("-j{want}"));
+        let said = format!("job budget: {slots} of {BUDGET} slot(s), parallelism {want}");
+        assert!(e.logged(name, &said), "{}", e.log(name));
+        // A lower count already set is kept.
+        let set = e.probe_job_with(&format!("{name}-set"), &["job", "--slots", &n, "--"], false);
+        assert_eq!(field(&set, "RUST_TEST_THREADS"), "1");
+    }
+
+    // Low compute mode's cap where it is lower than the share, the share
+    // where that is.
+    assert_eq!(e.mode(&["low-compute"]), "low-compute");
+    assert_eq!(e.limit(&["1"]), "1");
+    let low = e.probe_job_with("low", &["job", "--"], true);
+    if cpus >= 2 {
+        assert_eq!(field(&low, "CARGO_BUILD_JOBS"), "2", "low compute's cap");
+        let said = format!(
+            ", parallelism 2 (low compute mode's cap; the share of 1 of 1 job slot(s) is {cpus})"
+        );
+        assert!(e.logged("low", &said), "{}", e.log("low"));
+    } else {
+        cannot_tell("low compute mode's cap below a one-slot share");
+    }
+    let narrow = cpus.to_string();
+    assert_eq!(e.limit(&[&narrow]), narrow);
+    let share_low = e.probe_job_with("share", &["job", "--"], true);
+    assert_eq!(
+        field(&share_low, "CARGO_BUILD_JOBS"),
+        "1",
+        "the budget's share"
+    );
+    assert_eq!(field(&share_low, "MAKEFLAGS"), "-j1");
+    if cpus >= 2 {
+        let said = format!(
+            ", parallelism 1 (the share of 1 of {cpus} job slot(s), below low compute mode's cap)"
+        );
+        assert!(e.logged("share", &said), "{}", e.log("share"));
+    }
+}
+
+#[test]
+fn limit_jobs_off_restores_unlimited() {
+    let e = Env::new();
+    assert_eq!(e.limit(&["1"]), "1");
+    assert!(e.state.join("budget").exists());
+    let a = e.bg_job("a", 1);
+    e.wait_until("the first job runs", || e.started("a"));
+    let b = e.bg_job("b", 1);
+    e.wait_until("the second job waits", || e.logged("b", "waiting: 1 of 1"));
+    assert_eq!(e.limit(&["off"]), "off");
+    assert_eq!(e.limit(&[]), "off");
+    assert!(!e.state.join("budget").exists(), "off left the budget file");
+    e.wait_until("the waiting job starts beside the first", || e.started("b"));
+    let json = e.status_json();
+    assert_eq!(json["budget"]["slots"], Value::Null, "{json:#}");
+    assert_eq!(json["budget"]["in_use"], 2, "{json:#}");
+    let status = e.status();
+    assert!(status.contains("budget: off\n"), "{status}");
+    assert!(!status.contains("slot(s)"), "{status}");
+    let probe = e.probe_job("free", true);
+    assert_eq!(field(&probe, "CARGO_BUILD_JOBS"), "unset");
+    assert!(!e.logged("free", "job budget"), "{}", e.log("free"));
+
+    // Set under the running jobs: they keep running, and it says so.
+    assert_eq!(e.limit(&["1"]), "1");
+    assert!(
+        e.logged("limit", "more than the budget: they keep running"),
+        "{}",
+        e.log("limit")
+    );
+    let json = e.status_json();
+    assert_eq!(json["budget"]["over"], true, "{json:#}");
+    assert!(e.status().contains("[OVER: "));
+    assert_eq!(running_jobs(&e), 2, "the budget stopped a running job");
+    e.release("a");
+    e.release("b");
+    assert_eq!(e.wait(a), 0, "{}", e.log("a"));
+    assert_eq!(e.wait(b), 0, "{}", e.log("b"));
+
+    // A damaged budget file reads as a budget of one slot, and says so.
+    fs::write(e.state.join("budget"), "junk\n").unwrap();
+    let json = e.status_json();
+    assert_eq!(json["budget"]["slots"], 1, "{json:#}");
+    assert_eq!(json["budget"]["damaged"], true, "{json:#}");
+    assert!(e.logged("status", "unexpected budget file"));
+    assert!(e.status().contains("[DAMAGED: "));
+    assert_eq!(e.limit(&["off"]), "off");
+    assert_eq!(e.status_json()["budget"]["damaged"], false);
+}
+
+/// A job waiting for slots, queued before a measurement, goes before it: the
+/// measurement waits outside `gate` while the job gets its slot, then drains
+/// it as usual.
+#[test]
+fn a_measurement_lets_jobs_queued_before_it_have_their_slots() {
+    let e = Env::new();
+    assert_eq!(e.limit(&["1"]), "1");
+    let a = e.bg_job("a", 1);
+    e.wait_until("the first job runs", || e.started("a"));
+    let b = e.bg_job("b", 1);
+    e.wait_until("the second job waits for slots", || {
+        e.logged("b", "waiting: 1 of 1")
+    });
+    let p = e.bg_gate(&["perf", "--"], "p");
+    e.wait_until("the measurement lets the waiting job go first", || {
+        e.logged("p", "1 queued job(s) go first")
+    });
+    e.stays_false(
+        "the measurement took the lock before the job queued before it",
+        || e.perf_json().is_some(),
+    );
+    e.release("a");
+    assert_eq!(e.wait(a), 0, "{}", e.log("a"));
+    e.wait_until("the waiting job runs", || e.started("b"));
+    e.wait_until("the measurement drains it", || {
+        e.logged("p", "waiting for 1 running job")
+    });
+    e.stays_false("the measurement ran beside the job", || e.started("p"));
+    e.release("b");
+    assert_eq!(e.wait(b), 0, "{}", e.log("b"));
+    e.wait_until("the measurement runs after the job", || e.started("p"));
+    e.release("p");
+    assert_eq!(e.wait(p), 0, "{}", e.log("p"));
+}
+
+/// Under a budget, every job queued during a hold registers before a
+/// measurement queued after them stores its deadline, however many holds of
+/// the slots that takes; and a job queued after the measurement does not
+/// hold it back.
+#[test]
+fn jobs_queued_during_a_hold_go_before_the_next_measurement_under_a_budget() {
+    let e = Env::new();
+    assert_eq!(e.limit(&["1"]), "1");
+    let id = e.acquire(&["--what", "m1"]);
+    let j1 = e.bg_job("j1", 1);
+    e.wait_until("the first job waits for the hold", || {
+        e.logged("j1", "waiting: perf lock held")
+    });
+    let j2 = e.bg_job("j2", 1);
+    e.wait_until("the second job waits for the hold", || {
+        e.logged("j2", "waiting: perf lock held")
+    });
+    let m2 = e.bg_gate(&["perf", "--what", "m2", "--"], "m2");
+    e.wait_until("the second measurement waits for the hold", || {
+        e.logged("m2", "waiting: perf lock held")
+    });
+    let held = Value::from(id.as_str());
+    assert_eq!(
+        e.queue_seen(),
+        [
+            ("j1".to_owned(), held.clone()),
+            ("j2".to_owned(), held.clone()),
+            ("m2".to_owned(), held),
+        ],
+        "the waiters do not say they wait on the hold"
+    );
+    assert_eq!(
+        e.run_gatr("release", &["perf-release", &id]),
+        0,
+        "{}",
+        e.log("release")
+    );
+    e.wait_until("the first job runs", || e.started("j1"));
+    e.wait_until(
+        "the second measurement lets the second job go first",
+        || e.logged("m2", "queued job(s) go first"),
+    );
+    e.stays_false(
+        "the second measurement took the lock before the second job registered",
+        || e.perf_json().is_some(),
+    );
+    let json = e.status_json();
+    let j2_id = json["queue"][0]["id"].clone();
+    assert_eq!(
+        e.queue_seen(),
+        [("j2".to_owned(), Value::Null), ("m2".to_owned(), j2_id)],
+        "the measurement does not say it waits on the job queued before it"
+    );
+    // Queued after the measurement: it does not hold the measurement back.
+    let j3 = e.bg_job("j3", 1);
+    e.wait_until("the third job waits", || e.logged("j3", "waiting: "));
+    e.release("j1");
+    assert_eq!(e.wait(j1), 0, "{}", e.log("j1"));
+    e.wait_until("the second job runs", || e.started("j2"));
+    e.wait_until("the second measurement drains the second job", || {
+        e.logged("m2", "waiting for 1 running job")
+    });
+    e.release("j2");
+    assert_eq!(e.wait(j2), 0, "{}", e.log("j2"));
+    e.wait_until("the second measurement runs", || e.started("m2"));
+    e.stays_false("the third job ran beside the measurement", || {
+        e.started("j3")
+    });
+    e.release("m2");
+    assert_eq!(e.wait(m2), 0, "{}", e.log("m2"));
+    e.wait_until("the third job runs after the measurement", || {
+        e.started("j3")
+    });
+    e.release("j3");
+    assert_eq!(e.wait(j3), 0, "{}", e.log("j3"));
+}
+
+/// A `gatr job` run from inside a job it has left (its `GATR_JOB_FD`
+/// closed, as Python's `close_fds` does) registers, but holds no slots and
+/// waits for none: under a budget of one, waiting for the slot its own
+/// parent holds would wait forever.
+#[cfg(unix)]
+#[test]
+fn a_nested_job_that_left_its_parent_waits_for_no_slots() {
+    let e = Env::new();
+    assert_eq!(e.limit(&["1"]), "1");
+    let script = format!(
+        r#"eval "exec ${{GATR_JOB_FD}}>&-"; exec "$GATR_TEST_BIN" job -- "$0" {}"#,
+        HELPER_ARGS.join(" ")
+    );
+    let mut cmd = e.gatr();
+    cmd.args(["job", "--", "sh", "-c", &script])
+        .arg(env::current_exe().unwrap())
+        .env(ROLE, "count")
+        .env(NAME, "n");
+    assert_eq!(e.run("j", cmd), 0, "{}", e.log("j"));
+    assert_eq!(
+        fs::read_to_string(e.m.join("n.count")).unwrap(),
+        "2",
+        "the nested job did not register"
+    );
+    assert!(e.logged("j", "nested in job "), "{}", e.log("j"));
+    assert!(!e.logged("j", "waiting: "), "{}", e.log("j"));
+}
+
+/// `--drain` bounds the whole wait for jobs: a measurement behind a job that
+/// cannot get its slots gives up when it runs out, naming the job, as a drain
+/// that runs out does.
+#[test]
+fn a_measurement_behind_jobs_that_cannot_start_gives_up_after_its_drain() {
+    let e = Env::new();
+    assert_eq!(e.limit(&["1"]), "1");
+    let a = e.bg_job("a", 1);
+    e.wait_until("the first job runs", || e.started("a"));
+    let b = e.bg_job("b", 1);
+    e.wait_until("the second job waits for slots", || {
+        e.logged("b", "waiting: 1 of 1")
+    });
+    e.release("p");
+    let p = e.bg_gate(&["perf", "--drain", "0", "--"], "p");
+    assert_eq!(e.wait(p), i32::from(exit::DRAIN), "{}", e.log("p"));
+    assert!(!e.started("p"), "the measurement ran");
+    assert!(
+        e.logged("p", "did not start by") && e.logged("p", ": b\n"),
+        "the measurement does not name the job it gave up on: {}",
+        e.log("p")
+    );
+    assert!(e.gate_free(), "the measurement that gave up kept the lock");
+    assert!(e.perf_json().is_none(), "it left a record");
+    e.release("a");
+    assert_eq!(e.wait(a), 0, "{}", e.log("a"));
+    e.wait_until("the queued job runs", || e.started("b"));
+    e.release("b");
+    assert_eq!(e.wait(b), 0, "{}", e.log("b"));
+}
+
+/// The drain clock stops while a measurement waits on another measurement
+/// (`gate` held exclusive), and starts afresh at its next wait for jobs; but
+/// not while `gate` is only held shared, as jobs registering hold it. Read
+/// from the record's `drain_until`, which counts from the clock's start.
+#[test]
+fn waiting_on_another_measurement_does_not_use_up_the_drain() {
+    const HOLD: Duration = Duration::from_secs(3);
+    for exclusive in [true, false] {
+        let e = Env::new();
+        assert_eq!(e.limit(&["1"]), "1");
+        let a = e.bg_job("a", 1);
+        e.wait_until("the first job runs", || e.started("a"));
+        let b = e.bg_job("b", 1);
+        e.wait_until("the second job waits for slots", || {
+            e.logged("b", "waiting: 1 of 1")
+        });
+        let m = e.bg_gate(&["perf", "--drain", "1", "--"], "m");
+        e.wait_until("the measurement waits for the queued job", || {
+            e.logged("m", "1 queued job(s) go first")
+        });
+        let held_from = now();
+        let gate = lock_file(&e.state.join("gate"));
+        if exclusive {
+            // A holder whose deadline is far off, as a measurement's is.
+            e.set_gate_deadline(now() + 3600);
+            gate.lock().unwrap();
+            e.wait_until("the measurement waits on the holder", || {
+                e.logged("m", "waiting: perf lock is being taken")
+            });
+        } else {
+            gate.lock_shared().unwrap();
+            e.wait_until("the measurement finds the lock held shared", || {
+                e.logged("m", "waiting: jobs hold the perf lock shared")
+            });
+        }
+        thread::sleep(HOLD);
+        let held_to = now();
+        gate.unlock().unwrap();
+        e.release("a");
+        assert_eq!(e.wait(a), 0, "{}", e.log("a"));
+        e.wait_until("the measurement drains the second job", || {
+            e.logged("m", "waiting for 1 running job")
+        });
+        let drain_until = e.perf_json().unwrap()["drain_until"].as_u64().unwrap();
+        if exclusive {
+            assert!(
+                drain_until >= held_to + 60,
+                "the wait on another measurement used up the drain: it ends at \
+                 {drain_until}, the hold ended at {held_to}"
+            );
+        } else {
+            assert!(
+                drain_until <= held_from + 60,
+                "jobs registering restarted the drain: it ends at {drain_until}, \
+                 the clock started by {held_from}"
+            );
+        }
+        e.release("b");
+        assert_eq!(e.wait(b), 0, "{}", e.log("b"));
+        e.wait_until("the measurement runs", || e.started("m"));
+        e.release("m");
+        assert_eq!(e.wait(m), 0, "{}", e.log("m"));
+    }
 }

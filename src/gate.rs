@@ -4,8 +4,11 @@
 //! on Windows a job's entry is also alive while its job object has processes.
 //!
 //! - **Job:** take `gate` shared (queued while a measurement holds it) →
-//!   register an entry (`jobs/<id>.lock`, locked exclusive before it becomes
-//!   visible, then `jobs/<id>.json`) → release `gate` → run the command,
+//!   take the `budget.lock` mutex → under a job budget, look whether the job
+//!   fits (see `budget.rs`); when it does not, release the mutex and `gate`,
+//!   and wait (queued) holding neither, then start again → register an entry
+//!   (`jobs/<id>.lock`, locked exclusive before it becomes visible, then
+//!   `jobs/<id>.json`) → release the mutex, then `gate` → run the command,
 //!   which keeps the entry alive → remove the entry once nothing of the job
 //!   runs (or leave it for the next drain or `clean`, when something the
 //!   command started still does).
@@ -37,14 +40,22 @@
 //!    and lets go and waits again while a job ticket counts. Jobs never wait
 //!    for a queued measurement, only for the one holding `gate`, so every job
 //!    waiting as a hold ends registers before the next measurement drains.
+//!    Under a job budget, the jobs queued before the measurement's own ticket,
+//!    fitting or not, and not those queued after it ([`jobs_first`]):
+//!    arrival order across both kinds.
 //! 2. Measurements go in arrival order: one tries `gate` only while no
 //!    measurement ticket older than its own ([`queue::Key`]) counts, and looks
 //!    again once it holds `gate`, for one whose record landed meanwhile.
-//! 3. Neither starves: a job ticket exists only while a measurement holds
-//!    `gate` (or for the instant between a job finding it held and
-//!    registering), so a measurement waits only for the jobs queued behind
-//!    the last hold, which register within a look or two of its release, and
-//!    a stopped waiter of either kind stops counting once it is stalled.
+//! 3. Neither starves: without a budget, a job ticket exists only while a
+//!    measurement holds `gate` (or for the instant between a job finding it
+//!    held and registering), so a measurement waits only for the jobs queued
+//!    behind the last hold, which register within a look or two of its
+//!    release; under one, only for the jobs queued before it, which jobs
+//!    arriving later cannot add to. A stopped waiter of either kind stops
+//!    counting once it is stalled. A measurement's `--drain` bounds its
+//!    whole wait for jobs, the ones it lets go first included, on one clock
+//!    ([`Measurement::acquire`]): it gives up rather than wait without end
+//!    behind a job that cannot get its slots.
 //! 4. Jobs still go past a lapsed measurement, and give their ticket back
 //!    once registered.
 //! 5. `perf-extend` refuses to move a hold's expiry later while a job ticket
@@ -72,12 +83,11 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::budget::{Admission, Budgeted, Waiting, admit, jobs_first, read_budget_quietly};
 use crate::exit;
 use crate::log::log;
 use crate::mode::{Mode, read_mode, read_mode_quietly};
-use crate::queue::{
-    self, Ticket, TicketView, WaiterKind, Watcher, ahead_of, queued_jobs, scan_queue,
-};
+use crate::queue::{self, Ticket, TicketView, WaiterKind, Watcher, ahead_of, scan_queue};
 use crate::state::{
     self, Owner, Paths, PerfKind, PerfRecord, read_json, remove_if_exists, set_gate_deadline,
     with_perf_mutex, write_json,
@@ -326,10 +336,21 @@ impl Job {
     /// unless it is still lapsed. A measurement stores its deadline in `gate`
     /// before it drains, so one whose deadline this second look did not see
     /// drains after the entry was in place, and waits for it.
-    pub fn register(paths: &Paths, owner: &Owner) -> io::Result<Job> {
-        let lock = state::create_locked(&paths.job_lock(&owner.id))?;
+    ///
+    /// Called holding the `budget.lock` mutex too (see `budget.rs`), which
+    /// writes nothing until it has let go: what this has to say comes back
+    /// with the registration, and on a failure the entry made so far comes
+    /// back with the error ([`Unregistered`]), to be dropped (which may log)
+    /// once the mutex is let go.
+    pub fn register(paths: &Paths, owner: &Owner) -> (Result<Job, Unregistered>, Vec<String>) {
+        let lock = match state::create_locked(&paths.job_lock(&owner.id)) {
+            Ok(lock) => lock,
+            Err(err) => return (Err(Unregistered { err, entry: None }), Vec::new()),
+        };
         #[cfg(windows)]
-        let job_object = join_job_object(&owner.id);
+        let (job_object, said) = join_job_object(&owner.id);
+        #[cfg(unix)]
+        let said = Vec::new();
         let job = Job {
             lock: Some(lock),
             paths: paths.clone(),
@@ -342,8 +363,14 @@ impl Job {
             job_object: job.job_object.as_ref().map(|_| job_object_name(&owner.id)),
             ..owner.clone()
         };
-        write_json(&paths.job_json(&owner.id), &record)?;
-        Ok(job)
+        let registered = match write_json(&paths.job_json(&owner.id), &record) {
+            Ok(()) => Ok(job),
+            Err(err) => Err(Unregistered {
+                err,
+                entry: Some(Box::new(job)),
+            }),
+        };
+        (registered, said)
     }
 
     /// Prepare `cmd` to keep this entry alive for as long as it, or anything
@@ -387,6 +414,13 @@ impl Job {
     pub fn share(&self, _cmd: &mut Command) {}
 }
 
+/// A registration that failed: why, and the entry made so far, if any.
+pub struct Unregistered {
+    pub err: io::Error,
+    /// Dropping it removes the entry again, and may log.
+    pub entry: Option<Box<Job>>,
+}
+
 impl Drop for Job {
     fn drop(&mut self) {
         #[cfg(windows)]
@@ -408,7 +442,11 @@ impl Drop for Job {
         // outlives the handle closed above (a process of the job holds one,
         // or someone is looking), this process counts as running, and leaves
         // its own entry for that drain or `clean`.
-        look(&self.paths, &self.id, true);
+        let mut said = Vec::new();
+        look(&self.paths, &self.id, true, &mut said);
+        for line in said {
+            log!("{line}");
+        }
     }
 }
 
@@ -418,19 +456,21 @@ fn job_object_name(id: &str) -> String {
     format!(r"Local\gatr-job-{id}")
 }
 
-/// Create job `id`'s job object and join it. A failure is logged, and the job
-/// runs without one: its entry then ends with this process.
+/// Create job `id`'s job object and join it, with what to log. On a failure
+/// the job runs without one: its entry then ends with this process.
 #[cfg(windows)]
-fn join_job_object(id: &str) -> Option<sys::JobObject> {
+fn join_job_object(id: &str) -> (Option<sys::JobObject>, Vec<String>) {
     let name = job_object_name(id);
-    sys::JobObject::create_and_join(&name)
-        .inspect_err(|err| {
-            log!(
+    match sys::JobObject::create_and_join(&name) {
+        Ok(object) => (Some(object), Vec::new()),
+        Err(err) => (
+            None,
+            vec![format!(
                 "cannot run the job in job object {name} ({err}): \
                  its entry ends with this process, not with the command"
-            );
-        })
-        .ok()
+            )],
+        ),
+    }
 }
 
 /// Whether entry `id` lives on past its lock being free: on Windows, while
@@ -482,9 +522,23 @@ impl JobView {
 /// entry whose job ended are removed (and its view says [`JobState::Ended`]),
 /// as are descriptions left without a lock file.
 pub fn scan_jobs(paths: &Paths, remove_ended: bool) -> io::Result<Vec<JobView>> {
+    let (views, said) = scan_jobs_quietly(paths, remove_ended)?;
+    for line in said {
+        log!("{line}");
+    }
+    Ok(views)
+}
+
+/// [`scan_jobs`], returning what the looks would log rather than writing it:
+/// for a caller holding the `budget.lock` mutex, which writes nothing until it
+/// has let go.
+pub fn scan_jobs_quietly(
+    paths: &Paths,
+    remove_ended: bool,
+) -> io::Result<(Vec<JobView>, Vec<String>)> {
     let dir = match fs::read_dir(&paths.jobs) {
         Ok(dir) => dir,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
         Err(err) => return Err(err),
     };
     let mut locks = BTreeSet::new();
@@ -501,9 +555,10 @@ pub fn scan_jobs(paths: &Paths, remove_ended: bool) -> io::Result<Vec<JobView>> 
             jsons.insert(id.to_owned());
         }
     }
+    let mut said = Vec::new();
     let views = locks
         .iter()
-        .filter_map(|id| look(paths, id, remove_ended))
+        .filter_map(|id| look(paths, id, remove_ended, &mut said))
         .collect();
     if remove_ended {
         // Looked at again, as a listing can miss a file created while it ran.
@@ -514,16 +569,16 @@ pub fn scan_jobs(paths: &Paths, remove_ended: bool) -> io::Result<Vec<JobView>> 
             if !paths.job_lock(id).exists()
                 && let Err(err) = remove_if_exists(&json_path)
             {
-                log!("cannot remove {}: {err}", json_path.display());
+                said.push(format!("cannot remove {}: {err}", json_path.display()));
             }
         }
     }
-    Ok(views)
+    Ok((views, said))
 }
 
 /// Look at entry `id`: `None` if its lock file is gone. With `remove_ended`,
-/// its files are removed if its job ended.
-fn look(paths: &Paths, id: &str, remove_ended: bool) -> Option<JobView> {
+/// its files are removed if its job ended. What it has to say goes to `said`.
+fn look(paths: &Paths, id: &str, remove_ended: bool, said: &mut Vec<String>) -> Option<JobView> {
     let lock_path = paths.job_lock(id);
     let json_path = paths.job_json(id);
     let view = |state| JobView {
@@ -537,7 +592,7 @@ fn look(paths: &Paths, id: &str, remove_ended: bool) -> Option<JobView> {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
         Err(err) => {
-            log!("cannot open {}: {err}", lock_path.display());
+            said.push(format!("cannot open {}: {err}", lock_path.display()));
             return Some(view(JobState::Unknown));
         }
     };
@@ -548,12 +603,15 @@ fn look(paths: &Paths, id: &str, remove_ended: bool) -> Option<JobView> {
             Ok(true) => (JobState::Running, true),
             Ok(false) => (JobState::Ended, true),
             Err(err) => {
-                log!("cannot tell whether job {id} still runs: {err}");
+                said.push(format!("cannot tell whether job {id} still runs: {err}"));
                 (JobState::Unknown, true)
             }
         },
         Err(err) => {
-            log!("cannot try the lock of {}: {err}", lock_path.display());
+            said.push(format!(
+                "cannot try the lock of {}: {err}",
+                lock_path.display()
+            ));
             (JobState::Unknown, false)
         }
     };
@@ -562,12 +620,12 @@ fn look(paths: &Paths, id: &str, remove_ended: bool) -> Option<JobView> {
         // Still holding its lock, so no one else is removing it under us.
         for path in [&json_path, &lock_path] {
             if let Err(err) = remove_if_exists(path) {
-                log!("cannot remove {}: {err}", path.display());
+                said.push(format!("cannot remove {}: {err}", path.display()));
             }
         }
     }
-    if taken {
-        state::unlock(&file, &lock_path);
+    if taken && let Err(err) = file.unlock() {
+        said.push(format!("cannot unlock {}: {err}", lock_path.display()));
     }
     Some(view)
 }
@@ -587,7 +645,12 @@ pub fn inside_job(paths: &Paths) -> Option<String> {
 /// process is part of it.
 pub fn named_job_running(paths: &Paths) -> Option<String> {
     let id = env_job_id()?;
-    (look(paths, &id, false)?.state == JobState::Running).then_some(id)
+    let mut said = Vec::new();
+    let view = look(paths, &id, false, &mut said);
+    for line in said {
+        log!("{line}");
+    }
+    (view?.state == JobState::Running).then_some(id)
 }
 
 /// `GATR_JOB_ID`, if it is an id `gatr` makes.
@@ -674,6 +737,36 @@ impl WaitLog {
         self.last = Some(key);
     }
 
+    /// A job waiting for the job budget.
+    pub fn budget(&mut self, why: &Waiting) {
+        let key = match why {
+            Waiting::Behind { id, .. } => format!("behind {id}"),
+            Waiting::Slots { in_use, budget, .. } => format!("slots {in_use} {budget}"),
+        };
+        if self.last.as_ref() == Some(&key) {
+            return;
+        }
+        match why {
+            Waiting::Behind { describe, .. } => {
+                log!("waiting: queued behind job {describe}");
+            }
+            Waiting::Slots {
+                in_use,
+                budget,
+                slots,
+            } if slots > budget => log!(
+                "waiting: {in_use} of {budget} job slot(s) in use; this job needs {slots}, \
+                 more than the budget, so it runs once no other job does"
+            ),
+            Waiting::Slots {
+                in_use,
+                budget,
+                slots,
+            } => log!("waiting: {in_use} of {budget} job slot(s) in use; this job needs {slots}"),
+        }
+        self.last = Some(key);
+    }
+
     /// A measurement letting the queued `jobs` go first.
     pub fn jobs_first(&mut self, jobs: &[&TicketView]) {
         let ids: Vec<_> = jobs.iter().map(|j| j.id.as_str()).collect();
@@ -690,22 +783,56 @@ impl WaitLog {
 }
 
 /// Register a job, waiting while a measurement holds the lock and going past
-/// one that lapsed. Queued (see the module doc) from the first look that
-/// finds the lock held until it has registered.
-pub fn enter_job(paths: &Paths, owner: &Owner) -> io::Result<Job> {
+/// one that lapsed, and while it does not fit the job budget (see
+/// `budget.rs`; unless `budgeted` says it is nested). Queued (see the module
+/// doc) from the first look that has to wait until it has registered.
+/// Returns its registration and the budget it was admitted under (`None`: no
+/// budget, or nested).
+pub fn enter_job(
+    paths: &Paths,
+    owner: &Owner,
+    budgeted: Budgeted,
+) -> io::Result<(Job, Option<u32>)> {
     let gate = paths.open_gate()?;
     let mut waiting = WaitLog::default();
+    let mut said_once = SaidOnce::default();
     let mut queued = false;
-    let mut ticket = None;
+    let mut ticket: Option<Ticket> = None;
+    // Judges stalled jobs queued before this one, under a budget, by what
+    // this job itself watched (see `queue.rs`).
+    let mut watcher = Watcher::default();
     loop {
+        if let Some(ticket) = &mut ticket {
+            ticket.stamp();
+        }
+        let watched = watcher.look(SystemTime::now(), Instant::now());
         match gate.try_lock_shared() {
             Ok(()) => {
-                let job = Job::register(paths, owner);
-                // Before `gate` is let go: a measurement that takes it next
-                // must not find the ticket of a job that has registered.
-                drop(ticket);
-                gate.unlock()?;
-                return job;
+                let (admitted, said) =
+                    admit(paths, owner, budgeted, &mut ticket, &mut queued, watched);
+                match admitted {
+                    Ok(Admission::Admitted(job, budget)) => {
+                        // Before `gate` is let go: a measurement that takes
+                        // it next must not find the ticket of a job that has
+                        // registered.
+                        drop(ticket);
+                        gate.unlock()?;
+                        said_once.log(said);
+                        return Ok((*job, budget));
+                    }
+                    Ok(Admission::Waiting(why)) => {
+                        gate.unlock()?;
+                        said_once.log(said);
+                        waiting.budget(&why);
+                        sleep();
+                        continue;
+                    }
+                    Err(err) => {
+                        state::unlock(&gate, &paths.gate);
+                        said_once.log(said);
+                        return Err(err);
+                    }
+                }
             }
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(err)) => return Err(err),
@@ -714,12 +841,18 @@ pub fn enter_job(paths: &Paths, owner: &Owner) -> io::Result<Job> {
             ticket = Ticket::join(paths, owner, WaiterKind::Job);
             queued = true;
         }
-        if let Some(ticket) = &mut ticket {
-            ticket.stamp();
-        }
         let held = holder(paths);
         if held.lapsed(time::now()) {
-            let job = Job::register(paths, owner)?;
+            let (admitted, said) = admit(paths, owner, budgeted, &mut ticket, &mut queued, watched);
+            said_once.log(said);
+            let job = match admitted? {
+                Admission::Admitted(job, budget) => (*job, budget),
+                Admission::Waiting(why) => {
+                    waiting.budget(&why);
+                    sleep();
+                    continue;
+                }
+            };
             // `gate` let go meanwhile: the entry is in place, so whoever takes
             // it next drains after it. A plain registration, not a bypass.
             if gate.try_lock_shared().is_ok() {
@@ -749,6 +882,66 @@ pub fn enter_job(paths: &Paths, owner: &Owner) -> io::Result<Job> {
         }
         waiting.holder(&held);
         sleep();
+    }
+}
+
+/// What a waiter has said, so that a warning it meets on every look (a
+/// damaged budget file, an entry it cannot open) is said once, not on every
+/// poll.
+#[derive(Default)]
+struct SaidOnce(BTreeSet<String>);
+
+impl SaidOnce {
+    /// Log each of `lines` not said before.
+    fn log(&mut self, lines: impl IntoIterator<Item = String>) {
+        for line in lines {
+            if !self.0.contains(&line) {
+                log!("{line}");
+                self.0.insert(line);
+            }
+        }
+    }
+}
+
+/// What a measurement says, once, when it finds `gate` held shared: jobs
+/// registering (or a look by `status` or `clean`), not another measurement.
+const REGISTERING: &str = "waiting: jobs hold the perf lock shared as they register";
+
+/// A measurement's drain clock: `--drain` bounds its whole wait for jobs, the
+/// jobs it lets go first and then the running ones, on one clock (see
+/// [`Measurement::acquire`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DrainClock {
+    drain_min: u32,
+    /// When it started (Unix seconds): `None` until the measurement first
+    /// waits for jobs, and again while it waits on another measurement.
+    since: Option<u64>,
+}
+
+impl DrainClock {
+    fn new(drain_min: u32) -> DrainClock {
+        DrainClock {
+            drain_min,
+            since: None,
+        }
+    }
+
+    /// The measurement waits for jobs at `now`: start the clock unless it
+    /// runs, and return when it runs out.
+    fn wait_for_jobs(&mut self, now: u64) -> u64 {
+        time::after_minutes(*self.since.get_or_insert(now), self.drain_min)
+    }
+
+    /// The measurement waits on another measurement: stop the clock, to start
+    /// afresh at its next wait for jobs.
+    fn stop(&mut self) {
+        self.since = None;
+    }
+
+    /// When the drain that starts at `now` gives up: when the running clock
+    /// runs out, or `drain_min` from `now` if it never started.
+    fn drain_until(self, now: u64) -> u64 {
+        time::after_minutes(self.since.unwrap_or(now), self.drain_min)
     }
 }
 
@@ -795,10 +988,17 @@ fn lost(id: &str, when: &str) -> Refusal {
 
 impl Measurement {
     /// Take the lock for `owner`: wait for `gate` in its turn (see the
-    /// module doc), then for the running jobs to drain (at most `drain_min`
-    /// minutes), then start the expiry of `expires_min` minutes. `gone` is
-    /// asked between looks and gives up (status [`exit::USAGE`]) when it says
-    /// the requester has gone.
+    /// module doc), then for the running jobs to drain, then start the expiry
+    /// of `expires_min` minutes. `gone` is asked between looks and gives up
+    /// (status [`exit::USAGE`]) when it says the requester has gone.
+    ///
+    /// `drain_min` bounds the whole wait for jobs, with one clock: it starts
+    /// the first time this measurement lets queued jobs go first (rule 1),
+    /// runs on through the drain, and gives up with [`exit::DRAIN`] when it
+    /// runs out, naming the jobs still queued or running. Waiting on another
+    /// measurement (one holding `gate` exclusive, or queued ahead) stops the
+    /// clock, to start afresh at the next wait for jobs: that wait is not for
+    /// jobs. `gate` held shared is jobs registering, and leaves it running.
     ///
     /// Refused while low compute mode is on, and given up (releasing what it
     /// holds) when it comes on before the drain has ended; both with
@@ -823,6 +1023,8 @@ impl Measurement {
             .open_gate()
             .map_err(|e| fail("cannot open the gate", e))?;
         let mut waiting = WaitLog::default();
+        let mut said_once = SaidOnce::default();
+        let mut clock = DrainClock::new(drain_min);
         // Given back (dropped) once `gate` is held, or on giving up.
         let mut ticket = Ticket::join(paths, &owner, WaiterKind::Measurement);
         let key = ticket
@@ -840,8 +1042,15 @@ impl Measurement {
             if let Some(ticket) = &mut ticket {
                 ticket.stamp();
             }
+            // Read before `gate` is taken, so that a damaged file's warning is
+            // never written holding it. A change of budget just after only
+            // changes whom this look lets go first.
+            let (budget, warning) = read_budget_quietly(paths);
+            said_once.log(warning);
+            let budgeted = budget.is_some();
             let watched = watcher.look(SystemTime::now(), Instant::now());
             if let Some(ahead) = ahead_of(&read_queue()?, &key, watched) {
+                clock.stop();
                 waiting.ahead(ahead);
             } else {
                 match gate.try_lock() {
@@ -855,25 +1064,45 @@ impl Measurement {
                             state::unlock(&gate, &paths.gate);
                         })?;
                         let ahead = ahead_of(&queue, &key, watched);
-                        let jobs = queued_jobs(&queue, watched);
+                        let jobs = jobs_first(&queue, &key, budgeted, watched);
                         if ahead.is_none() && jobs.is_empty() {
                             break;
                         }
                         gate.unlock()
                             .map_err(|e| fail("cannot unlock the gate", e))?;
                         match ahead {
-                            Some(ahead) => waiting.ahead(ahead),
-                            None => waiting.jobs_first(&jobs),
+                            Some(ahead) => {
+                                clock.stop();
+                                waiting.ahead(ahead);
+                            }
+                            None => {
+                                let now = time::now();
+                                let drain_until = clock.wait_for_jobs(now);
+                                if now >= drain_until {
+                                    log!(
+                                        "giving up: the jobs queued before this measurement \
+                                         did not start by {}; still queued:",
+                                        time::iso8601(drain_until)
+                                    );
+                                    for job in &jobs {
+                                        log!("  {}", job.describe());
+                                    }
+                                    return Err(exit::DRAIN.into());
+                                }
+                                waiting.jobs_first(&jobs);
+                            }
                         }
                     }
                     Err(TryLockError::WouldBlock) => {
                         // Held shared only means jobs are registering, for an
-                        // instant: nothing to say. Held exclusive is another
-                        // measurement.
+                        // instant: said once, and the drain clock runs on. Held
+                        // exclusive is another measurement.
                         if gate.try_lock_shared().is_ok() {
                             gate.unlock()
                                 .map_err(|e| fail("cannot unlock the gate", e))?;
+                            said_once.log([REGISTERING.to_owned()]);
                         } else {
+                            clock.stop();
                             waiting.holder(&holder(paths));
                         }
                     }
@@ -893,7 +1122,8 @@ impl Measurement {
             owner,
             kind,
             draining: true,
-            drain_until: time::after_minutes(time::now(), drain_min),
+            // The same clock as the wait for the jobs queued before it.
+            drain_until: clock.drain_until(time::now()),
             expires_min,
             expires: None,
             released: false,
@@ -1164,6 +1394,23 @@ mod tests {
         assert!(!measurement_live(&paths, "dead").unwrap());
         assert!(!measurement_live(&paths, "missing").unwrap());
         assert!(!measurement_live(&paths, "../escape").unwrap());
+    }
+
+    #[test]
+    fn the_drain_continues_the_clock_of_the_wait_for_jobs() {
+        let minute = time::MINUTE;
+        let mut clock = DrainClock::new(2);
+        assert_eq!(clock.drain_until(500), 500 + 2 * minute, "never started");
+        assert_eq!(clock.wait_for_jobs(100), 100 + 2 * minute);
+        // Waiting for jobs again, and then draining, keeps the first start.
+        assert_eq!(clock.wait_for_jobs(130), 100 + 2 * minute);
+        assert_eq!(clock.drain_until(500), 100 + 2 * minute);
+        // Waiting on another measurement stops it: the next wait starts it
+        // afresh.
+        clock.stop();
+        assert_eq!(clock.drain_until(500), 500 + 2 * minute);
+        assert_eq!(clock.wait_for_jobs(400), 400 + 2 * minute);
+        assert_eq!(clock.drain_until(500), 400 + 2 * minute);
     }
 
     #[test]

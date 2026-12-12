@@ -1,6 +1,6 @@
-//! `gatr status`: the mode, the measurement lock, the running jobs and the
-//! queue of waiters, for people or (`--json`) for agents and scripts. It
-//! changes nothing.
+//! `gatr status`: the mode, the measurement lock, the running jobs, the job
+//! budget and the queue of waiters, for people or (`--json`) for agents and
+//! scripts. It changes nothing.
 
 use std::io::{self, Write};
 use std::time::SystemTime;
@@ -8,11 +8,12 @@ use std::time::SystemTime;
 use serde::Serialize;
 
 use super::{Status, paths};
+use crate::budget::{self, read_budget_quietly};
 use crate::exit;
 use crate::gate::{JobState, gate_held, holder, scan_jobs};
 use crate::log::log;
 use crate::mode::{Mode, read_mode};
-use crate::queue::{TicketView, WaiterKind, Watched, ahead_of, scan_queue};
+use crate::queue::{TicketRecord, TicketView, WaiterKind, Watched, ahead_of_kind, scan_queue};
 use crate::state::{Owner, PerfRecord, sanitize};
 use crate::time;
 
@@ -63,6 +64,21 @@ struct JobEntry {
     record: Option<Owner>,
 }
 
+/// The job budget, and the slots the running jobs hold.
+#[derive(Serialize)]
+struct BudgetView {
+    /// The budget's job slots; `None` without one.
+    slots: Option<u32>,
+    /// The slots the running jobs hold.
+    in_use: u64,
+    /// The running jobs hold more than the budget (it was set or lowered
+    /// under them): no job starts until they fit ([`budget::over`]).
+    over: bool,
+    /// The `budget` file is damaged (or cannot be read): `slots` is what it
+    /// reads as, not what anyone set.
+    damaged: bool,
+}
+
 /// A waiter, in queue order.
 #[derive(Serialize)]
 struct QueueEntry {
@@ -71,10 +87,12 @@ struct QueueEntry {
     /// Its waiter has stopped looking: it holds nobody back until it looks
     /// again.
     stalled: bool,
-    /// The id of the measurement it waits for: the measurement queued just
-    /// before it that holds it back (measurements only), else the one
-    /// holding the lock. `None` when the lock is free or its holder has no
-    /// record.
+    /// The id of what it waits for. A measurement: the measurement queued just
+    /// before it that holds it back, else the measurement holding the lock,
+    /// else, under a job budget, the job queued just before it. A job: the
+    /// measurement holding the lock, else, under a job budget, the job queued
+    /// just before it. `None` when there is none of these (a job under a
+    /// budget then waits for job slots), or the holder has no record.
     waiting_on: Option<String>,
     /// When it started waiting (Unix seconds).
     since: Option<u64>,
@@ -86,6 +104,7 @@ struct Report {
     mode: Mode,
     perf: PerfView,
     jobs: Vec<JobEntry>,
+    budget: BudgetView,
     queue: Vec<QueueEntry>,
 }
 
@@ -122,8 +141,19 @@ pub fn status(json: bool) -> Result<Status, Status> {
             record: None,
         }
     };
-    let jobs = scan_jobs(&paths, false)
-        .map_err(|e| fail(format!("cannot read {}", paths.jobs.display()), e))?
+    let views = scan_jobs(&paths, false)
+        .map_err(|e| fail(format!("cannot read {}", paths.jobs.display()), e))?;
+    let (slots, warning) = read_budget_quietly(&paths);
+    if let Some(warning) = &warning {
+        log!("{warning}");
+    }
+    let budget = BudgetView {
+        slots,
+        in_use: budget::in_use(&views, slots),
+        over: slots.is_some_and(|n| budget::over(&views, n)),
+        damaged: warning.is_some(),
+    };
+    let jobs = views
         .into_iter()
         .map(|view| JobEntry {
             id: view.id,
@@ -142,11 +172,12 @@ pub fn status(json: bool) -> Result<Status, Status> {
     // nothing, so a waiter can show stalled after a suspend before it has
     // looked again, though no measurement would pass it then.
     let wall = Some(Watched::wall_clock(SystemTime::now()));
-    let queue = queue_entries(tickets, holder_id, wall);
+    let queue = queue_entries(tickets, holder_id, slots.is_some(), wall);
     let report = Report {
         mode: read_mode(&paths),
         perf,
         jobs,
+        budget,
         queue,
     };
     let text = if json {
@@ -164,31 +195,45 @@ pub fn status(json: bool) -> Result<Status, Status> {
     Ok(0)
 }
 
-/// The live tickets as entries, each with what it waits on: a job on the
-/// holder, a measurement on the measurement queued before it that holds it
-/// back ([`ahead_of`]), else the holder.
+/// The live tickets as entries, each with what it waits on (see
+/// [`QueueEntry::waiting_on`]); `budgeted` says a job budget is set.
 fn queue_entries(
     tickets: Vec<TicketView>,
     holder_id: Option<String>,
+    budgeted: bool,
     wall: Option<Watched>,
 ) -> Vec<QueueEntry> {
     let waiting_on: Vec<_> = tickets
         .iter()
-        .map(|t| match (t.kind, &t.record) {
-            (WaiterKind::Measurement, Some(r)) => {
-                ahead_of(&tickets, &r.key(), wall).map(|a| a.id.clone())
+        .map(|t| {
+            let key = t.record.as_ref().map(TicketRecord::key);
+            let ahead = |kind| {
+                let ahead = ahead_of_kind(&tickets, kind, key.as_ref()?, wall)?;
+                Some(ahead.id.clone())
+            };
+            let job_ahead = || {
+                if budgeted {
+                    ahead(WaiterKind::Job)
+                } else {
+                    None
+                }
+            };
+            match t.kind {
+                WaiterKind::Measurement => ahead(WaiterKind::Measurement)
+                    .or_else(|| holder_id.clone())
+                    .or_else(job_ahead),
+                WaiterKind::Job => holder_id.clone().or_else(job_ahead),
             }
-            _ => None,
         })
         .collect();
     tickets
         .into_iter()
         .zip(waiting_on)
         .filter(|(t, _)| t.live)
-        .map(|(t, ahead)| QueueEntry {
+        .map(|(t, waiting_on)| QueueEntry {
             kind: t.kind,
             stalled: t.stalled(wall),
-            waiting_on: ahead.or_else(|| holder_id.clone()),
+            waiting_on,
             id: t.id,
             since: t.record.as_ref().map(|r| r.since),
             record: t.record.map(|r| r.owner),
@@ -238,6 +283,27 @@ fn human(report: &Report) -> String {
         "jobs: {} running, {stale} stale\n",
         report.jobs.len() - stale
     ));
+    let budget = &report.budget;
+    match budget.slots {
+        None => s.push_str("budget: off\n"),
+        Some(n) => {
+            let damaged = if budget.damaged {
+                " [DAMAGED: the budget file cannot be read as a count; read as this]"
+            } else {
+                ""
+            };
+            let over = if budget.over {
+                " [OVER: the running jobs hold more than the budget; no job starts until they fit]"
+            } else {
+                ""
+            };
+            let tag = format!("{damaged}{over}");
+            s.push_str(&format!(
+                "budget: {} of {n} job slot(s) in use{tag}\n",
+                budget.in_use
+            ));
+        }
+    }
     for job in &report.jobs {
         let tag = match job.state {
             EntryState::Running => "",
@@ -248,9 +314,10 @@ fn human(report: &Report) -> String {
             Some(owner) => {
                 s.push_str(&format!("  - {}{tag}\n", owner.describe()));
                 s.push_str(&format!(
-                    "    since {}, pid {}\n",
+                    "    since {}, pid {}{}\n",
                     time::iso8601(owner.started),
-                    owner.pid
+                    owner.pid,
+                    slots_held(budget, owner)
                 ));
                 s.push_str(&format!("    $ {}\n", owner.command_line()));
             }
@@ -272,15 +339,22 @@ fn human(report: &Report) -> String {
         let on = match &waiter.waiting_on {
             Some(id) => format!("waiting on {}", sanitize(id)),
             None if held => "waiting on the perf lock".to_owned(),
+            None if waiter.kind == WaiterKind::Job && budget.slots.is_some() => {
+                "waiting for job slots".to_owned()
+            }
             None => "next".to_owned(),
         };
         match (&waiter.record, waiter.since) {
             (Some(owner), Some(since)) => {
                 s.push_str(&format!("  - {kind}: {}{tag}\n", owner.describe()));
                 s.push_str(&format!(
-                    "    since {}, {on}, pid {}\n",
+                    "    since {}, {on}, pid {}{}\n",
                     time::iso8601(since),
-                    owner.pid
+                    owner.pid,
+                    match waiter.kind {
+                        WaiterKind::Job => slots_held(budget, owner),
+                        WaiterKind::Measurement => String::new(),
+                    }
                 ));
                 s.push_str(&format!("    $ {}\n", owner.command_line()));
             }
@@ -291,4 +365,13 @@ fn human(report: &Report) -> String {
         }
     }
     s
+}
+
+/// `, K slot(s)` for a job under a job budget, else nothing: without one, the
+/// slots a job declared decide nothing.
+fn slots_held(budget: &BudgetView, owner: &Owner) -> String {
+    match budget.slots {
+        Some(_) => format!(", {} slot(s)", budget::slots_of(Some(owner))),
+        None => String::new(),
+    }
 }

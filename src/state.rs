@@ -13,6 +13,9 @@
 //!   measurement waiting to take `gate`. The lock file's modification time is
 //!   when the waiter counts as stalled unless it looks again (see `queue.rs`).
 //! - `mode`: present while low compute mode is on (see `mode.rs`).
+//! - `budget`: the job budget, a number of job slots on one line, present
+//!   while one is set; `budget.lock`: the mutex every job's admission and
+//!   every change of the budget take (see `budget.rs`).
 //! - `.NAME.tmp`: a record being written, renamed over `NAME` when complete.
 
 use std::borrow::Cow;
@@ -54,6 +57,9 @@ pub struct Paths {
     /// The waiters' tickets (see `queue.rs`).
     pub queue: PathBuf,
     pub mode: PathBuf,
+    /// The job budget (see `budget.rs`).
+    pub budget: PathBuf,
+    pub budget_mutex: PathBuf,
 }
 
 /// Why the state directory could not be found.
@@ -98,6 +104,8 @@ impl Paths {
             jobs: dir.join("jobs"),
             queue: dir.join("queue"),
             mode: dir.join("mode"),
+            budget: dir.join("budget"),
+            budget_mutex: dir.join("budget.lock"),
             dir,
         }
     }
@@ -293,10 +301,22 @@ pub fn unlock(file: &File, path: &Path) {
 /// takes so that two read-modify-writes never interleave. It is a kernel
 /// lock, so a holder that dies frees it.
 pub fn with_perf_mutex<T>(paths: &Paths, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    let mutex = open_lock_file(&paths.perf_mutex)?;
+    with_mutex(&paths.perf_mutex, f)
+}
+
+/// Run `f` holding the `budget.lock` mutex, which every job's admission takes
+/// from its look at the budget to its entry being in place, and every change
+/// of the budget takes (see `budget.rs`).
+pub fn with_budget_mutex<T>(paths: &Paths, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    with_mutex(&paths.budget_mutex, f)
+}
+
+/// Run `f` holding the kernel lock on `path` exclusive, waiting for it.
+fn with_mutex<T>(path: &Path, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let mutex = open_lock_file(path)?;
     mutex.lock()?;
     let result = f();
-    unlock(&mutex, &paths.perf_mutex);
+    unlock(&mutex, path);
     result
 }
 
@@ -324,6 +344,10 @@ pub struct Owner {
     /// which `gatr mode normal` gives the job back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpus: Option<Vec<usize>>,
+    /// The job slots a job holds against the budget (`gatr job --slots`);
+    /// an entry without it holds one (see `budget.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots: Option<u32>,
 }
 
 impl Owner {
@@ -482,6 +506,7 @@ mod tests {
                 started: 0,
                 job_object: None,
                 cpus: None,
+                slots: None,
             },
             kind: PerfKind::Perf,
             draining,

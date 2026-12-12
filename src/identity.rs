@@ -228,6 +228,7 @@ pub fn owner(id: String, host: String, what: Option<String>, command: &[OsString
         started: time::now(),
         job_object: None,
         cpus: None,
+        slots: None,
     }
 }
 

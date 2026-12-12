@@ -3,6 +3,7 @@
 
 #![deny(unsafe_code)]
 
+mod budget;
 pub mod cli;
 mod cmd;
 pub mod exit;

@@ -35,6 +35,11 @@ pub enum Command {
         #[arg(long, value_name = "TEXT")]
         what: Option<String>,
 
+        /// The job slots it holds against the job budget (`gatr limit jobs`),
+        /// and so its share of the CPUs under one.
+        #[arg(long, value_name = "K", default_value_t = crate::budget::DEFAULT_SLOTS, value_parser = parse_slots)]
+        slots: u32,
+
         /// The command to run, with its arguments. Options stop at `--` or at
         /// the first word that is not an option.
         #[arg(
@@ -97,6 +102,11 @@ pub enum Command {
         #[arg(value_enum)]
         mode: Option<ModeArg>,
     },
+    /// Show or set a machine-wide limit on jobs.
+    Limit {
+        #[command(subcommand)]
+        limit: LimitCommand,
+    },
     /// Internal: the detached process that holds a `perf-acquire` lock.
     #[command(name = HOLD_SUBCOMMAND, hide = true)]
     Hold {
@@ -119,9 +129,48 @@ pub struct MeasureOpts {
     #[arg(long, value_name = "MIN", value_parser = parse_minutes)]
     pub expires: Option<u32>,
 
-    /// Minutes to wait for running jobs to drain before giving up.
+    /// Minutes to wait for jobs before giving up: the jobs queued before the
+    /// measurement, then the running ones, on one clock that stops while it
+    /// waits on another measurement.
     #[arg(long, value_name = "MIN", value_parser = parse_minutes)]
     pub drain: Option<u32>,
+}
+
+/// The limits `gatr limit` shows and sets.
+#[derive(Debug, Subcommand)]
+pub enum LimitCommand {
+    /// Show the job budget, or set it: the job slots the running jobs may
+    /// hold between them, or `off` for no budget.
+    Jobs {
+        /// A number of slots, or `off`; omit it to show the current budget.
+        #[arg(value_name = "N|off", value_parser = parse_budget)]
+        budget: Option<BudgetArg>,
+    },
+}
+
+/// The job budget `gatr limit jobs` sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetArg {
+    /// No budget: any number of jobs run at once.
+    Off,
+    /// This many job slots.
+    Slots(u32),
+}
+
+/// Parse a job budget: `off`, or a count as [`parse_slots`] takes it.
+fn parse_budget(s: &str) -> Result<BudgetArg, String> {
+    if s == "off" {
+        return Ok(BudgetArg::Off);
+    }
+    parse_slots(s)
+        .map(BudgetArg::Slots)
+        .map_err(|_| "takes a whole number of slots, at least 1, or `off`".to_owned())
+}
+
+/// Parse a count of job slots: ASCII digits only, at least 1.
+fn parse_slots(s: &str) -> Result<u32, String> {
+    crate::budget::parse_count(s)
+        .ok_or_else(|| "takes a whole number of slots, at least 1".to_owned())
 }
 
 /// Compute modes `gatr mode` switches between.
@@ -225,7 +274,7 @@ mod tests {
 
     #[test]
     fn options_stop_at_the_first_non_option_word() {
-        let Command::Job { what, command } = parse(&[
+        let Command::Job { what, command, .. } = parse(&[
             "job",
             "--what",
             "build",
@@ -261,7 +310,7 @@ mod tests {
 
     #[test]
     fn options_stop_at_double_dash() {
-        let Command::Job { what, command } =
+        let Command::Job { what, command, .. } =
             parse(&["job", "--what", "w", "--", "--what", "-x", "007"]).unwrap()
         else {
             panic!("expected job");
@@ -397,6 +446,50 @@ mod tests {
             parse(&["mode", "turbo"]).unwrap_err().kind(),
             ErrorKind::InvalidValue
         );
+    }
+
+    #[test]
+    fn job_slots_default_to_one_and_are_whole_counts() {
+        let slots_of = |args: &[&str]| match parse(args).unwrap() {
+            Command::Job { slots, .. } => slots,
+            other => panic!("expected job, got {other:?}"),
+        };
+        assert_eq!(slots_of(&["job", "true"]), 1);
+        assert_eq!(slots_of(&["job", "--slots", "3", "true"]), 3);
+        assert_eq!(slots_of(&["job", "--slots", "007", "true"]), 7);
+        for bad in ["", "0", "-1", "+2", "1.5", "two", "4294967296"] {
+            assert!(
+                parse(&["job", "--slots", bad, "true"]).is_err(),
+                "--slots {bad:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn limit_jobs_takes_a_count_or_off() {
+        let budget_of = |args: &[&str]| match parse(args).unwrap() {
+            Command::Limit {
+                limit: LimitCommand::Jobs { budget },
+            } => budget,
+            other => panic!("expected limit jobs, got {other:?}"),
+        };
+        assert_eq!(budget_of(&["limit", "jobs"]), None);
+        assert_eq!(
+            budget_of(&["limit", "jobs", "4"]),
+            Some(BudgetArg::Slots(4))
+        );
+        assert_eq!(budget_of(&["limit", "jobs", "off"]), Some(BudgetArg::Off));
+        for bad in ["0", "Off", "none", "2.5", "+2"] {
+            assert_eq!(
+                parse(&["limit", "jobs", bad]).unwrap_err().kind(),
+                ErrorKind::ValueValidation,
+                "{bad:?}"
+            );
+        }
+        // Taken for an option, which `limit jobs` has none of.
+        assert!(parse(&["limit", "jobs", "-2"]).is_err());
+        assert!(parse(&["limit"]).is_err());
+        assert!(parse(&["limit", "jobs", "2", "3"]).is_err());
     }
 
     #[test]

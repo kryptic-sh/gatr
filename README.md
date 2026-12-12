@@ -10,13 +10,14 @@ measurements.
 measurement takes the lock exclusively: new jobs wait, running ones drain, the
 measurement runs alone. Every agent harness running under one user's home
 (Claude Code, Codex, opencode, ...) shares the same lock. A low compute
-("gaming") mode caps agent work while the user needs the machine. Part of the
+("gaming") mode caps agent work while the user needs the machine, and a job
+budget caps how much of it runs at once. Part of the
 [kryptic.sh](https://kryptic.sh) suite.
 
 ## Usage
 
 ```
-gatr job  [--what TEXT] [--] COMMAND...
+gatr job  [--what TEXT] [--slots K] [--] COMMAND...
 gatr perf [--what TEXT] [--expires MIN] [--drain MIN] [--] COMMAND...
 gatr perf-acquire [--what TEXT] [--expires MIN] [--drain MIN]   (prints the id)
 gatr perf-extend ID [--expires MIN]
@@ -24,19 +25,25 @@ gatr perf-release ID
 gatr status [--json]
 gatr clean
 gatr mode [normal | low-compute | gaming]
+gatr limit jobs [N | off]
 ```
 
 Options stop at `--` or at the first word that is not an option, so
 `gatr job cargo test --release` passes `--release` to `cargo`. `--expires` and
 `--drain` take whole minutes. `gaming` is another name for `low-compute`.
 
-- **`job`** runs heavy work. Any number of jobs run at once; a job waits while a
-  measurement holds the lock, and then runs.
+- **`job`** runs heavy work. Any number of jobs run at once, unless a job budget
+  is set (see below); a job waits while a measurement holds the lock, and then
+  runs. `--slots K` (1 by default) is the share of the budget it holds.
 - **`perf`** runs a measurement: it takes the lock (new jobs wait), waits for
-  the running jobs to finish, runs the command alone, and releases the lock. It
-  gives up after `--drain` minutes (30 by default) with jobs still running,
-  naming them, and exits 4 having measured nothing. The lock holds for
-  `--expires` minutes (60 by default), counted from the end of that wait.
+  the running jobs to finish, runs the command alone, and releases the lock.
+  `--drain` minutes (30 by default) bound its whole wait for jobs: the jobs
+  queued before it that it lets go first, then the running ones. The clock
+  starts the first time it waits for jobs, and stops while it waits on another
+  measurement instead, to start afresh at its next wait for jobs. When it runs
+  out the measurement gives up, naming the jobs still queued or running, and
+  exits 4 having measured nothing. The lock holds for `--expires` minutes (60 by
+  default), counted from the end of that wait.
 - **`perf-acquire`** takes the lock the same way for a measurement that spans
   several commands, and prints its id once it holds it. A detached process keeps
   the lock after `perf-acquire` exits. Run the commands to measure with
@@ -49,13 +56,16 @@ Options stop at `--` or at the first word that is not an option, so
   holder has not let go within 30 seconds (it is stopped or hung), it says so
   and exits 2; the holder lets go when it next looks.
 - **`status`** shows the mode, who holds the measurement lock, the running jobs,
-  and the queue: each waiting job and measurement in turn, with what it waits on
-  and since when. `--json` prints the same as one JSON object.
+  the job budget and the slots in use, and the queue: each waiting job and
+  measurement in turn, with what it waits on and since when. `--json` prints the
+  same as one JSON object.
 - **`clean`** removes what processes that ended left behind. Nothing else ever
   needs it: the kernel frees a dead process's locks at once, and the next
   measurement removes what it finds ended.
 - **`mode`** prints `normal` or `low-compute`; `mode low-compute` (or `gaming`)
   and `mode normal` switch it (see below).
+- **`limit jobs`** prints the job budget (a number of slots, or `off`);
+  `limit jobs N` sets it and `limit jobs off` removes it (see below).
 
 On Windows `job` and `perf` find a command the way a shell does: a bare name is
 looked up in the directories of `PATH`, in order (not in gatr's own directory,
@@ -230,6 +240,80 @@ While it is on:
 `status` shows the mode first (`mode:` in text, `"mode"` in `--json`).
 
 GPU use is not limited: low compute mode does nothing about GPU work.
+
+## Job budget
+
+By default any number of jobs run at once, each at full width: several agents
+each running a workspace build or test suite oversubscribe the CPUs and the
+memory. `gatr limit jobs N` sets a budget of `N` job slots for the machine,
+shared by every job; `gatr limit jobs off` removes it. It is the file `budget`
+in the state directory. With no budget, nothing changes. A file holding anything
+but a positive count reads as a budget of 1 slot, with a warning (and `status`
+marks it damaged), so a damaged file never lifts the budget it held.
+
+- **Each job holds `--slots K`** (1 by default), recorded in its entry. A job
+  starts only while the running jobs' slots plus its own fit in the budget.
+  Otherwise it takes a ticket in the queue and waits, in arrival order: a narrow
+  job that would fit does not start ahead of a wider one queued before it. A job
+  wider than the whole budget runs once no other job does, alone. A running job
+  whose entry cannot be read holds the whole budget, so a damaged entry never
+  lets more jobs in.
+- **Admission is race-free.** Every job decides and registers holding the
+  `budget.lock` mutex in the state directory, from its look at the budget to its
+  entry being in place, and `limit jobs` changes the budget under the same
+  mutex. So jobs started at the same instant are admitted one after another,
+  each seeing the entries of those before it, and never hold more than the
+  budget between them.
+- **Parallelism follows the budget.** A job of `K` slots under a budget of `N`
+  gets the build tools' parallelism variables (the ones low compute mode caps,
+  below) capped at its share of the CPUs: `CPUs × K / N`, rounded down, at least
+  1, counting the CPUs its `gatr` may run on (all logical CPUs on macOS). The
+  job's log line says so: `job budget: K of N slot(s), parallelism P`. In low
+  compute mode the lower of its share and low compute mode's cap wins, and the
+  low compute line's parallelism says which:
+  `parallelism 2 (low compute mode's cap; the share of K of N job slot(s) is P)`,
+  or
+  `parallelism P (the share of K of N job slot(s), below low compute mode's cap)`.
+- **Setting or lowering the budget stops nothing:** it applies to the jobs that
+  start from then on. While the running jobs hold more than the budget,
+  `limit jobs` and `status` say so, and no job starts until they fit.
+- **Ended jobs hold nothing**, and neither does work run inside a measurement
+  (`GATR_PERF_ID`) or inside another job, which runs directly. A `gatr job`
+  started from inside a running job it is no longer part of (one that closed
+  `GATR_JOB_FD`, as Python's `subprocess` does with `close_fds`) registers, but
+  holds no slots and waits for none, saying it is nested: its parent holds them,
+  and waiting for them would wait for itself.
+- **Measurements:** jobs and measurements go in arrival order. A measurement
+  lets every job queued before it go first, whether or not it fits yet, and
+  waits (without the lock) while they get their slots; a job queued after it
+  waits for it. So every job queued during one hold starts before the next
+  measurement takes the lock, however many turns of the slots that takes, and
+  jobs that keep arriving cannot hold a measurement back. It then drains the
+  running jobs as usual. `--drain` bounds the whole of that, waiting for the
+  jobs queued before it included: behind a job that cannot get its slots in time
+  (a long build holds them), it gives up and exits 4, naming the queued jobs.
+
+`status` shows `budget: U of N job slot(s) in use` (or `budget: off`), each
+job's slots under a budget, and a job waiting for slots as
+`waiting for job slots` or `waiting on` the job queued before it (or on the
+measurement holding the lock, while one does). A measurement under a budget
+waits on the measurement queued before it, else the one holding the lock, else
+the job queued just before it. `status --json` adds a `budget` object (`slots`,
+`in_use`, `over`, `damaged`), and each job's record its `slots`.
+
+**Sizing `--slots`:** count a job by how much of the machine it uses at full
+width. A build or test suite that runs one process per CPU (`cargo build`,
+`cargo test`, `make -j`) is the unit, 1 slot under a budget sized to how many of
+those the machine takes at once (its memory is usually the limit: a budget of 4
+on a machine that runs four workspace builds without swapping). Give a job that
+is heavier than a typical build more slots, such as a release build with
+link-time optimization or one that is memory-hungry, so that it runs beside
+fewer others and gets a wider share of the CPUs; a job wider than the whole
+budget gets the machine to itself. A light job (a formatter, a single test)
+still holds 1 slot; run it bare if it is not heavy work at all. A job's slots
+must cover everything its process tree runs, including any `gatr job` started
+inside it that has left it (closed `GATR_JOB_FD`): those run without slots of
+their own.
 
 ## Benchmarks
 

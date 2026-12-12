@@ -22,9 +22,30 @@ state directory like `mode`, written atomically, and `gatr status` shows it.
   while the running jobs' slots plus its own fit in the budget; otherwise it
   takes a queue ticket (phase 07) and waits in arrival order. A job wider than
   the whole budget runs alone once nothing else runs, rather than never.
-- A queued job that fits goes before a measurement as phase 07's rules say;
-  arrival order holds among jobs, so a wide job is not starved by narrow ones
+- Arrival order holds among jobs, so a wide job is not starved by narrow ones
   arriving after it (the next job in order waits until it fits).
+- **Decided (2026-12-12, in review of the first slice): under a budget, jobs and
+  measurements go in arrival order across both kinds.** A measurement that has
+  taken `gate` lets go for every live, non-stalled job ticket older than its
+  own, whether or not that job fits yet, and not for a job queued after it.
+  Letting go only for the first queued job, and only while it fits, broke phase
+  07's guarantee: with a budget of 1 and back-to-back measurements, jobs queued
+  during one hold went out one per hold. With this rule every job queued during
+  a hold registers before the next measurement stores its deadline, and jobs
+  arriving later cannot starve a measurement, since they queue after it. The
+  measurement waits outside `gate` while those older jobs get their slots, which
+  its drain would have waited for anyway. `status` names what each waiter waits
+  on to match.
+- **Decided (2026-12-12, in review of the first slice): `--drain` bounds the
+  whole wait for jobs.** Under the arrival-order rule a measurement waits
+  outside `gate` for every job queued before it, which without a bound could
+  last as long as a long build holds the slots. One drain clock per acquisition
+  starts the first time the measurement lets queued jobs go first, and runs on
+  through the drain proper, whose `drain_until` uses the same start. The clock
+  stops only while the measurement waits on another measurement (`gate` held
+  exclusive, or a measurement ticket ahead), never when `gate` is held shared
+  (jobs registering). When it runs out while jobs go first, the measurement
+  exits 4 naming the queued jobs, as a drain that runs out does.
 - **Parallelism follows the budget.** With a budget of N slots, a job of K slots
   gets the build tools' parallelism variables capped at its share of the CPUs
   (CPUs × K / N, at least 1), through the same `capped_env` mechanism low

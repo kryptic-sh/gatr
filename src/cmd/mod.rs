@@ -4,6 +4,7 @@
 mod acquire;
 mod clean;
 mod job;
+mod limit;
 mod mode;
 mod perf;
 mod status;
@@ -22,7 +23,11 @@ pub type Status = i32;
 /// Run `cmd` and return the exit status.
 pub fn run(cmd: Command) -> Status {
     let result = match cmd {
-        Command::Job { what, command } => job::job(what, &command),
+        Command::Job {
+            what,
+            slots,
+            command,
+        } => job::job(what, slots, &command),
         Command::Perf { opts, command } => perf::perf(opts, &command),
         Command::PerfAcquire { opts } => acquire::perf_acquire(opts),
         Command::Hold { opts } => acquire::hold(opts),
@@ -31,6 +36,7 @@ pub fn run(cmd: Command) -> Status {
         Command::Status { json } => status::status(json),
         Command::Clean => clean::clean(),
         Command::Mode { mode } => mode::mode(mode),
+        Command::Limit { limit } => limit::limit(limit),
     };
     result.unwrap_or_else(|status| status)
 }
