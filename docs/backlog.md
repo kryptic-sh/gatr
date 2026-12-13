@@ -21,6 +21,8 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
   dispatch CI on the branch: the Windows code and both new CI steps have never
   run, and it is unknown whether GitHub's ubuntu runner delegates the memory
   controller to the user manager. Then fast-forward `main` and close phase 08.
+  The branch adds steps to `ci.yml`, whose release jobs the shared-actions
+  migration rewrote, so rebase it onto `main` first.
 - **Release and handoff after phases 08–13.** The owner asked (2026-12-12) for
   one release once phases 07–13 are all done, the next minor version, then
   `paru` to update gatr on this machine. Until then the installed gatr has no
@@ -138,20 +140,59 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
   MSYS does not convert, so they would need `cygpath -w` (and the binary is
   `gatr.exe` there).
 
-- **Dispatched tag runs publish unwatched** (inherited from hudr). In
-  `.github/workflows/ci.yml` the publish jobs (`publish-github-release` and the
-  jobs that need it: `publish-crates`, `aur-bin`, `brew-tap`, `scoop-bucket`,
-  `alpine`) gate on `startsWith(github.ref, 'refs/tags/v')` alone, not on the
-  event. From reading `ci.yml`, not observed: a `workflow_dispatch` run on a tag
-  ref would publish, as nothing else stops it. The `release` environment those
-  jobs use has no protection rules and no deployment branch policy (checked
-  through the API on 2026-12-07). `tag-release-status` also requires
-  `github.event_name == 'push'`, so nothing checks that dispatched run's release
-  jobs. Fix: gate publishing on `github.event_name == 'push'` too, or let
-  `tag-release-status` run for `workflow_dispatch` as well.
+- **A release moved onto the shared `kryptic-sh/actions` and has not run yet.**
+  `.github/workflows/ci.yml` now releases through `github-release`,
+  `crates-publish` and `alpine-apk` (pinned `v0.5.0`), with `preflight`,
+  `rehearse-release` and `ci-verdict`. Nothing but its static checks has run:
+  the next tag is the proof, so read that run's jobs and the release's assets
+  against v0.1.1's (the archives, packages and `.sha256` files, and
+  `gatr-<tag>-completions-man.tar.gz`, now packaged by the
+  `x86_64-unknown-linux-gnu` build leg). Not verified until then: the `miri`
+  action in place of the hand-written job (it keeps the job's `RUSTFLAGS: ''`
+  and `MIRIFLAGS`, but whether the action's toolchain step leaves that empty
+  value alone was not checked), the generated APKBUILD in place of
+  `pkg/alpine/APKBUILD.in` (compared by reading `alpine-apk`'s
+  `render_generated` against the template: the same files at the same paths; the
+  `.apk` itself was not built), and the `rehearse-release` job. The `msrv`,
+  `asan`, `clippy`, `test`, `leak-guard`, `smoke` and `build` jobs keep their
+  own `setup-rust-toolchain` steps: the first two need a toolchain other than
+  the repo's own (the manifest's `rust-version`, nightly with a sanitizer), the
+  rest are macOS and Windows matrices, which `rust-setup` does not run on.
+  `changes` still picks two job groups (`rust`, `deps`) in
+  `scripts/ci-changes.sh`, so there is no per-job list for `ci-result` to be
+  checked against, as tmxr's `ci-scope.py` has; a job added with the wrong group
+  name would read as skipped. Left as it is until the groups need splitting.
+- **The release environment and its secrets.** The `release` environment should
+  accept only `v*` tags (a deployment tag policy, no reviewers); the job list
+  that uses it (`publish-crates`, `aur-bin`, `brew-tap`, `scoop-bucket`) is
+  gated on a tag ref. Until the owner moves the secrets there, the jobs read the
+  repository's or organisation's. The owner runs, for each of
+  `CARGO_REGISTRY_TOKEN`, `AUR_SSH_KEY`, `BREW_SSH_KEY` and `SCOOP_SSH_KEY`:
+  `gh secret set <NAME> --env release -R kryptic-sh/gatr`, then deletes the
+  repository-level copies.
+- **The AUR, Homebrew and Scoop jobs are still hand-written in `ci.yml`.** They
+  wait for `kryptic-sh/actions` phase 03: `aur-bin` and `brew-tap` exist on that
+  repository's main, unreleased. Moving to `brew-tap` also needs
+  `pkg/homebrew/gatr.rb.in` rewritten in the action's style: no `url` or
+  `sha256` inside `on_arm` / `on_intel` (use `if Hardware::CPU.arm?`), no
+  default `shells:` argument, and a `desc` that fits the 80 columns it checks
+  (the formula's may be longer). Their steps are unchanged; only their gating
+  moved (`environment: release`, a tag ref, after `publish-crates` and
+  `alpine`).
+- **A dispatched run on a tag ref still publishes unwatched.** The publish jobs
+  gate on `startsWith(github.ref, 'refs/tags/v')`, not on the event, so a
+  `workflow_dispatch` on a tag ref publishes (a dispatch from a branch publishes
+  nothing). `github-release` refuses to overwrite assets, so a dispatch on an
+  already released tag fails there before anything else publishes.
+  `tag-release-status` still requires `github.event_name == 'push'`, so nothing
+  checks that dispatched run's release jobs. Fix: gate the publish jobs on the
+  event too, or let `tag-release-status` run for `workflow_dispatch` as well.
 - **`ci.yml` does not pass `prettier --check`** (inherited; hudr's fails the
-  same way). Formatting only; run `prettier --write .github/workflows/ci.yml` in
-  a change of its own.
+  same way): three long `run:` lines in `build` (the zigbuild and native builds
+  and the "Smoke artifact" step), and the `if:` of `package` and of
+  `tag-release-status`. Formatting only; run
+  `prettier --write .github/workflows/ci.yml` in a change of its own. The
+  migration's own lines are clean.
 - **msys tools other than bash still get std's quoting on Windows** (raised in
   the review of `src/resolve.rs`, v0.1.1). Since v0.1.1 a bare name follows PATH
   order, so `sort`, `grep`, `find` and `tar` can resolve to Git's `usr\bin` msys

@@ -66,6 +66,10 @@ and this project adheres to
 
 ### Changed
 
+- A release's notes are the changelog's section for the tag, not GitHub's
+  generated list of commits. The release carries the same files as before: the
+  archives, packages and `.sha256` files, the completions and man page tarball,
+  and the Alpine `.apk`.
 - `perf --drain` and `perf-acquire --drain` now bound a measurement's whole wait
   for jobs, not only the drain after it takes the lock. One clock starts the
   first time the measurement waits for jobs (it lets the jobs queued before it

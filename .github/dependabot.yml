@@ -33,7 +33,23 @@ updates:
       - dependencies
       - github-actions
     ignore:
-      - dependency-name: '*'
+      - dependency-name: 'actions/*'
+        update-types:
+          - version-update:semver-minor
+          - version-update:semver-patch
+      - dependency-name: 'actions-rust-lang/*'
+        update-types:
+          - version-update:semver-minor
+          - version-update:semver-patch
+      - dependency-name: 'Swatinem/*'
+        update-types:
+          - version-update:semver-minor
+          - version-update:semver-patch
+      - dependency-name: 'step-security/*'
+        update-types:
+          - version-update:semver-minor
+          - version-update:semver-patch
+      - dependency-name: 'taiki-e/*'
         update-types:
           - version-update:semver-minor
           - version-update:semver-patch
