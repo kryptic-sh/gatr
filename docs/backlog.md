@@ -142,12 +142,12 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
 
 - **A release moved onto the shared `kryptic-sh/actions` and has not run yet.**
   `.github/workflows/ci.yml` now releases through `github-release`,
-  `crates-publish` and `alpine-apk` (pinned `v0.5.0`), with `preflight`,
-  `rehearse-release` and `ci-verdict`. Nothing but its static checks has run:
-  the next tag is the proof, so read that run's jobs and the release's assets
-  against v0.1.1's (the archives, packages and `.sha256` files, and
-  `gatr-<tag>-completions-man.tar.gz`, now packaged by the
-  `x86_64-unknown-linux-gnu` build leg). Not verified until then: the `miri`
+  `crates-publish`, `alpine-apk`, `aur-bin`, `brew-tap` and `scoop-bucket`
+  (pinned `v0.6.0`), with `preflight`, `rehearse-release` and `ci-verdict`.
+  Nothing but its static checks has run: the next tag is the proof, so read that
+  run's jobs and the release's assets against v0.1.1's (the archives, packages
+  and `.sha256` files, and `gatr-<tag>-completions-man.tar.gz`, now packaged by
+  the `x86_64-unknown-linux-gnu` build leg). Not verified until then: the `miri`
   action in place of the hand-written job (it keeps the job's `RUSTFLAGS: ''`
   and `MIRIFLAGS`, but whether the action's toolchain step leaves that empty
   value alone was not checked), the generated APKBUILD in place of
@@ -170,15 +170,15 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
   `CARGO_REGISTRY_TOKEN`, `AUR_SSH_KEY`, `BREW_SSH_KEY` and `SCOOP_SSH_KEY`:
   `gh secret set <NAME> --env release -R kryptic-sh/gatr`, then deletes the
   repository-level copies.
-- **The AUR, Homebrew and Scoop jobs are still hand-written in `ci.yml`.** They
-  wait for `kryptic-sh/actions` phase 03: `aur-bin` and `brew-tap` exist on that
-  repository's main, unreleased. Moving to `brew-tap` also needs
-  `pkg/homebrew/gatr.rb.in` rewritten in the action's style: no `url` or
-  `sha256` inside `on_arm` / `on_intel` (use `if Hardware::CPU.arm?`), no
-  default `shells:` argument, and a `desc` that fits the 80 columns it checks
-  (the formula's may be longer). Their steps are unchanged; only their gating
-  moved (`environment: release`, a tag ref, after `publish-crates` and
-  `alpine`).
+- **The bump commit's `rehearse-release` run skips the `aur-bin`, `brew-tap` and
+  `scoop-bucket` dry runs** (2026-12-14): they read the `.sha256` files of the
+  release of the current version, which does not exist until the tag, so the
+  step that finds no release skips them with a notice. The first run of those
+  channels against a new version is the real one. Unverified: that `brew style`
+  accepts `pkg/homebrew/gatr.rb.in` (rewritten to the action's layout and a
+  shorter `desc`, checked against the action's own parser only). The Homebrew
+  formula stays a template because the generated one has no room for gatr's
+  `test do` assertions on `job` and `status`.
 - **A dispatched run on a tag ref still publishes unwatched.** The publish jobs
   gate on `startsWith(github.ref, 'refs/tags/v')`, not on the event, so a
   `workflow_dispatch` on a tag ref publishes (a dispatch from a branch publishes

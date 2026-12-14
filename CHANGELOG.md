@@ -66,6 +66,12 @@ and this project adheres to
 
 ### Changed
 
+- A prerelease tag no longer publishes to the AUR, the Homebrew tap or the Scoop
+  bucket. makepkg rejects a hyphenated version, and the stable tap and bucket
+  should not hold a prerelease. The GitHub Release and crates.io are unchanged.
+- The Homebrew formula's `desc` is shorter ("Machine-wide readers/writer lock
+  for heavy agent work and perf measurements"), to fit the 80-character limit
+  `brew style` checks.
 - A release's notes are the changelog's section for the tag, not GitHub's
   generated list of commits. The release carries the same files as before: the
   archives, packages and `.sha256` files, the completions and man page tarball,
