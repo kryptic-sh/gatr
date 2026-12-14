@@ -174,11 +174,11 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
   `scoop-bucket` dry runs** (2026-12-14): they read the `.sha256` files of the
   release of the current version, which does not exist until the tag, so the
   step that finds no release skips them with a notice. The first run of those
-  channels against a new version is the real one. Unverified: that `brew style`
-  accepts `pkg/homebrew/gatr.rb.in` (rewritten to the action's layout and a
-  shorter `desc`, checked against the action's own parser only). The Homebrew
-  formula stays a template because the generated one has no room for gatr's
-  `test do` assertions on `job` and `status`.
+  channels against a new version is the real one. Between cuts they do run: main
+  run 49184571093 dry-ran all three against the current release, and
+  `brew style` accepted `pkg/homebrew/gatr.rb.in`, `test do` included. The
+  Homebrew formula stays a template because the generated one has no room for
+  gatr's `test do` assertions on `job` and `status`.
 - **A dispatched run on a tag ref still publishes unwatched.** The publish jobs
   gate on `startsWith(github.ref, 'refs/tags/v')`, not on the event, so a
   `workflow_dispatch` on a tag ref publishes (a dispatch from a branch publishes
