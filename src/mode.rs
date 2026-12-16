@@ -1,5 +1,6 @@
-//! Low compute mode: the mode file, and the parallelism a job's command is
-//! held to while it is on. What it does to processes is in `limit.rs`.
+//! Low compute mode: the mode file, the job budget cap, and the parallelism
+//! a job's command is held to while it is on. What it does to processes is in
+//! `limit.rs`.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -11,9 +12,14 @@ use serde::Serialize;
 use crate::log::log;
 use crate::state::{Paths, remove_if_exists, write_atomic};
 
-/// Logical CPUs every job shares while low compute mode is on, and the
-/// parallelism each one's command is capped at.
+/// Logical CPUs every job shares while low compute mode is on.
 pub const LOW_COMPUTE_CPUS: usize = 2;
+
+/// Maximum job slots in use at once while low compute mode is on.
+pub const LOW_COMPUTE_JOBS: u32 = 2;
+
+/// Parallelism each job's command is capped at while low compute mode is on.
+pub const LOW_COMPUTE_PARALLELISM: usize = 1;
 
 /// What the mode file holds while low compute mode is on.
 const LOW_COMPUTE_TEXT: &str = "low-compute";
@@ -209,7 +215,7 @@ mod tests {
             ("CMAKE_BUILD_PARALLEL_LEVEL", "2"),
         ]
         .into();
-        let vars = capped_env(|k| set.get(k).map(OsString::from), LOW_COMPUTE_CPUS);
+        let vars = capped_env(|k| set.get(k).map(OsString::from), 2);
         let got: HashMap<_, _> = vars.into_iter().collect();
         assert_eq!(got.get("CARGO_BUILD_JOBS"), Some(&OsString::from("2")));
         assert_eq!(got.get("RUST_TEST_THREADS"), None);
@@ -218,10 +224,24 @@ mod tests {
         assert_eq!(got.get("CMAKE_BUILD_PARALLEL_LEVEL"), None);
         assert_eq!(got.get("MAKEFLAGS"), Some(&OsString::from("-j2")));
 
-        let unset: HashMap<_, _> = capped_env(|_| None, LOW_COMPUTE_CPUS).into_iter().collect();
+        let unset: HashMap<_, _> = capped_env(|_| None, 2).into_iter().collect();
         for var in PARALLELISM_VARS {
             assert_eq!(unset.get(var), Some(&OsString::from("2")), "{var}");
         }
+
+        let low: HashMap<_, _> =
+            capped_env(|k| set.get(k).map(OsString::from), LOW_COMPUTE_PARALLELISM)
+                .into_iter()
+                .collect();
+        assert_eq!(low.get("CARGO_BUILD_JOBS"), Some(&OsString::from("1")));
+        assert_eq!(low.get("RUST_TEST_THREADS"), None);
+        assert_eq!(low.get("RAYON_NUM_THREADS"), Some(&OsString::from("1")));
+        assert_eq!(low.get("GOMAXPROCS"), Some(&OsString::from("1")));
+        assert_eq!(
+            low.get("CMAKE_BUILD_PARALLEL_LEVEL"),
+            Some(&OsString::from("1"))
+        );
+        assert_eq!(low.get("MAKEFLAGS"), Some(&OsString::from("-j1")));
     }
 
     #[test]

@@ -52,13 +52,14 @@ and this project adheres to
 - Under a job budget, a job's build-tool parallelism variables
   (`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `RAYON_NUM_THREADS`, `GOMAXPROCS`,
   `CMAKE_BUILD_PARALLEL_LEVEL`, and `-j` in `MAKEFLAGS`) are capped at its share
-  of the CPUs it may run on, `CPUs × K / N` (at least 1); in low compute mode
-  the lower of that and low compute mode's cap applies.
-- `status` shows the job budget and the slots in use, and says when the running
-  jobs hold more than the budget; `status --json` adds a `budget` object with
-  `slots`, `in_use`, `over` and `damaged` (a budget file that reads as 1 slot
-  because it is damaged). A job waiting for slots is listed in the queue as
-  waiting for job slots, or on the job queued before it.
+  of the CPUs it may run on, `CPUs × K / N` (at least 1); in low compute mode,
+  low compute mode's cap of 1 per job applies.
+- `status` shows the effective job budget and the slots in use, noting when low
+  compute mode sets or caps the budget, and says when the running jobs hold more
+  than the budget; `status --json` adds a `budget` object with `slots`,
+  `in_use`, `over` and `damaged` (a budget file that reads as 1 slot because it
+  is damaged). A job waiting for slots is listed in the queue as waiting for job
+  slots, or on the job queued before it.
 - Exit status 6 (`exit::QUEUED`): `perf-extend` refuses to move a hold's expiry
   later while jobs are queued behind it, naming them, and the hold keeps the
   expiry it had. Shortening it, and extending it with no job queued, work as
@@ -66,6 +67,13 @@ and this project adheres to
 
 ### Changed
 
+- Low compute mode now limits concurrent jobs to an effective job budget of 2
+  slots (`min(configured, 2)` when `gatr limit jobs N` is set, or 2 slots when
+  unset) and caps each job's build-tool parallelism variables
+  (`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `RAYON_NUM_THREADS`, `GOMAXPROCS`,
+  `CMAKE_BUILD_PARALLEL_LEVEL`, and `-j` in `MAKEFLAGS`) at 1 instead of 2,
+  while continuing to pin jobs to the 2 highest logical CPUs on Linux and
+  Windows. Jobs beyond the 2-slot cap queue in arrival order until slots free.
 - A prerelease tag no longer publishes to the AUR, the Homebrew tap or the Scoop
   bucket. makepkg rejects a hyphenated version, and the stable tap and bucket
   should not hold a prerelease. The GitHub Release and crates.io are unchanged.

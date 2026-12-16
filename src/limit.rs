@@ -57,10 +57,10 @@ fn cpu_list(cpus: &[usize]) -> String {
 
 /// Prepare a job that starts in low compute mode: limit this process (on
 /// Windows, the job's job object) so that the command inherits it, and cap
-/// the parallelism variables in `cmd`'s environment at `n` (at most
-/// [`LOW_COMPUTE_CPUS`]; lower under a job budget that gives the job less),
-/// `why` saying which set it. Returns the line saying what was applied, for
-/// the caller to log once it holds no lock.
+/// the parallelism variables in `cmd`'s environment at `n` (in low compute
+/// mode, [`crate::mode::LOW_COMPUTE_PARALLELISM`]), `why` saying which set it.
+/// Returns the line saying what was applied, for the caller to log once it
+/// holds no lock.
 pub fn job_start(job: &Job, cmd: &mut Command, n: usize, why: &str) -> String {
     let parallelism = cap_parallelism(cmd, n, why);
     let applied = limit_job_start(job);

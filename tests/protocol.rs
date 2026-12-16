@@ -2352,20 +2352,19 @@ fn low_compute_job_env() {
     let low_unset = e.probe_job("low-unset", true);
     for var in PARALLELISM {
         let above = if var == "RUST_TEST_THREADS" { "1" } else { "7" };
-        let capped = if var == "RUST_TEST_THREADS" { "1" } else { "2" };
         assert_eq!(field(&normal, var), above, "{var} in normal mode");
-        assert_eq!(field(&low, var), capped, "{var} in low compute mode");
+        assert_eq!(field(&low, var), "1", "{var} in low compute mode");
         assert_eq!(field(&normal_unset, var), "unset", "{var} in normal mode");
         assert_eq!(
             field(&low_unset, var),
-            "2",
+            "1",
             "unset {var} in low compute mode"
         );
     }
     assert_eq!(field(&normal_unset, "MAKEFLAGS"), "unset");
-    assert_eq!(field(&low_unset, "MAKEFLAGS"), "-j2");
+    assert_eq!(field(&low_unset, "MAKEFLAGS"), "-j1");
     assert_eq!(field(&normal, "MAKEFLAGS"), "-k --no-print-directory");
-    assert_eq!(field(&low, "MAKEFLAGS"), "-k --no-print-directory -j2");
+    assert_eq!(field(&low, "MAKEFLAGS"), "-k --no-print-directory -j1");
     assert!(
         !e.logged("normal", "low compute mode"),
         "a job in normal mode ran as low compute: {}",
@@ -2379,9 +2378,9 @@ fn low_compute_makeflags_keep_variable_assignments_last() {
     let e = Env::new();
     assert_eq!(e.mode(&["low-compute"]), "low-compute");
     for (i, (shape, want)) in [
-        ("k -- FOO=bar", "k -j2 -- FOO=bar"),
+        ("k -- FOO=bar", "k -j1 -- FOO=bar"),
         ("-j 1", "-j 1"),
-        ("--jobs=8", "--jobs=8 -j2"),
+        ("--jobs=8", "--jobs=8 -j1"),
     ]
     .into_iter()
     .enumerate()
@@ -2825,7 +2824,7 @@ fn makeflags_that_are_not_utf8_are_said_to_be_uncapped() {
         "{}",
         e.log("n")
     );
-    assert!(e.logged("n", "parallelism 2"), "{}", e.log("n"));
+    assert!(e.logged("n", "parallelism 1"), "{}", e.log("n"));
 }
 
 // The fair queue (phase 07).
@@ -3572,35 +3571,39 @@ fn parallelism_follows_the_budget_share() {
         assert_eq!(field(&set, "RUST_TEST_THREADS"), "1");
     }
 
-    // Low compute mode's cap where it is lower than the share, the share
-    // where that is.
+    // Low compute mode always caps parallelism at 1 per job, even under a
+    // budget (and even for a wide --slots 2 job running alone).
     assert_eq!(e.mode(&["low-compute"]), "low-compute");
     assert_eq!(e.limit(&["1"]), "1");
     let low = e.probe_job_with("low", &["job", "--"], true);
-    if cpus >= 2 {
-        assert_eq!(field(&low, "CARGO_BUILD_JOBS"), "2", "low compute's cap");
-        let said = format!(
-            ", parallelism 2 (low compute mode's cap; the share of 1 of 1 job slot(s) is {cpus})"
+    assert_eq!(field(&low, "CARGO_BUILD_JOBS"), "1", "low compute's cap");
+    assert_eq!(field(&low, "MAKEFLAGS"), "-j1");
+    let said = format!(
+        ", parallelism 1 (low compute mode's cap; the share of 1 of 1 job slot(s) is {cpus})"
+    );
+    assert!(e.logged("low", &said), "{}", e.log("low"));
+    let wide_low = e.probe_job_with("wide-low", &["job", "--slots", "2", "--"], true);
+    for var in PARALLELISM {
+        assert_eq!(
+            field(&wide_low, var),
+            "1",
+            "{var} for --slots 2 in low compute mode"
         );
-        assert!(e.logged("low", &said), "{}", e.log("low"));
-    } else {
-        cannot_tell("low compute mode's cap below a one-slot share");
     }
+    assert_eq!(field(&wide_low, "MAKEFLAGS"), "-j1");
     let narrow = cpus.to_string();
     assert_eq!(e.limit(&[&narrow]), narrow);
     let share_low = e.probe_job_with("share", &["job", "--"], true);
     assert_eq!(
         field(&share_low, "CARGO_BUILD_JOBS"),
         "1",
-        "the budget's share"
+        "low compute's cap"
     );
     assert_eq!(field(&share_low, "MAKEFLAGS"), "-j1");
-    if cpus >= 2 {
-        let said = format!(
-            ", parallelism 1 (the share of 1 of {cpus} job slot(s), below low compute mode's cap)"
-        );
-        assert!(e.logged("share", &said), "{}", e.log("share"));
-    }
+    let said = format!(
+        ", parallelism 1 (low compute mode's cap; the share of 1 of {cpus} job slot(s) is 1)"
+    );
+    assert!(e.logged("share", &said), "{}", e.log("share"));
 }
 
 #[test]
@@ -3887,4 +3890,135 @@ fn waiting_on_another_measurement_does_not_use_up_the_drain() {
         e.release("m");
         assert_eq!(e.wait(m), 0, "{}", e.log("m"));
     }
+}
+
+/// Low compute mode enforces a 2-slot job budget even when `gatr limit jobs`
+/// is unset: 2 jobs run, a 3rd queues and starts once a slot frees, and
+/// `status` (text and JSON) shows the effective budget and queued job.
+#[test]
+fn low_compute_enforces_two_slot_budget_when_unset() {
+    let e = Env::new();
+    assert_eq!(e.mode(&["low-compute"]), "low-compute");
+    assert!(!e.state.join("budget").exists());
+
+    let a = e.bg_job("a", 1);
+    let b = e.bg_job("b", 1);
+    e.wait_until("first two jobs run", || e.started("a") && e.started("b"));
+    let c = e.bg_job("c", 1);
+    e.wait_until("third job waits for slots", || {
+        e.logged("c", "waiting: 2 of 2 job slot(s) in use; this job needs 1")
+    });
+    e.stays_false("third job started over low compute cap", || e.started("c"));
+
+    let json = e.status_json();
+    assert_eq!(json["mode"], "low-compute", "{json:#}");
+    assert_eq!(json["budget"]["slots"], 2, "{json:#}");
+    assert_eq!(json["budget"]["in_use"], 2, "{json:#}");
+    assert_eq!(json["budget"]["over"], false, "{json:#}");
+    assert_eq!(json["budget"]["damaged"], false, "{json:#}");
+    let queue = json["queue"].as_array().unwrap();
+    assert_eq!(queue.len(), 1, "{json:#}");
+    assert_eq!(queue[0]["kind"], "job", "{json:#}");
+    assert_eq!(queue[0]["waiting_on"], Value::Null, "{json:#}");
+
+    let status = e.status();
+    assert!(
+        status.contains("budget: 2 of 2 job slot(s) in use (low compute mode)\n"),
+        "{status}"
+    );
+    assert!(status.contains("waiting for job slots"), "{status}");
+
+    e.release("a");
+    assert_eq!(e.wait(a), 0, "{}", e.log("a"));
+    e.wait_until("third job starts once a slot frees", || e.started("c"));
+
+    e.release("b");
+    e.release("c");
+    assert_eq!(e.wait(b), 0, "{}", e.log("b"));
+    assert_eq!(e.wait(c), 0, "{}", e.log("c"));
+}
+
+/// Low compute mode caps a higher configured job budget at 2 slots, and keeps
+/// a lower configured budget (1 slot) as-is.
+#[test]
+fn low_compute_caps_higher_budget_and_keeps_lower_budget() {
+    let e = Env::new();
+    assert_eq!(e.mode(&["low-compute"]), "low-compute");
+
+    // Higher configured budget (4) is capped at 2.
+    assert_eq!(e.limit(&["4"]), "4");
+    let a = e.bg_job("a", 1);
+    let b = e.bg_job("b", 1);
+    e.wait_until("first two jobs run", || e.started("a") && e.started("b"));
+    let c = e.bg_job("c", 1);
+    e.wait_until("third job waits under capped budget", || {
+        e.logged("c", "waiting: 2 of 2 job slot(s) in use; this job needs 1")
+    });
+    e.stays_false("third job started under capped budget", || e.started("c"));
+
+    let json = e.status_json();
+    assert_eq!(json["budget"]["slots"], 2, "{json:#}");
+    assert_eq!(json["budget"]["in_use"], 2, "{json:#}");
+    assert_eq!(json["budget"]["over"], false, "{json:#}");
+    assert_eq!(json["budget"]["damaged"], false, "{json:#}");
+    let status = e.status();
+    assert!(
+        status.contains("budget: 2 of 2 job slot(s) in use (low compute mode; configured: 4)\n"),
+        "{status}"
+    );
+
+    e.release("a");
+    e.release("b");
+    assert_eq!(e.wait(a), 0, "{}", e.log("a"));
+    assert_eq!(e.wait(b), 0, "{}", e.log("b"));
+    e.wait_until("third job runs once slots free", || e.started("c"));
+    e.release("c");
+    assert_eq!(e.wait(c), 0, "{}", e.log("c"));
+
+    // Lower configured budget (1) stays 1.
+    assert_eq!(e.limit(&["1"]), "1");
+    let d = e.bg_job("d", 1);
+    e.wait_until("job d runs", || e.started("d"));
+    let f = e.bg_job("f", 1);
+    e.wait_until("job f waits for 1-slot budget", || {
+        e.logged("f", "waiting: 1 of 1 job slot(s) in use; this job needs 1")
+    });
+    e.stays_false("job f started under 1-slot budget", || e.started("f"));
+
+    let json = e.status_json();
+    assert_eq!(json["budget"]["slots"], 1, "{json:#}");
+    assert_eq!(json["budget"]["in_use"], 1, "{json:#}");
+    let status = e.status();
+    assert!(
+        status.contains("budget: 1 of 1 job slot(s) in use\n"),
+        "{status}"
+    );
+
+    e.release("d");
+    assert_eq!(e.wait(d), 0, "{}", e.log("d"));
+    e.wait_until("job f runs once d finishes", || e.started("f"));
+    e.release("f");
+    assert_eq!(e.wait(f), 0, "{}", e.log("f"));
+}
+
+/// Low compute mode caps parallelism at 1 per job even for `--slots 2` running
+/// alone without a configured budget.
+#[test]
+fn low_compute_caps_parallelism_at_one_even_for_two_slots() {
+    let e = Env::new();
+    assert_eq!(e.mode(&["low-compute"]), "low-compute");
+    let probe = e.probe_job_with("wide", &["job", "--slots", "2", "--"], true);
+    for var in PARALLELISM {
+        assert_eq!(
+            field(&probe, var),
+            "1",
+            "{var} for --slots 2 in low compute mode"
+        );
+    }
+    assert_eq!(field(&probe, "MAKEFLAGS"), "-j1");
+    assert!(
+        e.logged("wide", "parallelism 1"),
+        "expected parallelism 1 in log: {}",
+        e.log("wide")
+    );
 }

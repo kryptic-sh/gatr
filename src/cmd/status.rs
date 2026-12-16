@@ -67,7 +67,7 @@ struct JobEntry {
 /// The job budget, and the slots the running jobs hold.
 #[derive(Serialize)]
 struct BudgetView {
-    /// The budget's job slots; `None` without one.
+    /// The effective budget's job slots; `None` without one.
     slots: Option<u32>,
     /// The slots the running jobs hold.
     in_use: u64,
@@ -141,12 +141,14 @@ pub fn status(json: bool) -> Result<Status, Status> {
             record: None,
         }
     };
+    let mode = read_mode(&paths);
     let views = scan_jobs(&paths, false)
         .map_err(|e| fail(format!("cannot read {}", paths.jobs.display()), e))?;
-    let (slots, warning) = read_budget_quietly(&paths);
+    let (configured_slots, warning) = read_budget_quietly(&paths);
     if let Some(warning) = &warning {
         log!("{warning}");
     }
+    let slots = budget::effective(configured_slots, mode);
     let budget = BudgetView {
         slots,
         in_use: budget::in_use(&views, slots),
@@ -174,7 +176,7 @@ pub fn status(json: bool) -> Result<Status, Status> {
     let wall = Some(Watched::wall_clock(SystemTime::now()));
     let queue = queue_entries(tickets, holder_id, slots.is_some(), wall);
     let report = Report {
-        mode: read_mode(&paths),
+        mode,
         perf,
         jobs,
         budget,
@@ -186,7 +188,7 @@ pub fn status(json: bool) -> Result<Status, Status> {
         text.push('\n');
         text
     } else {
-        human(&report)
+        human(&report, configured_slots)
     };
     let mut out = io::stdout().lock();
     out.write_all(text.as_bytes())
@@ -242,7 +244,7 @@ fn queue_entries(
 }
 
 /// The report for people.
-fn human(report: &Report) -> String {
+fn human(report: &Report, configured_slots: Option<u32>) -> String {
     let mut s = format!("mode: {}\n", report.mode);
     let perf = &report.perf;
     // Set whenever the lock is held.
@@ -287,6 +289,13 @@ fn human(report: &Report) -> String {
     match budget.slots {
         None => s.push_str("budget: off\n"),
         Some(n) => {
+            let source = match (report.mode, configured_slots) {
+                (Mode::LowCompute, None) => " (low compute mode)".to_owned(),
+                (Mode::LowCompute, Some(c)) if c > n => {
+                    format!(" (low compute mode; configured: {c})")
+                }
+                _ => String::new(),
+            };
             let damaged = if budget.damaged {
                 " [DAMAGED: the budget file cannot be read as a count; read as this]"
             } else {
@@ -297,7 +306,7 @@ fn human(report: &Report) -> String {
             } else {
                 ""
             };
-            let tag = format!("{damaged}{over}");
+            let tag = format!("{source}{damaged}{over}");
             s.push_str(&format!(
                 "budget: {} of {n} job slot(s) in use{tag}\n",
                 budget.in_use

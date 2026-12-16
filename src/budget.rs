@@ -54,6 +54,7 @@ use std::io;
 
 use crate::gate::{Job, JobState, JobView, Unregistered, scan_jobs_quietly};
 use crate::log::log;
+use crate::mode::{LOW_COMPUTE_JOBS, Mode, read_mode_quietly};
 use crate::queue::{self, Key, Ticket, TicketView, WaiterKind, Watched, queued_jobs};
 use crate::state::{Owner, Paths, remove_if_exists, with_budget_mutex, write_atomic};
 
@@ -120,6 +121,16 @@ pub fn parse_count(s: &str) -> Option<u32> {
         return None;
     }
     s.parse().ok().filter(|&n| n >= 1)
+}
+
+/// The effective job budget under `mode`: in low compute mode, at most
+/// [`LOW_COMPUTE_JOBS`] slots (whether or not a `budget` file is set); in
+/// normal mode, the configured budget as-is.
+pub fn effective(configured: Option<u32>, mode: Mode) -> Option<u32> {
+    match mode {
+        Mode::Normal => configured,
+        Mode::LowCompute => Some(configured.map_or(LOW_COMPUTE_JOBS, |n| n.min(LOW_COMPUTE_JOBS))),
+    }
 }
 
 /// Set the budget to `budget` slots, or remove it (`None`), under the
@@ -202,9 +213,10 @@ pub enum Waiting {
 
 /// What a job's look at the budget found.
 pub enum Admission {
-    /// Registered, under the budget it read (`None`: no budget, or not
-    /// [`Budgeted`]). Boxed: a registration is large against the reason to
-    /// wait.
+    /// Registered, under the configured budget it read (`None`: no budget
+    /// file, or not [`Budgeted`]). A low compute mode cap is not returned
+    /// here, so a switch to normal mode before the command starts does not
+    /// apply one. Boxed: a registration is large against the reason to wait.
     Admitted(Box<Job>, Option<u32>),
     /// It waits.
     Waiting(Waiting),
@@ -277,9 +289,11 @@ pub fn admit(
         if budgeted == Budgeted::Nested {
             return Ok(Admission::Admitted(deferred.register(paths, owner)?, None));
         }
-        let (budget, warning) = read_budget_quietly(paths);
+        let (configured, warning) = read_budget_quietly(paths);
         deferred.said.extend(warning);
-        let Some(budget) = budget else {
+        let (mode, warning) = read_mode_quietly(paths);
+        deferred.said.extend(warning);
+        let Some(budget) = effective(configured, mode) else {
             return Ok(Admission::Admitted(deferred.register(paths, owner)?, None));
         };
         let (jobs, looks) = scan_jobs_quietly(paths, false)?;
@@ -299,7 +313,7 @@ pub fn admit(
             None if fits(in_use, slots, budget) => {
                 return Ok(Admission::Admitted(
                     deferred.register(paths, owner)?,
-                    Some(budget),
+                    configured,
                 ));
             }
             None => Waiting::Slots {
@@ -581,5 +595,121 @@ mod tests {
         // One job wider than the budget, alone, is as it may be.
         assert!(!over(&jobs[..1], 2));
         assert!(!over(&[], 1));
+    }
+
+    #[test]
+    fn effective_budget_caps_in_low_compute_mode() {
+        assert_eq!(effective(None, Mode::Normal), None);
+        assert_eq!(effective(Some(4), Mode::Normal), Some(4));
+        assert_eq!(effective(None, Mode::LowCompute), Some(LOW_COMPUTE_JOBS));
+        assert_eq!(effective(Some(4), Mode::LowCompute), Some(LOW_COMPUTE_JOBS));
+        assert_eq!(effective(Some(2), Mode::LowCompute), Some(2));
+        assert_eq!(effective(Some(1), Mode::LowCompute), Some(1));
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "takes the blocking budget.lock flock, which Miri cannot emulate"
+    )]
+    fn admit_in_low_compute_enforces_cap_and_returns_configured_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().join("state"));
+        crate::mode::write_mode(&paths, Mode::LowCompute).unwrap();
+
+        let (a, _) = admit(
+            &paths,
+            &owner("a", Some(1)),
+            Budgeted::Yes,
+            &mut None,
+            &mut false,
+            None,
+        );
+        let Admission::Admitted(job_a, cfg_a) = a.unwrap() else {
+            panic!("first job was not admitted");
+        };
+        assert_eq!(cfg_a, None, "no budget file: configured budget is None");
+
+        let (b, _) = admit(
+            &paths,
+            &owner("b", Some(1)),
+            Budgeted::Yes,
+            &mut None,
+            &mut false,
+            None,
+        );
+        let Admission::Admitted(job_b, cfg_b) = b.unwrap() else {
+            panic!("second job was not admitted");
+        };
+        assert_eq!(cfg_b, None);
+
+        let mut ticket = None;
+        let mut queued = false;
+        let (c, _) = admit(
+            &paths,
+            &owner("c", Some(1)),
+            Budgeted::Yes,
+            &mut ticket,
+            &mut queued,
+            None,
+        );
+        assert!(matches!(
+            c.unwrap(),
+            Admission::Waiting(Waiting::Slots {
+                in_use: 2,
+                budget: LOW_COMPUTE_JOBS,
+                slots: 1,
+            })
+        ));
+        drop((ticket, job_a, job_b));
+
+        // With a higher configured budget, admit still enforces LOW_COMPUTE_JOBS
+        // while returning the configured budget.
+        write_budget(&paths, Some(4)).unwrap();
+        let (d, _) = admit(
+            &paths,
+            &owner("d", Some(1)),
+            Budgeted::Yes,
+            &mut None,
+            &mut false,
+            None,
+        );
+        let Admission::Admitted(job_d, cfg_d) = d.unwrap() else {
+            panic!("job d was not admitted");
+        };
+        assert_eq!(cfg_d, Some(4));
+
+        let (e, _) = admit(
+            &paths,
+            &owner("e", Some(1)),
+            Budgeted::Yes,
+            &mut None,
+            &mut false,
+            None,
+        );
+        let Admission::Admitted(job_e, cfg_e) = e.unwrap() else {
+            panic!("job e was not admitted");
+        };
+        assert_eq!(cfg_e, Some(4));
+
+        let mut ticket_f = None;
+        let mut queued_f = false;
+        let (f, _) = admit(
+            &paths,
+            &owner("f", Some(1)),
+            Budgeted::Yes,
+            &mut ticket_f,
+            &mut queued_f,
+            None,
+        );
+        assert!(matches!(
+            f.unwrap(),
+            Admission::Waiting(Waiting::Slots {
+                in_use: 2,
+                budget: LOW_COMPUTE_JOBS,
+                slots: 1,
+            })
+        ));
+        drop((ticket_f, job_d, job_e));
     }
 }

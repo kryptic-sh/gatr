@@ -33,8 +33,9 @@ Options stop at `--` or at the first word that is not an option, so
 `--drain` take whole minutes. `gaming` is another name for `low-compute`.
 
 - **`job`** runs heavy work. Any number of jobs run at once, unless a job budget
-  is set (see below); a job waits while a measurement holds the lock, and then
-  runs. `--slots K` (1 by default) is the share of the budget it holds.
+  is set or low compute mode is on (see below); a job waits while a measurement
+  holds the lock, and then runs. `--slots K` (1 by default) is the share of the
+  budget it holds.
 - **`perf`** runs a measurement: it takes the lock (new jobs wait), waits for
   the running jobs to finish, runs the command alone, and releases the lock.
   `--drain` minutes (30 by default) bound its whole wait for jobs: the jobs
@@ -175,16 +176,23 @@ the machine back to the agents.
 
 While it is on:
 
+- **At most 2 job slots run at once:** low compute mode caps the effective job
+  budget at 2 slots (`min(configured, 2)` if `gatr limit jobs N` is set, or 2
+  slots if no budget is set). Additional jobs wait in the queue in arrival order
+  until slots free, just as under a job budget (see below). Turning low compute
+  mode on stops no running job.
+
 - **Every job that starts** runs at the lowest priority, with the build tools'
   parallelism variables (`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`,
-  `RAYON_NUM_THREADS`, `GOMAXPROCS`, `CMAKE_BUILD_PARALLEL_LEVEL`) capped at 2:
-  a lower value already set is kept, anything else becomes 2. `MAKEFLAGS` gets a
-  `-j2` after make's own flags and before any ` -- VAR=value` part, unless it
-  already holds a count of 2 or less (`-jN`, `-j N`, `--jobs=N`, `--jobs N`); a
-  bare `-j` (unlimited) is capped. The limits per OS:
+  `RAYON_NUM_THREADS`, `GOMAXPROCS`, `CMAKE_BUILD_PARALLEL_LEVEL`) capped at 1:
+  anything other than 1 becomes 1. `MAKEFLAGS` gets a `-j1` after make's own
+  flags and before any ` -- VAR=value` part, unless it already holds a count of
+  1 (`-j1`, `-j 1`, `--jobs=1`, `--jobs 1`); a bare `-j` (unlimited) is capped.
+  The limits per OS:
   - **Linux:** pinned to the 2 highest-numbered CPUs it may use (the same 2 for
-    every job, so all jobs share them), niceness 19, and the lowest best-effort
-    I/O priority (not the idle class, which can starve a build).
+    every job, so the 2 running jobs share them, each at parallelism 1),
+    niceness 19, and the lowest best-effort I/O priority (not the idle class,
+    which can starve a build).
   - **macOS:** niceness 19 and the background band (`PRIO_DARWIN_BG`: efficiency
     cores on Apple Silicon, throttled I/O). macOS has no CPU affinity API, so
     jobs are not pinned, and say so.
@@ -269,11 +277,9 @@ marks it damaged), so a damaged file never lifts the budget it held.
   below) capped at its share of the CPUs: `CPUs × K / N`, rounded down, at least
   1, counting the CPUs its `gatr` may run on (all logical CPUs on macOS). The
   job's log line says so: `job budget: K of N slot(s), parallelism P`. In low
-  compute mode the lower of its share and low compute mode's cap wins, and the
-  low compute line's parallelism says which:
-  `parallelism 2 (low compute mode's cap; the share of K of N job slot(s) is P)`,
-  or
-  `parallelism P (the share of K of N job slot(s), below low compute mode's cap)`.
+  compute mode, low compute mode's cap of 1 per job applies, and the low compute
+  line's parallelism says so:
+  `parallelism 1 (low compute mode's cap; the share of K of N job slot(s) is P)`.
 - **Setting or lowering the budget stops nothing:** it applies to the jobs that
   start from then on. While the running jobs hold more than the budget,
   `limit jobs` and `status` say so, and no job starts until they fit.
@@ -293,8 +299,10 @@ marks it damaged), so a damaged file never lifts the budget it held.
   jobs queued before it included: behind a job that cannot get its slots in time
   (a long build holds them), it gives up and exits 4, naming the queued jobs.
 
-`status` shows `budget: U of N job slot(s) in use` (or `budget: off`), each
-job's slots under a budget, and a job waiting for slots as
+`status` shows `budget: U of N job slot(s) in use` (or `budget: off`), noting
+`(low compute mode)` when low compute mode supplies the 2-slot cap or
+`(low compute mode; configured: C)` when it caps a higher configured budget,
+each job's slots under a budget, and a job waiting for slots as
 `waiting for job slots` or `waiting on` the job queued before it (or on the
 measurement holding the lock, while one does). A measurement under a budget
 waits on the measurement queued before it, else the one holding the lock, else

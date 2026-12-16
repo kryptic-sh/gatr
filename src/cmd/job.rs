@@ -10,7 +10,7 @@ use crate::gate::{self, Job, inside_job, inside_perf, named_job_running};
 use crate::identity;
 use crate::limit;
 use crate::log::log;
-use crate::mode::{LOW_COMPUTE_CPUS, Mode, read_mode_quietly};
+use crate::mode::{LOW_COMPUTE_PARALLELISM, Mode, read_mode_quietly};
 use crate::run;
 use crate::state::{Owner, Paths, with_perf_mutex};
 
@@ -76,14 +76,14 @@ struct Share {
     parallelism: usize,
 }
 
-/// In low compute mode, limit the job before its command starts; and cap its
-/// parallelism at the lower of low compute mode's and its `share` of a job
-/// budget. Read once registered, so that `gatr mode` turning it on from here
-/// on finds the entry; and under the `perf.lock` mutex `gatr mode` switches
-/// under, so that a switch back to normal either comes first (the job starts
-/// unlimited) or finds the job already limited, and lifts it. Nothing is
-/// logged until the mutex is let go: a write to a stderr nobody reads could
-/// block, and every measurement, switch and job with it.
+/// In low compute mode, limit the job before its command starts and cap its
+/// parallelism at [`LOW_COMPUTE_PARALLELISM`]; in normal mode, cap it at its
+/// `share` of a job budget, if any. Read once registered, so that `gatr mode`
+/// turning it on from here on finds the entry; and under the `perf.lock` mutex
+/// `gatr mode` switches under, so that a switch back to normal either comes
+/// first (the job starts unlimited) or finds the job already limited, and
+/// lifts it. Nothing is logged until the mutex is let go: a write to a stderr
+/// nobody reads could block, and every measurement, switch and job with it.
 fn start_in_mode(paths: &Paths, entry: &Job, share: Option<Share>, cmd: &mut Command) {
     let mut apply = || -> Vec<String> {
         let (mode, warning) = read_mode_quietly(paths);
@@ -91,19 +91,14 @@ fn start_in_mode(paths: &Paths, entry: &Job, share: Option<Share>, cmd: &mut Com
         let low = mode == Mode::LowCompute;
         let held = |s: Share| format!("{} of {} job slot(s)", s.slots, s.budget);
         match (low, share) {
-            (true, None) => said.push(limit::job_start(entry, cmd, LOW_COMPUTE_CPUS, "")),
-            // The lower cap wins, and the line says which it was.
-            (true, Some(s)) if s.parallelism < LOW_COMPUTE_CPUS => {
-                let why = format!(" (the share of {}, below low compute mode's cap)", held(s));
-                said.push(limit::job_start(entry, cmd, s.parallelism, &why));
-            }
+            (true, None) => said.push(limit::job_start(entry, cmd, LOW_COMPUTE_PARALLELISM, "")),
             (true, Some(s)) => {
                 let why = format!(
                     " (low compute mode's cap; the share of {} is {})",
                     held(s),
                     s.parallelism
                 );
-                said.push(limit::job_start(entry, cmd, LOW_COMPUTE_CPUS, &why));
+                said.push(limit::job_start(entry, cmd, LOW_COMPUTE_PARALLELISM, &why));
             }
             (false, Some(s)) => {
                 let parallelism = limit::cap_parallelism(cmd, s.parallelism, "");

@@ -786,8 +786,8 @@ impl WaitLog {
 /// one that lapsed, and while it does not fit the job budget (see
 /// `budget.rs`; unless `budgeted` says it is nested). Queued (see the module
 /// doc) from the first look that has to wait until it has registered.
-/// Returns its registration and the budget it was admitted under (`None`: no
-/// budget, or nested).
+/// Returns its registration and the configured budget it was admitted under
+/// (`None`: no budget file, or nested).
 pub fn enter_job(
     paths: &Paths,
     owner: &Owner,
