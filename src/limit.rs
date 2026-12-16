@@ -1,13 +1,20 @@
-//! What low compute mode does to processes: the limits a job takes on as it
-//! starts, and turning them on and off for the jobs already running.
+//! Process limits for low compute mode and normal-mode dynamic CPU pinning:
+//! the limits a job takes on as it starts, turning low compute limits on and
+//! off for jobs already running, and dynamically partitioning/widening CPU
+//! affinity across running jobs in normal mode when no explicit job budget is
+//! set.
 //!
-//! - **Linux:** the [`LOW_COMPUTE_CPUS`] highest CPUs of the allowed set,
-//!   niceness 19, and the lowest best-effort I/O priority, per thread.
+//! - **Linux:** low compute mode applies the [`LOW_COMPUTE_CPUS`] highest CPUs
+//!   of the allowed set, niceness 19, and the lowest best-effort I/O priority,
+//!   per thread; normal-mode dynamic pinning partitions running jobs into
+//!   disjoint contiguous CPU slices without moving threads that chose custom
+//!   affinity.
 //! - **macOS:** niceness 19 and the background band (`PRIO_DARWIN_BG`). There
-//!   is no CPU affinity API.
-//! - **Windows:** the job's job object holds every process in it to the Idle
+//!   is no CPU affinity API, so dynamic CPU rebalancing is a no-op.
+//! - **Windows:** low compute mode holds the job's job object to the Idle
 //!   priority class on the [`LOW_COMPUTE_CPUS`] highest CPUs of this
-//!   process's affinity mask.
+//!   process's affinity mask; normal-mode dynamic pinning updates the job
+//!   object's CPU affinity mask without changing its priority class.
 //!
 //! A job's command inherits what `gatr` set on itself before spawning it (on
 //! Windows, the job object's limits), so nothing runs between `gatr` and the
@@ -17,11 +24,16 @@
 use std::ffi::OsString;
 use std::process::Command;
 
+use crate::budget::NORMAL_MIN_CPUS_PER_JOB;
+#[cfg(not(target_os = "macos"))]
+use crate::budget::read_budget_quietly;
 use crate::gate::{Job, JobState, scan_jobs};
 use crate::log::log;
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(not(target_os = "macos"), test))]
 use crate::mode::LOW_COMPUTE_CPUS;
 use crate::mode::capped_env;
+#[cfg(not(target_os = "macos"))]
+use crate::mode::{Mode, read_mode_quietly};
 use crate::state::{Paths, env_nonempty};
 use crate::sys;
 
@@ -30,6 +42,44 @@ use crate::sys;
 #[cfg(any(not(target_os = "macos"), test))]
 pub fn highest(cpus: &[usize], n: usize) -> &[usize] {
     &cpus[cpus.len().saturating_sub(n)..]
+}
+
+/// Partition `cpus` into `count` disjoint contiguous slices, returning the
+/// slice for `index` (0-based).
+///
+/// For `count <= 1` (or empty `cpus`), returns all of `cpus`. Otherwise each
+/// slice has length `(cpus.len() / count).max(NORMAL_MIN_CPUS_PER_JOB).min(cpus.len())`,
+/// taking non-overlapping chunks from the front and clamping to the tail slice
+/// if `index * len + len > cpus.len()`.
+pub fn partition_cpus(cpus: &[usize], index: usize, count: usize) -> &[usize] {
+    if cpus.is_empty() || count <= 1 {
+        return cpus;
+    }
+    let len = (cpus.len() / count)
+        .max(NORMAL_MIN_CPUS_PER_JOB)
+        .min(cpus.len());
+    let start = index.saturating_mul(len);
+    if start.saturating_add(len) > cpus.len() {
+        &cpus[cpus.len() - len..]
+    } else {
+        &cpus[start..start + len]
+    }
+}
+
+/// Whether a thread's current affinity `now` is one `gatr` itself may have
+/// assigned (or left untouched from `original`): `original`, the low compute
+/// slice `highest(original, LOW_COMPUTE_CPUS)`, or a contiguous slice of
+/// `original` of length at least [`NORMAL_MIN_CPUS_PER_JOB`] (when `original`
+/// is at least that wide). A thread that chose its own custom single-CPU
+/// affinity is never matched.
+#[cfg(any(target_os = "linux", test))]
+fn is_gatr_affinity(now: &[usize], original: &[usize]) -> bool {
+    if now == original || now == highest(original, LOW_COMPUTE_CPUS) {
+        return true;
+    }
+    original.len() >= NORMAL_MIN_CPUS_PER_JOB
+        && now.len() >= NORMAL_MIN_CPUS_PER_JOB
+        && original.windows(now.len()).any(|w| w == now)
 }
 
 /// The CPUs set in an affinity mask, ascending.
@@ -205,6 +255,9 @@ struct Running {
     /// The CPUs its `gatr job` could use as it started.
     #[cfg(any(target_os = "linux", windows))]
     cpus: Option<Vec<usize>>,
+    /// The job slots it holds (`0` for nested jobs).
+    #[cfg(any(target_os = "linux", windows))]
+    slots: u32,
     #[cfg(windows)]
     job_object: Option<String>,
 }
@@ -227,6 +280,8 @@ fn running_jobs(paths: &Paths) -> Vec<Running> {
             started: j.owner.as_ref().map_or(0, |o| o.started),
             #[cfg(any(target_os = "linux", windows))]
             cpus: j.owner.as_ref().and_then(|o| o.cpus.clone()),
+            #[cfg(any(target_os = "linux", windows))]
+            slots: crate::budget::slots_of(j.owner.as_ref()),
             #[cfg(windows)]
             job_object: j.owner.as_ref().and_then(|o| o.job_object.clone()),
             id: j.id,
@@ -244,6 +299,76 @@ pub fn follow_mode(paths: &Paths, low: bool) -> usize {
     }
     jobs.len()
 }
+
+/// Whether `paths` is currently in normal mode with no explicit job budget
+/// configured (the dynamic normal-mode default).
+#[cfg(not(target_os = "macos"))]
+fn in_normal_dynamic(paths: &Paths) -> bool {
+    read_mode_quietly(paths).0 == Mode::Normal && read_budget_quietly(paths).0.is_none()
+}
+
+/// Rebalance CPU affinity across all running budgeted jobs when in normal mode
+/// with no explicit job budget configured. Never called while holding
+/// `perf.lock` or `budget.lock`.
+#[cfg(not(target_os = "macos"))]
+pub fn rebalance_normal(paths: &Paths) {
+    if !in_normal_dynamic(paths) {
+        return;
+    }
+    let mut jobs: Vec<Running> = running_jobs(paths)
+        .into_iter()
+        .filter(|j| j.slots > 0)
+        .collect();
+    if jobs.is_empty() {
+        return;
+    }
+    jobs.sort_by(|a, b| a.id.cmp(&b.id));
+    let count = jobs.len();
+    for (index, job) in jobs.iter().enumerate() {
+        if !in_normal_dynamic(paths) {
+            return;
+        }
+        rebalance_job(paths, job, index, count);
+        if read_mode_quietly(paths).0 == Mode::LowCompute {
+            follow_job(paths, job, true);
+            return;
+        }
+    }
+}
+
+/// Widen all running budgeted jobs back to their original CPUs when in normal
+/// mode (for example when an explicit `gatr limit jobs N` override replaces
+/// normal mode's dynamic pinning). Never called while holding `perf.lock` or
+/// `budget.lock`.
+#[cfg(not(target_os = "macos"))]
+pub fn widen_normal(paths: &Paths) {
+    if read_mode_quietly(paths).0 != Mode::Normal {
+        return;
+    }
+    let jobs: Vec<Running> = running_jobs(paths)
+        .into_iter()
+        .filter(|j| j.slots > 0)
+        .collect();
+    for job in &jobs {
+        if read_mode_quietly(paths).0 != Mode::Normal {
+            return;
+        }
+        widen_job(paths, job);
+        if read_mode_quietly(paths).0 == Mode::LowCompute {
+            follow_job(paths, job, true);
+            return;
+        }
+    }
+}
+
+/// macOS has no CPU affinity API, so dynamic CPU rebalancing is a no-op.
+#[cfg(target_os = "macos")]
+pub fn rebalance_normal(_paths: &Paths) {}
+
+/// macOS has no CPU affinity API, so widening normal-mode CPU affinity is a
+/// no-op.
+#[cfg(target_os = "macos")]
+pub fn widen_normal(_paths: &Paths) {}
 
 /// The pids of a job's processes among `procs`: those holding its entry lock
 /// as members ([`sys::ProcInfo::member`]), `recorded` (its `gatr job`, whose
@@ -456,16 +581,17 @@ fn change_thread(
     use sys::linux;
     if let Some(original) = original {
         let pick = highest(original, LOW_COMPUTE_CPUS);
-        let (from, to) = if low {
-            (original, pick)
-        } else {
-            (pick, original)
-        };
+        let to = if low { pick } else { original };
         match linux::allowed_cpus(Some(tid)) {
-            Ok(now) if now == from && from != to => match linux::pin(Some(tid), to) {
-                Ok(()) => outcome.changed = true,
-                Err(err) => refused(outcome, "CPUs", err),
-            },
+            Ok(now)
+                if now != to
+                    && ((low && is_gatr_affinity(&now, original)) || (!low && now == pick)) =>
+            {
+                match linux::pin(Some(tid), to) {
+                    Ok(()) => outcome.changed = true,
+                    Err(err) => refused(outcome, "CPUs", err),
+                }
+            }
             Ok(_) => {}
             Err(err) => refused(outcome, "CPUs", err),
         }
@@ -480,6 +606,92 @@ fn change_thread(
     if let Err(err) = linux::lowest_io_priority(tid.as_raw_nonzero().get()) {
         refused(outcome, "I/O priority", err);
     }
+}
+
+/// Re-pin `job`'s threads to its normal-mode dynamic CPU slice (`index` of
+/// `count`), leaving alone any thread that chose its own custom CPU affinity.
+#[cfg(target_os = "linux")]
+fn rebalance_job(paths: &Paths, job: &Running, index: usize, count: usize) {
+    let Some(original) = job.cpus.as_deref() else {
+        return;
+    };
+    let target = partition_cpus(original, index, count);
+    pin_job_slice(paths, job, original, target, || in_normal_dynamic(paths));
+}
+
+/// Widen `job`'s threads back to its `original` CPUs while still in normal
+/// mode, leaving alone any thread that chose its own custom CPU affinity.
+#[cfg(target_os = "linux")]
+fn widen_job(paths: &Paths, job: &Running) {
+    let Some(original) = job.cpus.as_deref() else {
+        return;
+    };
+    pin_job_slice(paths, job, original, original, || {
+        read_mode_quietly(paths).0 == Mode::Normal
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn pin_job_slice(
+    paths: &Paths,
+    job: &Running,
+    original: &[usize],
+    target: &[usize],
+    still_valid: impl Fn() -> bool,
+) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(lock) = std::fs::canonicalize(paths.job_lock(&job.id))
+        .and_then(|path| std::fs::metadata(&path).map(|meta| (path, meta.ino())))
+    else {
+        return;
+    };
+    let _ = change_members(
+        || sys::linux::processes(&lock.0, lock.1),
+        |_| None,
+        |p| rebalance_process(p, original, target, &still_valid),
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn rebalance_process(
+    p: &sys::ProcInfo,
+    original: &[usize],
+    target: &[usize],
+    still_valid: &dyn Fn() -> bool,
+) -> Option<Outcome> {
+    use sys::linux;
+    if !still_valid() || linux::start_time(p.pid) != Some(p.start) {
+        return None;
+    }
+    let tids = linux::threads(p.pid).ok()?;
+    let mut outcome = Outcome::default();
+    for tid in tids {
+        let Some(start) = linux::thread_start_time(p.pid, tid) else {
+            continue;
+        };
+        if let Ok(now) = linux::allowed_cpus(Some(tid))
+            && now != target
+            && is_gatr_affinity(&now, original)
+        {
+            if !still_valid() {
+                return None;
+            }
+            if linux::pin(Some(tid), target).is_ok() {
+                outcome.changed = true;
+            }
+        }
+        if linux::thread_start_time(p.pid, tid) != Some(start)
+            && std::path::Path::new(&format!("/proc/{}", tid.as_raw_nonzero())).exists()
+        {
+            log!(
+                "thread {} of pid {} ended while it was rebalanced, and its id now names \
+                 another thread, which may have been changed instead",
+                tid.as_raw_nonzero(),
+                p.pid
+            );
+        }
+    }
+    Some(outcome)
 }
 
 /// On macOS only turning the mode on changes running jobs: niceness cannot
@@ -583,6 +795,45 @@ fn follow_job(_paths: &Paths, job: &Running, low: bool) {
     }
 }
 
+/// Update `job`'s job object affinity mask to its normal-mode dynamic CPU
+/// slice without touching its priority class (or lift the affinity limit when
+/// the slice covers all `original` CPUs).
+#[cfg(windows)]
+fn rebalance_job(_paths: &Paths, job: &Running, index: usize, count: usize) {
+    let Some(name) = &job.job_object else {
+        return;
+    };
+    let Some(original) = job.cpus.as_deref() else {
+        return;
+    };
+    let target = partition_cpus(original, index, count);
+    if target.is_empty() {
+        return;
+    }
+    let limits = if target == original {
+        sys::JobLimits::LiftAffinity(cpus_mask(original))
+    } else {
+        sys::JobLimits::Affinity(cpus_mask(target))
+    };
+    let _ = sys::follow_mode(name, limits);
+}
+
+/// Lift normal-mode dynamic CPU affinity from `job`'s job object back to its
+/// `original` CPUs.
+#[cfg(windows)]
+fn widen_job(_paths: &Paths, job: &Running) {
+    let Some(name) = &job.job_object else {
+        return;
+    };
+    let Some(original) = job.cpus.as_deref() else {
+        return;
+    };
+    if original.is_empty() {
+        return;
+    }
+    let _ = sys::follow_mode(name, sys::JobLimits::LiftAffinity(cpus_mask(original)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,6 +844,43 @@ mod tests {
         assert_eq!(highest(&[0, 4, 9], 2), &[4, 9]);
         assert_eq!(highest(&[5], 2), &[5]);
         assert_eq!(highest(&[], 2), &[] as &[usize]);
+    }
+
+    #[test]
+    fn partition_cpus_splits_disjoint_slices() {
+        let cpus32: Vec<usize> = (0..32).collect();
+        assert_eq!(partition_cpus(&cpus32, 0, 1), &cpus32[..]);
+        assert_eq!(partition_cpus(&cpus32, 0, 2), &cpus32[0..16]);
+        assert_eq!(partition_cpus(&cpus32, 1, 2), &cpus32[16..32]);
+        assert_eq!(partition_cpus(&cpus32, 0, 4), &cpus32[0..8]);
+        assert_eq!(partition_cpus(&cpus32, 1, 4), &cpus32[8..16]);
+        assert_eq!(partition_cpus(&cpus32, 2, 4), &cpus32[16..24]);
+        assert_eq!(partition_cpus(&cpus32, 3, 4), &cpus32[24..32]);
+        for i in 0..16 {
+            assert_eq!(partition_cpus(&cpus32, i, 16), &cpus32[i * 2..i * 2 + 2]);
+        }
+        // Tail clamp when count exceeds cpus / NORMAL_MIN_CPUS_PER_JOB.
+        assert_eq!(partition_cpus(&[0, 1, 2, 3], 0, 3), &[0, 1]);
+        assert_eq!(partition_cpus(&[0, 1, 2, 3], 1, 3), &[2, 3]);
+        assert_eq!(partition_cpus(&[0, 1, 2, 3], 2, 3), &[2, 3]);
+        // Small and empty CPU sets.
+        assert_eq!(partition_cpus(&[5], 0, 2), &[5]);
+        assert_eq!(partition_cpus(&[5], 1, 2), &[5]);
+        assert_eq!(partition_cpus(&[], 0, 2), &[] as &[usize]);
+    }
+
+    #[test]
+    fn is_gatr_affinity_protects_custom_pins() {
+        let original: Vec<usize> = (0..8).collect();
+        assert!(is_gatr_affinity(&original, &original));
+        assert!(is_gatr_affinity(&[6, 7], &original));
+        assert!(is_gatr_affinity(&[0, 1, 2, 3], &original));
+        assert!(is_gatr_affinity(&[2, 3], &original));
+        // Custom single-CPU pin is never touched.
+        assert!(!is_gatr_affinity(&[0], &original));
+        assert!(!is_gatr_affinity(&[7], &original));
+        // Non-contiguous custom affinity is never touched.
+        assert!(!is_gatr_affinity(&[0, 2, 4], &original));
     }
 
     #[test]

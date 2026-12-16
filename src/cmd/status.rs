@@ -11,6 +11,7 @@ use super::{Status, paths};
 use crate::budget::{self, read_budget_quietly};
 use crate::exit;
 use crate::gate::{JobState, gate_held, holder, scan_jobs};
+use crate::limit;
 use crate::log::log;
 use crate::mode::{Mode, read_mode};
 use crate::queue::{TicketRecord, TicketView, WaiterKind, Watched, ahead_of_kind, scan_queue};
@@ -148,7 +149,8 @@ pub fn status(json: bool) -> Result<Status, Status> {
     if let Some(warning) = &warning {
         log!("{warning}");
     }
-    let slots = budget::effective(configured_slots, mode);
+    let cpus = limit::cpu_count(limit::own_cpus().as_deref());
+    let slots = Some(budget::effective(configured_slots, mode, cpus));
     let budget = BudgetView {
         slots,
         in_use: budget::in_use(&views, slots),
@@ -294,6 +296,7 @@ fn human(report: &Report, configured_slots: Option<u32>) -> String {
                 (Mode::LowCompute, Some(c)) if c > n => {
                     format!(" (low compute mode; configured: {c})")
                 }
+                (Mode::Normal, None) => " (dynamic)".to_owned(),
                 _ => String::new(),
             };
             let damaged = if budget.damaged {

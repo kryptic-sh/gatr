@@ -93,7 +93,7 @@
 //! `a_job_wider_than_the_budget_runs_alone`,
 //! `concurrent_admissions_never_exceed_the_budget`,
 //! `parallelism_follows_the_budget_share`,
-//! `limit_jobs_off_restores_unlimited`,
+//! `limit_jobs_off_restores_dynamic_default`,
 //! `a_measurement_lets_jobs_queued_before_it_have_their_slots`,
 //! `jobs_queued_during_a_hold_go_before_the_next_measurement_under_a_budget`,
 //! `a_nested_job_that_left_its_parent_waits_for_no_slots` (Unix),
@@ -2345,25 +2345,39 @@ fn mode_damaged_reads_low_compute() {
 #[test]
 fn low_compute_job_env() {
     let e = Env::new();
+    let cpus = cpu_count(&probe_values());
+    let normal_cap = cpus.to_string();
+    let normal_above = cpus.min(7).to_string();
     let normal = e.probe_job("normal", false);
     let normal_unset = e.probe_job("normal-unset", true);
     assert_eq!(e.mode(&["low-compute"]), "low-compute");
     let low = e.probe_job("low", false);
     let low_unset = e.probe_job("low-unset", true);
     for var in PARALLELISM {
-        let above = if var == "RUST_TEST_THREADS" { "1" } else { "7" };
+        let above = if var == "RUST_TEST_THREADS" {
+            "1"
+        } else {
+            normal_above.as_str()
+        };
         assert_eq!(field(&normal, var), above, "{var} in normal mode");
         assert_eq!(field(&low, var), "1", "{var} in low compute mode");
-        assert_eq!(field(&normal_unset, var), "unset", "{var} in normal mode");
+        assert_eq!(
+            field(&normal_unset, var),
+            normal_cap,
+            "{var} in normal mode"
+        );
         assert_eq!(
             field(&low_unset, var),
             "1",
             "unset {var} in low compute mode"
         );
     }
-    assert_eq!(field(&normal_unset, "MAKEFLAGS"), "unset");
+    assert_eq!(field(&normal_unset, "MAKEFLAGS"), format!("-j{cpus}"));
     assert_eq!(field(&low_unset, "MAKEFLAGS"), "-j1");
-    assert_eq!(field(&normal, "MAKEFLAGS"), "-k --no-print-directory");
+    assert_eq!(
+        field(&normal, "MAKEFLAGS"),
+        format!("-k --no-print-directory -j{cpus}")
+    );
     assert_eq!(field(&low, "MAKEFLAGS"), "-k --no-print-directory -j1");
     assert!(
         !e.logged("normal", "low compute mode"),
@@ -2849,9 +2863,10 @@ impl Env {
 /// right after. The job looks again only [`SLOW_POLL`] seconds after it
 /// first said it waits, so whoever looks first after the release is always
 /// the second measurement: the job must still register before it drains.
-/// Under a job budget, jobs and measurements go in arrival order instead:
-/// the job still goes first when the second measurement starts after the
-/// release, but a second measurement queued before the job goes before it.
+/// Normal mode always has an effective job budget (dynamic by default, or
+/// explicitly configured), so jobs and measurements go in arrival order:
+/// a waiting job still goes first when the second measurement starts after the
+/// release, while a second measurement queued before the job goes before it.
 #[test]
 fn a_waiting_job_goes_before_the_next_measurement() {
     for (late, budget) in [
@@ -2892,7 +2907,7 @@ fn a_waiting_job_goes_before_the_next_measurement() {
         e.wait_until("the job or the second measurement starts", || {
             e.started("j") || e.started("q")
         });
-        if budget.is_some() && !late {
+        if !late {
             assert!(
                 !e.started("j"),
                 "{case}: the job ran before the measurement queued before it: {}",
@@ -3606,9 +3621,25 @@ fn parallelism_follows_the_budget_share() {
     assert!(e.logged("share", &said), "{}", e.log("share"));
 }
 
+fn normal_default_budget(cpus: usize) -> u32 {
+    u32::try_from((cpus / 2).max(1)).unwrap_or(u32::MAX)
+}
+
+fn dynamic_parallelism(cpus: usize, slots: u32, active_slots: u64) -> usize {
+    let max_p = cpus.max(1);
+    let min_p = 2usize.min(max_p);
+    let denom = u128::from(active_slots.max(u64::from(slots)).max(1));
+    let share = (cpus as u128) * u128::from(slots) / denom;
+    usize::try_from(share)
+        .unwrap_or(usize::MAX)
+        .clamp(min_p, max_p)
+}
+
 #[test]
-fn limit_jobs_off_restores_unlimited() {
+fn limit_jobs_off_restores_dynamic_default() {
     let e = Env::new();
+    let cpus = cpu_count(&probe_values());
+    let default_budget = normal_default_budget(cpus);
     assert_eq!(e.limit(&["1"]), "1");
     assert!(e.state.join("budget").exists());
     let a = e.bg_job("a", 1);
@@ -3618,16 +3649,38 @@ fn limit_jobs_off_restores_unlimited() {
     assert_eq!(e.limit(&["off"]), "off");
     assert_eq!(e.limit(&[]), "off");
     assert!(!e.state.join("budget").exists(), "off left the budget file");
-    e.wait_until("the waiting job starts beside the first", || e.started("b"));
-    let json = e.status_json();
-    assert_eq!(json["budget"]["slots"], Value::Null, "{json:#}");
-    assert_eq!(json["budget"]["in_use"], 2, "{json:#}");
-    let status = e.status();
-    assert!(status.contains("budget: off\n"), "{status}");
-    assert!(!status.contains("slot(s)"), "{status}");
-    let probe = e.probe_job("free", true);
-    assert_eq!(field(&probe, "CARGO_BUILD_JOBS"), "unset");
-    assert!(!e.logged("free", "job budget"), "{}", e.log("free"));
+    if default_budget >= 2 {
+        e.wait_until("the waiting job starts beside the first", || e.started("b"));
+        let json = e.status_json();
+        assert_eq!(json["budget"]["slots"], default_budget, "{json:#}");
+        assert_eq!(json["budget"]["in_use"], 2, "{json:#}");
+        let status = e.status();
+        assert!(
+            status.contains(&format!(
+                "budget: 2 of {default_budget} job slot(s) in use (dynamic)\n"
+            )),
+            "{status}"
+        );
+        if default_budget >= 3 {
+            let probe = e.probe_job("free", true);
+            let want = dynamic_parallelism(cpus, 1, 3).to_string();
+            assert_eq!(field(&probe, "CARGO_BUILD_JOBS"), want);
+            assert!(e.logged("free", "dynamic budget:"), "{}", e.log("free"));
+            assert!(!e.logged("free", "job budget"), "{}", e.log("free"));
+        }
+    } else {
+        let json = e.status_json();
+        assert_eq!(json["budget"]["slots"], default_budget, "{json:#}");
+        let status = e.status();
+        assert!(
+            status.contains(&format!(
+                "budget: 1 of {default_budget} job slot(s) in use (dynamic)\n"
+            )),
+            "{status}"
+        );
+        assert_eq!(e.limit(&["2"]), "2");
+        e.wait_until("the waiting job starts beside the first", || e.started("b"));
+    }
 
     // Set under the running jobs: they keep running, and it says so.
     assert_eq!(e.limit(&["1"]), "1");
@@ -4021,4 +4074,216 @@ fn low_compute_caps_parallelism_at_one_even_for_two_slots() {
         "expected parallelism 1 in log: {}",
         e.log("wide")
     );
+}
+
+/// Normal mode's default dynamic parallelism scales down as more jobs run
+/// concurrently (1 job vs 2 jobs vs 4 jobs on machines with enough CPUs).
+#[test]
+fn normal_dynamic_parallelism_scales_with_concurrent_jobs() {
+    let cpus = cpu_count(&probe_values());
+    let default_budget = normal_default_budget(cpus);
+    if default_budget < 2 {
+        return;
+    }
+    let e = Env::new();
+
+    // 1 job alone gets full CPU width.
+    let p1 = e.probe_job("p1", true);
+    let want1 = dynamic_parallelism(cpus, 1, 1);
+    assert_eq!(field(&p1, "CARGO_BUILD_JOBS"), want1.to_string());
+    assert!(
+        e.logged(
+            "p1",
+            &format!(
+                "dynamic budget: 1 of {default_budget} slot(s), 1 active, parallelism {want1}"
+            )
+        ),
+        "{}",
+        e.log("p1")
+    );
+
+    // 2 jobs running concurrently split CPUs in half.
+    let a = e.bg_job("a", 1);
+    e.wait_until("job a runs", || e.started("a"));
+    let p2 = e.probe_job("p2", true);
+    let want2 = dynamic_parallelism(cpus, 1, 2);
+    assert_eq!(field(&p2, "CARGO_BUILD_JOBS"), want2.to_string());
+    assert!(
+        e.logged(
+            "p2",
+            &format!(
+                "dynamic budget: 1 of {default_budget} slot(s), 2 active, parallelism {want2}"
+            )
+        ),
+        "{}",
+        e.log("p2")
+    );
+    assert!(want2 < want1, "expected 2 jobs ({want2}) < 1 job ({want1})");
+
+    // 4 jobs running concurrently (when the machine has >= 8 CPUs).
+    if default_budget >= 4 {
+        let b = e.bg_job("b", 1);
+        let c = e.bg_job("c", 1);
+        e.wait_until("jobs b and c run", || e.started("b") && e.started("c"));
+        let p4 = e.probe_job("p4", true);
+        let want4 = dynamic_parallelism(cpus, 1, 4);
+        assert_eq!(field(&p4, "CARGO_BUILD_JOBS"), want4.to_string());
+        assert!(
+            e.logged(
+                "p4",
+                &format!(
+                    "dynamic budget: 1 of {default_budget} slot(s), 4 active, parallelism {want4}"
+                )
+            ),
+            "{}",
+            e.log("p4")
+        );
+        assert!(
+            want4 < want2,
+            "expected 4 jobs ({want4}) < 2 jobs ({want2})"
+        );
+        e.release("b");
+        e.release("c");
+        assert_eq!(e.wait(b), 0, "{}", e.log("b"));
+        assert_eq!(e.wait(c), 0, "{}", e.log("c"));
+    }
+
+    e.release("a");
+    assert_eq!(e.wait(a), 0, "{}", e.log("a"));
+}
+
+/// On Linux, normal mode's default dynamic CPU pinning narrows both jobs into
+/// disjoint CPU slices when a 2nd job starts, and widens the remaining job
+/// back to all its original CPUs when the 2nd job exits.
+#[cfg(target_os = "linux")]
+#[test]
+fn normal_dynamic_cpu_pinning_narrows_and_widens() {
+    let own = probe_values();
+    let all_cpus = cpu_set(field(&own, "cpus"));
+    let default_budget = normal_default_budget(all_cpus.len());
+    if default_budget < 2 {
+        return;
+    }
+    let e = Env::new();
+    let a = e.spawn(
+        "a",
+        e.gatr_helper(&["job", "--what", "a", "--"], "probes", "a"),
+    );
+    let a0 = e.probe("a.0.probe");
+    assert_eq!(
+        cpu_set(field(&a0, "cpus")),
+        all_cpus,
+        "solo job starts on all CPUs"
+    );
+
+    // Start 2nd job: it inherits its narrower slice immediately and rebalances job a.
+    let b = e.spawn(
+        "b",
+        e.gatr_helper(&["job", "--what", "b", "--"], "probes", "b"),
+    );
+    let b0 = e.probe("b.0.probe");
+    e.touch("a.1.ask");
+    let a1 = e.probe("a.1.probe");
+    let a_slice = cpu_set(field(&a1, "cpus"));
+    let b_slice = cpu_set(field(&b0, "cpus"));
+    let expected_len = all_cpus.len() / 2;
+    assert_eq!(a_slice.len(), expected_len, "a narrowed: {a_slice:?}");
+    assert_eq!(b_slice.len(), expected_len, "b narrowed: {b_slice:?}");
+    assert!(
+        a_slice.iter().all(|c| !b_slice.contains(c)),
+        "slices must be disjoint: a={a_slice:?}, b={b_slice:?}"
+    );
+
+    // Exit 2nd job: remaining job a widens back to all CPUs.
+    e.release("b");
+    assert_eq!(e.wait(b), 0, "{}", e.log("b"));
+    e.touch("a.2.ask");
+    let a2 = e.probe("a.2.probe");
+    assert_eq!(
+        cpu_set(field(&a2, "cpus")),
+        all_cpus,
+        "a widened back after b exited"
+    );
+
+    e.release("a");
+    assert_eq!(e.wait(a), 0, "{}", e.log("a"));
+}
+
+/// Normal mode's default dynamic budget caps concurrent jobs at `CPUs / 2`
+/// slots without needing an explicit `gatr limit jobs` setting.
+#[test]
+fn normal_default_budget_caps_concurrent_jobs() {
+    let e = Env::new();
+    let cpus = cpu_count(&probe_values());
+    let default_budget = normal_default_budget(cpus);
+    assert!(!e.state.join("budget").exists());
+
+    // Fill the entire default dynamic budget with one wide job.
+    let a = e.bg_job("a", default_budget);
+    e.wait_until("wide job fills default budget", || e.started("a"));
+
+    let json = e.status_json();
+    assert_eq!(json["budget"]["slots"], default_budget, "{json:#}");
+    assert_eq!(json["budget"]["in_use"], default_budget, "{json:#}");
+    assert_eq!(json["budget"]["over"], false, "{json:#}");
+    let status = e.status();
+    assert!(
+        status.contains(&format!(
+            "budget: {default_budget} of {default_budget} job slot(s) in use (dynamic)\n"
+        )),
+        "{status}"
+    );
+
+    // Another job must queue until the slots free.
+    let b = e.bg_job("b", 1);
+    e.wait_until("second job waits for default budget", || {
+        e.logged(
+            "b",
+            &format!("waiting: {default_budget} of {default_budget} job slot(s) in use"),
+        )
+    });
+    e.stays_false("second job started over default budget", || e.started("b"));
+
+    e.release("a");
+    assert_eq!(e.wait(a), 0, "{}", e.log("a"));
+    e.wait_until("second job starts once slots free", || e.started("b"));
+    e.release("b");
+    assert_eq!(e.wait(b), 0, "{}", e.log("b"));
+}
+
+/// `gatr perf` continues to stall new regular jobs and drain running ones in
+/// normal dynamic mode.
+#[test]
+fn perf_stalls_and_drains_jobs_in_normal_dynamic_mode() {
+    let e = Env::new();
+    assert!(!e.state.join("budget").exists());
+
+    let a = e.bg_job("a", 1);
+    e.wait_until("job a runs", || e.started("a"));
+
+    let p = e.bg_gate(&["perf", "--"], "p");
+    e.wait_until("perf drains job a", || {
+        e.logged("p", "waiting for 1 running job")
+    });
+    e.stays_false("perf started while job a runs", || e.started("p"));
+
+    // A new job started while perf is draining stalls behind it.
+    let b = e.bg_job("b", 1);
+    e.wait_until("job b stalls behind perf", || {
+        e.logged("b", "waiting: perf lock held")
+    });
+    e.stays_false("job b started while perf holds lock", || e.started("b"));
+
+    // Release job a -> perf runs while job b stays stalled.
+    e.release("a");
+    assert_eq!(e.wait(a), 0, "{}", e.log("a"));
+    e.wait_until("perf runs after drain", || e.started("p"));
+    e.stays_false("job b ran during perf", || e.started("b"));
+
+    // Release perf -> job b runs and finishes.
+    e.release("p");
+    assert_eq!(e.wait(p), 0, "{}", e.log("p"));
+    e.wait_until("job b runs after perf", || e.started("b"));
+    e.release("b");
+    assert_eq!(e.wait(b), 0, "{}", e.log("b"));
 }

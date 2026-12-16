@@ -32,10 +32,12 @@ Options stop at `--` or at the first word that is not an option, so
 `gatr job cargo test --release` passes `--release` to `cargo`. `--expires` and
 `--drain` take whole minutes. `gaming` is another name for `low-compute`.
 
-- **`job`** runs heavy work. Any number of jobs run at once, unless a job budget
-  is set or low compute mode is on (see below); a job waits while a measurement
-  holds the lock, and then runs. `--slots K` (1 by default) is the share of the
-  budget it holds.
+- **`job`** runs heavy work. By default in normal mode, up to `CPUs / 2` job
+  slots run at once (at least 1, reserving at least 2 threads per job) with
+  dynamic parallelism and CPU pinning as load changes; `gatr limit jobs N`
+  overrides the budget, and low compute mode caps it at 2 slots (see below). A
+  job waits while a measurement holds the lock, and then runs. `--slots K` (1 by
+  default) is the share of the budget it holds.
 - **`perf`** runs a measurement: it takes the lock (new jobs wait), waits for
   the running jobs to finish, runs the command alone, and releases the lock.
   `--drain` minutes (30 by default) bound its whole wait for jobs: the jobs
@@ -65,8 +67,10 @@ Options stop at `--` or at the first word that is not an option, so
   measurement removes what it finds ended.
 - **`mode`** prints `normal` or `low-compute`; `mode low-compute` (or `gaming`)
   and `mode normal` switch it (see below).
-- **`limit jobs`** prints the job budget (a number of slots, or `off`);
-  `limit jobs N` sets it and `limit jobs off` removes it (see below).
+- **`limit jobs`** prints the explicit job budget override (a number of slots,
+  or `off` when normal mode's dynamic default applies); `limit jobs N` sets an
+  explicit budget and `limit jobs off` returns to the dynamic default (see
+  below).
 
 On Windows `job` and `perf` find a command the way a shell does: a bare name is
 looked up in the directories of `PATH`, in order (not in gatr's own directory,
@@ -251,34 +255,49 @@ GPU use is not limited: low compute mode does nothing about GPU work.
 
 ## Job budget
 
-By default any number of jobs run at once, each at full width: several agents
-each running a workspace build or test suite oversubscribe the CPUs and the
-memory. `gatr limit jobs N` sets a budget of `N` job slots for the machine,
-shared by every job; `gatr limit jobs off` removes it. It is the file `budget`
-in the state directory. With no budget, nothing changes. A file holding anything
-but a positive count reads as a budget of 1 slot, with a warning (and `status`
-marks it damaged), so a damaged file never lifts the budget it held.
+By default in normal mode (when no explicit `gatr limit jobs N` is set), gatr
+enforces a **dynamic job budget** of `CPUs / 2` job slots (at least 1, reserving
+at least 2 logical CPUs per job), so several agents running builds or test
+suites share the machine without oversubscribing it. `gatr limit jobs N` sets an
+explicit fixed budget of `N` job slots (`budget` file in the state directory),
+and `gatr limit jobs off` removes the override and returns to normal mode's
+dynamic default. A budget file holding anything but a positive count reads as a
+budget of 1 slot, with a warning (and `status` marks it damaged), so a damaged
+file never lifts the budget it held.
 
 - **Each job holds `--slots K`** (1 by default), recorded in its entry. A job
-  starts only while the running jobs' slots plus its own fit in the budget.
-  Otherwise it takes a ticket in the queue and waits, in arrival order: a narrow
-  job that would fit does not start ahead of a wider one queued before it. A job
-  wider than the whole budget runs once no other job does, alone. A running job
-  whose entry cannot be read holds the whole budget, so a damaged entry never
-  lets more jobs in.
+  starts only while the running jobs' slots plus its own fit in the effective
+  budget. Otherwise it takes a ticket in the queue and waits, in arrival order:
+  a narrow job that would fit does not start ahead of a wider one queued before
+  it. A job wider than the whole budget runs once no other job does, alone. A
+  running job whose entry cannot be read holds the whole budget, so a damaged
+  entry never lets more jobs in.
 - **Admission is race-free.** Every job decides and registers holding the
   `budget.lock` mutex in the state directory, from its look at the budget to its
   entry being in place, and `limit jobs` changes the budget under the same
   mutex. So jobs started at the same instant are admitted one after another,
   each seeing the entries of those before it, and never hold more than the
   budget between them.
-- **Parallelism follows the budget.** A job of `K` slots under a budget of `N`
-  gets the build tools' parallelism variables (the ones low compute mode caps,
-  below) capped at its share of the CPUs: `CPUs × K / N`, rounded down, at least
-  1, counting the CPUs its `gatr` may run on (all logical CPUs on macOS). The
-  job's log line says so: `job budget: K of N slot(s), parallelism P`. In low
-  compute mode, low compute mode's cap of 1 per job applies, and the low compute
-  line's parallelism says so:
+- **Dynamic parallelism and CPU pinning (normal mode default):** when no
+  explicit `gatr limit jobs N` is set, each starting job's build-tool
+  parallelism variables (`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`,
+  `RAYON_NUM_THREADS`, `GOMAXPROCS`, `CMAKE_BUILD_PARALLEL_LEVEL`, and `-j` in
+  `MAKEFLAGS`) are capped at `CPUs × K / active_slots` (rounded down, clamped to
+  `[min(2, CPUs), CPUs]`), where `active_slots` is the total running slots
+  including this job — e.g. on a 32-thread machine, 1 job gets 32 threads, 2 get
+  16 each, 4 get 8 each, 8 get 4 each, and 16 get 2 each. Its log line says so:
+  `dynamic budget: K of N slot(s), A active, parallelism P`. On Linux and
+  Windows, running budgeted jobs are also partitioned into disjoint contiguous
+  CPU slices as jobs start and widened back as jobs exit (on Linux, threads that
+  chose their own custom affinity are never moved; macOS has no CPU affinity API
+  so only dynamic env parallelism applies).
+- **Fixed parallelism (`gatr limit jobs N`):** under an explicit budget of `N`,
+  a job of `K` slots gets the same build-tool parallelism variables capped at
+  its fixed share of the CPUs: `CPUs × K / N`, rounded down, at least 1,
+  counting the CPUs its `gatr` may run on (all logical CPUs on macOS). The job's
+  log line says so: `job budget: K of N slot(s), parallelism P`. In low compute
+  mode, low compute mode's cap of 1 per job applies, and the low compute line's
+  parallelism says so:
   `parallelism 1 (low compute mode's cap; the share of K of N job slot(s) is P)`.
 - **Setting or lowering the budget stops nothing:** it applies to the jobs that
   start from then on. While the running jobs hold more than the budget,
@@ -289,25 +308,27 @@ marks it damaged), so a damaged file never lifts the budget it held.
   `GATR_JOB_FD`, as Python's `subprocess` does with `close_fds`) registers, but
   holds no slots and waits for none, saying it is nested: its parent holds them,
   and waiting for them would wait for itself.
-- **Measurements:** jobs and measurements go in arrival order. A measurement
-  lets every job queued before it go first, whether or not it fits yet, and
-  waits (without the lock) while they get their slots; a job queued after it
-  waits for it. So every job queued during one hold starts before the next
-  measurement takes the lock, however many turns of the slots that takes, and
-  jobs that keep arriving cannot hold a measurement back. It then drains the
-  running jobs as usual. `--drain` bounds the whole of that, waiting for the
-  jobs queued before it included: behind a job that cannot get its slots in time
-  (a long build holds them), it gives up and exits 4, naming the queued jobs.
+- **Measurements:** `gatr perf` and `perf-acquire` still stall new regular jobs
+  and drain running ones before measuring. Because normal mode always has an
+  effective budget, jobs and measurements go in arrival order: a measurement
+  lets every job queued before it go first, fitting or not, and waits (without
+  the lock) while they get their slots; a job queued after it waits for it. So
+  every job queued during one hold starts before the next measurement takes the
+  lock, however many turns of the slots that takes, and jobs that keep arriving
+  cannot hold a measurement back. It then drains the running jobs as usual.
+  `--drain` bounds the whole of that, waiting for the jobs queued before it
+  included: behind a job that cannot get its slots in time (a long build holds
+  them), it gives up and exits 4, naming the queued jobs.
 
-`status` shows `budget: U of N job slot(s) in use` (or `budget: off`), noting
-`(low compute mode)` when low compute mode supplies the 2-slot cap or
-`(low compute mode; configured: C)` when it caps a higher configured budget,
-each job's slots under a budget, and a job waiting for slots as
-`waiting for job slots` or `waiting on` the job queued before it (or on the
-measurement holding the lock, while one does). A measurement under a budget
-waits on the measurement queued before it, else the one holding the lock, else
-the job queued just before it. `status --json` adds a `budget` object (`slots`,
-`in_use`, `over`, `damaged`), and each job's record its `slots`.
+`status` shows `budget: U of N job slot(s) in use`, noting `(dynamic)` when
+normal mode's default dynamic budget applies, `(low compute mode)` when low
+compute mode supplies the 2-slot cap, or `(low compute mode; configured: C)`
+when it caps a higher configured budget, each job's slots, and a job waiting for
+slots as `waiting for job slots` or `waiting on` the job queued before it (or on
+the measurement holding the lock, while one does). A measurement waits on the
+measurement queued before it, else the one holding the lock, else the job queued
+just before it. `status --json` adds a `budget` object (`slots`, `in_use`,
+`over`, `damaged`), and each job's record its `slots`.
 
 **Sizing `--slots`:** count a job by how much of the machine it uses at full
 width. A build or test suite that runs one process per CPU (`cargo build`,

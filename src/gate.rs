@@ -83,7 +83,7 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::budget::{Admission, Budgeted, Waiting, admit, jobs_first, read_budget_quietly};
+use crate::budget::{Admission, Admitted, Budgeted, Waiting, admit, jobs_first};
 use crate::exit;
 use crate::log::log;
 use crate::mode::{Mode, read_mode, read_mode_quietly};
@@ -786,13 +786,14 @@ impl WaitLog {
 /// one that lapsed, and while it does not fit the job budget (see
 /// `budget.rs`; unless `budgeted` says it is nested). Queued (see the module
 /// doc) from the first look that has to wait until it has registered.
-/// Returns its registration and the configured budget it was admitted under
-/// (`None`: no budget file, or nested).
+/// Returns its registration, the configured budget it was admitted under
+/// (`None`: no budget file, or nested), and the total active slots including
+/// this job (`0` when nested).
 pub fn enter_job(
     paths: &Paths,
     owner: &Owner,
     budgeted: Budgeted,
-) -> io::Result<(Job, Option<u32>)> {
+) -> io::Result<(Job, Option<u32>, u64)> {
     let gate = paths.open_gate()?;
     let mut waiting = WaitLog::default();
     let mut said_once = SaidOnce::default();
@@ -811,14 +812,18 @@ pub fn enter_job(
                 let (admitted, said) =
                     admit(paths, owner, budgeted, &mut ticket, &mut queued, watched);
                 match admitted {
-                    Ok(Admission::Admitted(job, budget)) => {
+                    Ok(Admission::Admitted(Admitted {
+                        job,
+                        configured,
+                        active_slots,
+                    })) => {
                         // Before `gate` is let go: a measurement that takes
                         // it next must not find the ticket of a job that has
                         // registered.
                         drop(ticket);
                         gate.unlock()?;
                         said_once.log(said);
-                        return Ok((*job, budget));
+                        return Ok((*job, configured, active_slots));
                     }
                     Ok(Admission::Waiting(why)) => {
                         gate.unlock()?;
@@ -846,7 +851,11 @@ pub fn enter_job(
             let (admitted, said) = admit(paths, owner, budgeted, &mut ticket, &mut queued, watched);
             said_once.log(said);
             let job = match admitted? {
-                Admission::Admitted(job, budget) => (*job, budget),
+                Admission::Admitted(Admitted {
+                    job,
+                    configured,
+                    active_slots,
+                }) => (*job, configured, active_slots),
                 Admission::Waiting(why) => {
                     waiting.budget(&why);
                     sleep();
@@ -1042,12 +1051,6 @@ impl Measurement {
             if let Some(ticket) = &mut ticket {
                 ticket.stamp();
             }
-            // Read before `gate` is taken, so that a damaged file's warning is
-            // never written holding it. A change of budget just after only
-            // changes whom this look lets go first.
-            let (budget, warning) = read_budget_quietly(paths);
-            said_once.log(warning);
-            let budgeted = budget.is_some();
             let watched = watcher.look(SystemTime::now(), Instant::now());
             if let Some(ahead) = ahead_of(&read_queue()?, &key, watched) {
                 clock.stop();
@@ -1059,12 +1062,13 @@ impl Measurement {
                         // is stored: until then no job takes this measurement
                         // for one holding. Rule 2 again, for a measurement
                         // whose record landed since the look above; then rule
-                        // 1.
+                        // 1 (normal mode always has an effective budget, so
+                        // arrival order holds across jobs and measurements).
                         let queue = read_queue().inspect_err(|_| {
                             state::unlock(&gate, &paths.gate);
                         })?;
                         let ahead = ahead_of(&queue, &key, watched);
-                        let jobs = jobs_first(&queue, &key, budgeted, watched);
+                        let jobs = jobs_first(&queue, &key, true, watched);
                         if ahead.is_none() && jobs.is_empty() {
                             break;
                         }

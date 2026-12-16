@@ -271,12 +271,39 @@ fn lift_low_compute(job: &OwnedHandle, affinity: usize) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Set `job`'s affinity limit to `affinity`, keeping any other limits it has.
+fn set_affinity(job: &OwnedHandle, affinity: usize) -> io::Result<()> {
+    let mut info = basic_limits(job)?;
+    info.LimitFlags |= JOB_OBJECT_LIMIT_AFFINITY;
+    info.Affinity = affinity;
+    set_basic_limits(job, &info)
+}
+
+/// Lift `JOB_OBJECT_LIMIT_AFFINITY` from `job`, if it has it, first restoring
+/// its processes to `affinity` while leaving any other limits untouched.
+fn lift_affinity(job: &OwnedHandle, affinity: usize) -> io::Result<bool> {
+    let mut info = basic_limits(job)?;
+    if info.LimitFlags & JOB_OBJECT_LIMIT_AFFINITY == 0 {
+        return Ok(false);
+    }
+    info.Affinity = affinity;
+    set_basic_limits(job, &info)?;
+    info.LimitFlags &= !JOB_OBJECT_LIMIT_AFFINITY;
+    info.Affinity = 0;
+    set_basic_limits(job, &info)?;
+    Ok(true)
+}
+
 /// What [`follow_mode`] should do to a job object.
 pub enum JobLimits {
     /// Low compute mode's limits, on the CPUs of this affinity mask.
     Low(usize),
     /// None of them, back on the CPUs of this affinity mask.
     Lifted(usize),
+    /// Normal-mode dynamic CPU affinity slice, without changing priority class.
+    Affinity(usize),
+    /// Lift normal-mode dynamic CPU affinity back to this affinity mask.
+    LiftAffinity(usize),
 }
 
 /// Change the limits of the running job object `name` to `limits`. `None` when
@@ -289,6 +316,8 @@ pub fn follow_mode(name: &str, limits: JobLimits) -> io::Result<Option<bool>> {
     match limits {
         JobLimits::Low(affinity) => limit_low_compute(&job, affinity).map(|()| Some(true)),
         JobLimits::Lifted(affinity) => lift_low_compute(&job, affinity).map(Some),
+        JobLimits::Affinity(affinity) => set_affinity(&job, affinity).map(|()| Some(true)),
+        JobLimits::LiftAffinity(affinity) => lift_affinity(&job, affinity).map(Some),
     }
 }
 

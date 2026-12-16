@@ -78,8 +78,11 @@ pub fn mode(want: Option<ModeArg>) -> Result<Status, Status> {
             }
             None => {}
         }
-    } else if jobs > 0 {
-        log!("{KEPT}");
+    } else {
+        limit::rebalance_normal(&paths);
+        if jobs > 0 {
+            log!("{KEPT}");
+        }
     }
     print(mode)
 }

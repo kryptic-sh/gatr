@@ -7,6 +7,7 @@ use crate::budget::{in_use, over, read_budget, write_budget};
 use crate::cli::{BudgetArg, LimitCommand};
 use crate::exit;
 use crate::gate::scan_jobs;
+use crate::limit;
 use crate::log::log;
 
 pub fn limit(limit: LimitCommand) -> Result<Status, Status> {
@@ -34,6 +35,7 @@ fn jobs(want: Option<BudgetArg>) -> Result<Status, Status> {
         Status::from(exit::USAGE)
     })?;
     if let Some(budget) = budget {
+        limit::widen_normal(&paths);
         match scan_jobs(&paths, false) {
             Ok(jobs) if over(&jobs, budget) => log!(
                 "the running jobs hold {} slot(s), more than the budget: \
@@ -43,6 +45,8 @@ fn jobs(want: Option<BudgetArg>) -> Result<Status, Status> {
             Ok(_) => {}
             Err(err) => log!("cannot read {}: {err}", paths.jobs.display()),
         }
+    } else {
+        limit::rebalance_normal(&paths);
     }
     print(budget)
 }

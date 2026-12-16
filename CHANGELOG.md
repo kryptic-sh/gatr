@@ -27,19 +27,20 @@ and this project adheres to
   measurement queued ahead of it) and since when. `status --json` adds a `queue`
   array with `id`, `kind`, `stalled`, `waiting_on`, `since` and `record`.
   Waiting jobs are not counted as running.
-- A job budget: `gatr limit jobs N` sets a machine-wide number of job slots (the
-  file `budget` in the state directory), `gatr limit jobs off` removes it, and
-  `gatr limit jobs` prints it. With no budget, nothing changes.
-  `gatr job --slots K` (1 by default) declares the slots a job holds, recorded
-  in its entry as `slots`. Under a budget a job starts only while the running
-  jobs' slots plus its own fit; otherwise it waits in the queue in arrival
-  order, so a narrow job never overtakes a wide one queued before it, and a job
-  wider than the whole budget runs alone once nothing else runs. Admission is
-  serialized by a new `budget.lock` mutex in the state directory, so jobs
-  started together never exceed the budget. A damaged budget file reads as 1
-  slot, with a warning. Setting or lowering the budget stops no running job.
-  Under a budget, jobs and measurements go in arrival order: a measurement lets
-  every job queued before it go first, fitting or not, so every job queued
+- A job budget: `gatr limit jobs N` sets an explicit machine-wide number of job
+  slots (the file `budget` in the state directory), `gatr limit jobs off`
+  removes the override (returning to normal mode's default dynamic budget, or
+  low compute mode's 2-slot cap; see Changed below), and `gatr limit jobs`
+  prints it. `gatr job --slots K` (1 by default) declares the slots a job holds,
+  recorded in its entry as `slots`. Under a budget a job starts only while the
+  running jobs' slots plus its own fit; otherwise it waits in the queue in
+  arrival order, so a narrow job never overtakes a wide one queued before it,
+  and a job wider than the whole budget runs alone once nothing else runs.
+  Admission is serialized by a new `budget.lock` mutex in the state directory,
+  so jobs started together never exceed the budget. A damaged budget file reads
+  as 1 slot, with a warning. Setting or lowering the budget stops no running
+  job. Under a budget, jobs and measurements go in arrival order: a measurement
+  lets every job queued before it go first, fitting or not, so every job queued
   during a hold starts before the next measurement takes the lock, and a job
   queued after it waits for it. A running job whose entry cannot be read holds
   the whole budget. A `gatr job` started from inside a running job it has left
@@ -67,6 +68,18 @@ and this project adheres to
 
 ### Changed
 
+- Normal mode now enforces a default dynamic job budget of `CPUs / 2` job slots
+  (at least 1, reserving at least 2 logical CPUs per job) when no explicit
+  `gatr limit jobs N` override is set. Starting jobs cap build-tool parallelism
+  variables dynamically at `CPUs × slots / active_slots` (clamped to
+  `[min(2, CPUs), CPUs]`) and, on Linux and Windows, running jobs are
+  dynamically partitioned into disjoint contiguous CPU slices as jobs start and
+  widened back as jobs exit (on Linux, threads that chose their own custom
+  affinity are left untouched; macOS keeps dynamic env parallelism only).
+  `gatr limit jobs N` still sets an explicit fixed budget, `gatr limit jobs off`
+  returns to the dynamic default, `gatr status` annotates the default budget as
+  `(dynamic)`, and `gatr perf` / `perf-acquire` continue to stall new regular
+  jobs and drain running ones in arrival order.
 - Low compute mode now limits concurrent jobs to an effective job budget of 2
   slots (`min(configured, 2)` when `gatr limit jobs N` is set, or 2 slots when
   unset) and caps each job's build-tool parallelism variables

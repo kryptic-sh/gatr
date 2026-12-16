@@ -1,16 +1,18 @@
 //! The job budget: how many job slots the running jobs may hold between them,
 //! and admitting a job into it.
 //!
-//! The budget is the file `budget` in the state directory, holding the number
-//! of slots on one line (`gatr limit jobs N`); no file is no budget, and jobs
-//! are admitted as they were before there was one. A job holds the slots it
-//! declares (`gatr job --slots K`, recorded in its entry); an entry without
-//! them holds one, and a live entry whose description cannot be read holds
-//! the whole budget, so that a damaged entry never lets more jobs in. Entries
-//! whose job ended hold none, and neither does work run inside a
-//! measurement, which registers no entry at all, nor a job started from
-//! inside another job it is no longer part of (see [`Budgeted`]): its parent
-//! holds the slots, and making it wait for them would wait for itself.
+//! The budget file `budget` in the state directory holds an explicit slot
+//! override on one line (`gatr limit jobs N`). Without a `budget` file, normal
+//! mode uses a dynamic default budget of `CPUs / 2` slots (at least 1,
+//! reserving at least [`NORMAL_MIN_CPUS_PER_JOB`] logical CPUs per job), and
+//! low compute mode caps the effective budget at [`LOW_COMPUTE_JOBS`] slots.
+//! A job holds the slots it declares (`gatr job --slots K`, recorded in its
+//! entry); an entry without them holds one, and a live entry whose description
+//! cannot be read holds the whole budget, so that a damaged entry never lets
+//! more jobs in. Entries whose job ended hold none, and neither does work run
+//! inside a measurement, which registers no entry at all, nor a job started
+//! from inside another job it is no longer part of (see [`Budgeted`]): its
+//! parent holds the slots, and making it wait for them would wait for itself.
 //!
 //! **Admission.** A job starts only while the slots of the running jobs plus
 //! its own fit in the budget, and no job queued before it still waits: jobs
@@ -58,6 +60,10 @@ use crate::mode::{LOW_COMPUTE_JOBS, Mode, read_mode_quietly};
 use crate::queue::{self, Key, Ticket, TicketView, WaiterKind, Watched, queued_jobs};
 use crate::state::{Owner, Paths, remove_if_exists, with_budget_mutex, write_atomic};
 
+/// Minimum logical CPUs reserved per job slot under normal mode's default
+/// dynamic budget.
+pub const NORMAL_MIN_CPUS_PER_JOB: usize = 2;
+
 /// The slots a job holds when it declares none: `gatr job` without
 /// `--slots`, or an entry written before there were budgets.
 pub const DEFAULT_SLOTS: u32 = 1;
@@ -66,10 +72,11 @@ pub const DEFAULT_SLOTS: u32 = 1;
 /// the budget it held.
 const DAMAGED_BUDGET: u32 = 1;
 
-/// The budget: `None` without a `budget` file (no budget), or when it is gone
-/// by the time it is read. A file holding anything but a positive count on one
-/// line, or one that cannot be read, reads as [`DAMAGED_BUDGET`] slots, with
-/// a warning.
+/// The explicit configured budget: `None` without a `budget` file (so normal
+/// mode's dynamic default or low compute mode's 2-slot cap applies), or when
+/// it is gone by the time it is read. A file holding anything but a positive
+/// count on one line, or one that cannot be read, reads as [`DAMAGED_BUDGET`]
+/// slots, with a warning.
 pub fn read_budget(paths: &Paths) -> Option<u32> {
     let (budget, warning) = read_budget_quietly(paths);
     if let Some(warning) = warning {
@@ -123,13 +130,19 @@ pub fn parse_count(s: &str) -> Option<u32> {
     s.parse().ok().filter(|&n| n >= 1)
 }
 
+/// The default job budget in normal mode on a machine with `cpus` logical
+/// CPUs: `cpus / NORMAL_MIN_CPUS_PER_JOB`, at least 1 (clamped to `u32::MAX`).
+pub fn normal_default_budget(cpus: usize) -> u32 {
+    u32::try_from((cpus / NORMAL_MIN_CPUS_PER_JOB).max(1)).unwrap_or(u32::MAX)
+}
+
 /// The effective job budget under `mode`: in low compute mode, at most
 /// [`LOW_COMPUTE_JOBS`] slots (whether or not a `budget` file is set); in
-/// normal mode, the configured budget as-is.
-pub fn effective(configured: Option<u32>, mode: Mode) -> Option<u32> {
+/// normal mode, the configured budget if set, else [`normal_default_budget`].
+pub fn effective(configured: Option<u32>, mode: Mode, cpus: usize) -> u32 {
     match mode {
-        Mode::Normal => configured,
-        Mode::LowCompute => Some(configured.map_or(LOW_COMPUTE_JOBS, |n| n.min(LOW_COMPUTE_JOBS))),
+        Mode::Normal => configured.unwrap_or_else(|| normal_default_budget(cpus)),
+        Mode::LowCompute => configured.map_or(LOW_COMPUTE_JOBS, |n| n.min(LOW_COMPUTE_JOBS)),
     }
 }
 
@@ -197,6 +210,20 @@ pub fn parallelism(cpus: usize, slots: u32, budget: u32) -> usize {
     usize::try_from(share).unwrap_or(usize::MAX).max(1)
 }
 
+/// The dynamic parallelism of a job holding `slots` in normal mode when no
+/// explicit budget is configured, with `active_slots` total running slots
+/// (including this job) on `cpus` logical CPUs:
+/// `cpus × slots / max(active_slots, slots, 1)` rounded down, clamped to
+/// `[min(NORMAL_MIN_CPUS_PER_JOB, max(cpus, 1)), max(cpus, 1)]`.
+pub fn dynamic_parallelism(cpus: usize, slots: u32, active_slots: u64) -> usize {
+    let max_p = cpus.max(1);
+    let min_p = NORMAL_MIN_CPUS_PER_JOB.min(max_p);
+    let denom = u128::from(active_slots.max(u64::from(slots)).max(1));
+    let share = (cpus as u128) * u128::from(slots) / denom;
+    let share = usize::try_from(share).unwrap_or(usize::MAX);
+    share.clamp(min_p, max_p)
+}
+
 /// Why a job waits for the budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Waiting {
@@ -211,13 +238,23 @@ pub enum Waiting {
     },
 }
 
+/// A job admitted into the budget.
+pub struct Admitted {
+    /// The job's registration. Boxed: a registration is large against the
+    /// reason to wait.
+    pub job: Box<Job>,
+    /// The configured budget read at admission (`None`: no budget file, or
+    /// not [`Budgeted`]). A low compute mode cap or normal-mode dynamic
+    /// default is not returned here.
+    pub configured: Option<u32>,
+    /// Total active slots including this job (`0` for [`Budgeted::Nested`]).
+    pub active_slots: u64,
+}
+
 /// What a job's look at the budget found.
 pub enum Admission {
-    /// Registered, under the configured budget it read (`None`: no budget
-    /// file, or not [`Budgeted`]). A low compute mode cap is not returned
-    /// here, so a switch to normal mode before the command starts does not
-    /// apply one. Boxed: a registration is large against the reason to wait.
-    Admitted(Box<Job>, Option<u32>),
+    /// Registered.
+    Admitted(Admitted),
     /// It waits.
     Waiting(Waiting),
 }
@@ -287,15 +324,18 @@ pub fn admit(
     let mut deferred = Deferred::default();
     let mut decide = |deferred: &mut Deferred| -> io::Result<Admission> {
         if budgeted == Budgeted::Nested {
-            return Ok(Admission::Admitted(deferred.register(paths, owner)?, None));
+            return Ok(Admission::Admitted(Admitted {
+                job: deferred.register(paths, owner)?,
+                configured: None,
+                active_slots: 0,
+            }));
         }
         let (configured, warning) = read_budget_quietly(paths);
         deferred.said.extend(warning);
         let (mode, warning) = read_mode_quietly(paths);
         deferred.said.extend(warning);
-        let Some(budget) = effective(configured, mode) else {
-            return Ok(Admission::Admitted(deferred.register(paths, owner)?, None));
-        };
+        let cpus = crate::limit::cpu_count(owner.cpus.as_deref());
+        let budget = effective(configured, mode, cpus);
         let (jobs, looks) = scan_jobs_quietly(paths, false)?;
         deferred.said.extend(looks);
         let (queue, looks) = queue::scan_queue_quietly(paths, false)?;
@@ -311,10 +351,11 @@ pub fn admit(
                 describe: ahead.describe(),
             },
             None if fits(in_use, slots, budget) => {
-                return Ok(Admission::Admitted(
-                    deferred.register(paths, owner)?,
+                return Ok(Admission::Admitted(Admitted {
+                    job: deferred.register(paths, owner)?,
                     configured,
-                ));
+                    active_slots: in_use.saturating_add(u64::from(slots)),
+                }));
             }
             None => Waiting::Slots {
                 in_use,
@@ -598,13 +639,55 @@ mod tests {
     }
 
     #[test]
+    fn normal_default_budget_scales_with_cpus() {
+        assert_eq!(normal_default_budget(0), 1);
+        assert_eq!(normal_default_budget(1), 1);
+        assert_eq!(normal_default_budget(2), 1);
+        assert_eq!(normal_default_budget(3), 1);
+        assert_eq!(normal_default_budget(4), 2);
+        assert_eq!(normal_default_budget(8), 4);
+        assert_eq!(normal_default_budget(16), 8);
+        assert_eq!(normal_default_budget(32), 16);
+        assert_eq!(normal_default_budget(usize::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn dynamic_parallelism_scales_with_active_slots() {
+        // 32-thread machine, 1-slot jobs: 1 -> 32, 2 -> 16, 4 -> 8, 8 -> 4, 16 -> 2.
+        assert_eq!(dynamic_parallelism(32, 1, 1), 32);
+        assert_eq!(dynamic_parallelism(32, 1, 2), 16);
+        assert_eq!(dynamic_parallelism(32, 1, 4), 8);
+        assert_eq!(dynamic_parallelism(32, 1, 8), 4);
+        assert_eq!(dynamic_parallelism(32, 1, 16), 2);
+        // Over-subscribed still floors at NORMAL_MIN_CPUS_PER_JOB.
+        assert_eq!(dynamic_parallelism(32, 1, 20), NORMAL_MIN_CPUS_PER_JOB);
+        // Multi-slot jobs get a proportional share.
+        assert_eq!(dynamic_parallelism(32, 2, 4), 16);
+        assert_eq!(dynamic_parallelism(32, 3, 2), 32, "active_slots < slots");
+        // Small / degenerate CPU counts.
+        assert_eq!(dynamic_parallelism(1, 1, 1), 1);
+        assert_eq!(dynamic_parallelism(1, 1, 4), 1);
+        assert_eq!(dynamic_parallelism(0, 1, 1), 1);
+        // Overflow safety.
+        assert_eq!(
+            dynamic_parallelism(usize::MAX, u32::MAX, u64::from(u32::MAX)),
+            usize::MAX
+        );
+        assert_eq!(
+            dynamic_parallelism(32, 1, u64::MAX),
+            NORMAL_MIN_CPUS_PER_JOB
+        );
+    }
+
+    #[test]
     fn effective_budget_caps_in_low_compute_mode() {
-        assert_eq!(effective(None, Mode::Normal), None);
-        assert_eq!(effective(Some(4), Mode::Normal), Some(4));
-        assert_eq!(effective(None, Mode::LowCompute), Some(LOW_COMPUTE_JOBS));
-        assert_eq!(effective(Some(4), Mode::LowCompute), Some(LOW_COMPUTE_JOBS));
-        assert_eq!(effective(Some(2), Mode::LowCompute), Some(2));
-        assert_eq!(effective(Some(1), Mode::LowCompute), Some(1));
+        assert_eq!(effective(None, Mode::Normal, 32), 16);
+        assert_eq!(effective(None, Mode::Normal, 2), 1);
+        assert_eq!(effective(Some(4), Mode::Normal, 32), 4);
+        assert_eq!(effective(None, Mode::LowCompute, 32), LOW_COMPUTE_JOBS);
+        assert_eq!(effective(Some(4), Mode::LowCompute, 32), LOW_COMPUTE_JOBS);
+        assert_eq!(effective(Some(2), Mode::LowCompute, 32), 2);
+        assert_eq!(effective(Some(1), Mode::LowCompute, 32), 1);
     }
 
     #[test]
@@ -625,10 +708,16 @@ mod tests {
             &mut false,
             None,
         );
-        let Admission::Admitted(job_a, cfg_a) = a.unwrap() else {
+        let Admission::Admitted(Admitted {
+            job: job_a,
+            configured: cfg_a,
+            active_slots: active_a,
+        }) = a.unwrap()
+        else {
             panic!("first job was not admitted");
         };
         assert_eq!(cfg_a, None, "no budget file: configured budget is None");
+        assert_eq!(active_a, 1);
 
         let (b, _) = admit(
             &paths,
@@ -638,10 +727,16 @@ mod tests {
             &mut false,
             None,
         );
-        let Admission::Admitted(job_b, cfg_b) = b.unwrap() else {
+        let Admission::Admitted(Admitted {
+            job: job_b,
+            configured: cfg_b,
+            active_slots: active_b,
+        }) = b.unwrap()
+        else {
             panic!("second job was not admitted");
         };
         assert_eq!(cfg_b, None);
+        assert_eq!(active_b, 2);
 
         let mut ticket = None;
         let mut queued = false;
@@ -674,10 +769,16 @@ mod tests {
             &mut false,
             None,
         );
-        let Admission::Admitted(job_d, cfg_d) = d.unwrap() else {
+        let Admission::Admitted(Admitted {
+            job: job_d,
+            configured: cfg_d,
+            active_slots: active_d,
+        }) = d.unwrap()
+        else {
             panic!("job d was not admitted");
         };
         assert_eq!(cfg_d, Some(4));
+        assert_eq!(active_d, 1);
 
         let (e, _) = admit(
             &paths,
@@ -687,10 +788,16 @@ mod tests {
             &mut false,
             None,
         );
-        let Admission::Admitted(job_e, cfg_e) = e.unwrap() else {
+        let Admission::Admitted(Admitted {
+            job: job_e,
+            configured: cfg_e,
+            active_slots: active_e,
+        }) = e.unwrap()
+        else {
             panic!("job e was not admitted");
         };
         assert_eq!(cfg_e, Some(4));
+        assert_eq!(active_e, 2);
 
         let mut ticket_f = None;
         let mut queued_f = false;
