@@ -13,6 +13,7 @@ use crate::log::log;
 use crate::state::{Paths, remove_if_exists, write_atomic};
 
 /// Logical CPUs every job shares while low compute mode is on.
+#[cfg(any(not(target_os = "macos"), test))]
 pub const LOW_COMPUTE_CPUS: usize = 2;
 
 /// Maximum job slots in use at once while low compute mode is on.

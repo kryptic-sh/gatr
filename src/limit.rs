@@ -24,6 +24,7 @@
 use std::ffi::OsString;
 use std::process::Command;
 
+#[cfg(any(not(target_os = "macos"), test))]
 use crate::budget::NORMAL_MIN_CPUS_PER_JOB;
 #[cfg(not(target_os = "macos"))]
 use crate::budget::read_budget_quietly;
@@ -51,6 +52,7 @@ pub fn highest(cpus: &[usize], n: usize) -> &[usize] {
 /// slice has length `(cpus.len() / count).max(NORMAL_MIN_CPUS_PER_JOB).min(cpus.len())`,
 /// taking non-overlapping chunks from the front and clamping to the tail slice
 /// if `index * len + len > cpus.len()`.
+#[cfg(any(not(target_os = "macos"), test))]
 pub fn partition_cpus(cpus: &[usize], index: usize, count: usize) -> &[usize] {
     if cpus.is_empty() || count <= 1 {
         return cpus;
