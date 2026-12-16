@@ -849,6 +849,7 @@ impl Drop for Env {
 #[test]
 fn jobs_run_together() {
     let e = Env::new();
+    assert_eq!(e.limit(&["2"]), "2");
     let a = e.bg_gate(&["job", "--what", "a", "--"], "a");
     let b = e.bg_gate(&["job", "--what", "b", "--"], "b");
     e.wait_until("both jobs are inside their command", || {
@@ -1092,6 +1093,7 @@ fn a_grandchild_that_closed_the_entry_does_not_keep_the_job() {
 #[test]
 fn liveness_is_the_lock_not_the_pid() {
     let e = Env::new();
+    assert_eq!(e.limit(&["2"]), "2");
     let j = e.bg_gate(&["job", "--what", "j", "--"], "j");
     let k = e.bg_gate(&["job", "--what", "k", "--"], "k");
     e.wait_until("both jobs are running", || e.started("j") && e.started("k"));
@@ -1247,6 +1249,7 @@ fn killed_perf_frees_its_lock_at_once() {
 #[test]
 fn perf_acquire_killed_mid_drain() {
     let e = Env::new();
+    assert_eq!(e.limit(&["2"]), "2");
     let j = e.bg_gate(&["job", "--"], "j");
     e.wait_until("the job is running", || e.started("j"));
     let mut cmd = e.gatr();
@@ -1267,6 +1270,7 @@ fn perf_acquire_killed_mid_drain() {
 #[test]
 fn drain_limit() {
     let e = Env::new();
+    assert_eq!(e.limit(&["2"]), "2");
     let j = e.bg_gate(&["job", "--what", "a watcher", "--"], "j");
     e.wait_until("the job is running", || e.started("j"));
     e.release("pr");
@@ -1413,6 +1417,7 @@ fn sigint_to_the_group_releases() {
 #[test]
 fn stopped_measurer_past_its_deadline_lets_jobs_through() {
     let e = Env::new();
+    assert_eq!(e.limit(&["2"]), "2");
 
     // Stopped while it drains.
     let j = e.bg_gate(&["job", "--"], "j");
@@ -2136,6 +2141,7 @@ fn times_are_utc_iso8601() {
 #[test]
 fn status_counts_stale() {
     let e = Env::new();
+    assert_eq!(e.limit(&["2"]), "2");
     let j = e.bg_gate(&["job", "--"], "j");
     let k = e.bg_gate(&["job", "--"], "k");
     e.wait_until("both jobs are running", || e.started("j") && e.started("k"));
