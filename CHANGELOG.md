@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-16
+
 ### Added
 
 - A fair queue between waiters, in a new `queue/` directory of the state
@@ -45,22 +47,21 @@ and this project adheres to
   queued after it waits for it. A running job whose entry cannot be read holds
   the whole budget. A `gatr job` started from inside a running job it has left
   (`GATR_JOB_FD` closed) registers holding no slots and waits for none, rather
-  than wait for the slot its parent holds. `--drain` bounds a measurement's
-  whole wait for jobs, the jobs queued before it included: one clock starts the
-  first time it waits for jobs and runs on through the drain, stopping only
-  while it waits on another measurement, and when it runs out the measurement
-  exits 4 naming the jobs still queued or running.
-- Under a job budget, a job's build-tool parallelism variables
-  (`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `RAYON_NUM_THREADS`, `GOMAXPROCS`,
-  `CMAKE_BUILD_PARALLEL_LEVEL`, and `-j` in `MAKEFLAGS`) are capped at its share
-  of the CPUs it may run on, `CPUs × K / N` (at least 1); in low compute mode,
-  low compute mode's cap of 1 per job applies.
-- `status` shows the effective job budget and the slots in use, noting when low
-  compute mode sets or caps the budget, and says when the running jobs hold more
-  than the budget; `status --json` adds a `budget` object with `slots`,
-  `in_use`, `over` and `damaged` (a budget file that reads as 1 slot because it
-  is damaged). A job waiting for slots is listed in the queue as waiting for job
-  slots, or on the job queued before it.
+  than wait for the slot its parent holds.
+- Under an explicit job budget (`gatr limit jobs N`), a job's build-tool
+  parallelism variables (`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`,
+  `RAYON_NUM_THREADS`, `GOMAXPROCS`, `CMAKE_BUILD_PARALLEL_LEVEL`, and `-j` in
+  `MAKEFLAGS`) are capped at its share of the CPUs it may run on, `CPUs × K / N`
+  (at least 1); under normal mode's default dynamic budget, they are capped
+  dynamically at `CPUs × K / active_slots` (clamped to `[min(2, CPUs), CPUs]`);
+  in low compute mode, low compute mode's cap of 1 per job applies.
+- `status` shows the effective job budget and the slots in use, noting when
+  normal mode uses the default `(dynamic)` budget or when low compute mode sets
+  or caps it, and says when the running jobs hold more than the budget;
+  `status --json` adds a `budget` object with `slots`, `in_use`, `over` and
+  `damaged` (a budget file that reads as 1 slot because it is damaged). A job
+  waiting for slots is listed in the queue as waiting for job slots, or on the
+  job queued before it.
 - Exit status 6 (`exit::QUEUED`): `perf-extend` refuses to move a hold's expiry
   later while jobs are queued behind it, naming them, and the hold keeps the
   expiry it had. Shortening it, and extending it with no job queued, work as
@@ -249,6 +250,7 @@ wrapper `agent-lock.ps1` with one native binary for Linux, macOS and Windows.
     keep niceness 19 (Unix), the background band (macOS) and the parallelism
     caps already in their environment until they end.
 
-[Unreleased]: https://github.com/kryptic-sh/gatr/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/kryptic-sh/gatr/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/kryptic-sh/gatr/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/kryptic-sh/gatr/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/kryptic-sh/gatr/releases/tag/v0.1.0
