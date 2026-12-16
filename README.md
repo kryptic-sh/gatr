@@ -1,18 +1,111 @@
 # gatr
 
-One machine-wide readers/writer lock between heavy agent work and performance
-measurements.
+Machine-wide resource gating and readers/writer locking for AI coding agents and
+performance measurements.
 
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-`gatr` (said "gator": it gates heavy work) lets any number of heavy jobs
-(builds, test suites, fuzzers, GPU work) share the machine, while a performance
-measurement takes the lock exclusively: new jobs wait, running ones drain, the
-measurement runs alone. Every agent harness running under one user's home
-(Claude Code, Codex, opencode, ...) shares the same lock. A low compute
-("gaming") mode caps agent work while the user needs the machine, and a job
-budget caps how much of it runs at once. Part of the
-[kryptic.sh](https://kryptic.sh) suite.
+`gatr` (pronounced "gator": it gates heavy work) coordinates heavy jobs —
+builds, test suites, fuzzers, and benchmarks — across every agent harness
+running under one user's home directory (Claude Code, Codex, opencode, Cursor,
+and plain shells). Instead of letting parallel agents fight over the same cores
+or corrupt benchmark numbers, `gatr` budgets CPU capacity dynamically, isolates
+performance measurements on a quiet machine, and lets you throttle background
+work with a single command. Part of the [kryptic.sh](https://kryptic.sh) suite.
+
+## Why gatr?
+
+- **Parallel agent work without thrashing:** Multiple coding agents running
+  builds and tests at the same time share the machine under a dynamic job budget
+  (`CPUs / 2` slots by default, reserving at least 2 threads per job) with
+  automatic parallelism caps and CPU pinning — instead of oversubscribing cores
+  or triggering OOMs.
+- **Clean performance measurements:** `gatr perf` takes an exclusive lock,
+  stalls new jobs, and drains running ones so benchmarks and profiles run on a
+  quiet machine.
+- **Gaming / low compute mode:** `gatr mode low-compute` (or `gatr mode gaming`)
+  gives the machine back to you — capping background work to at most 2 jobs, 1
+  thread each, pinned to 2 CPUs at lowest priority, and refusing `perf` runs —
+  without stopping or killing your agents.
+
+## Quick start
+
+See [Installation](#installation) to install `gatr`, then wrap heavy commands:
+
+```sh
+# Run a heavy build or test suite under the dynamic job budget
+gatr job --what "cargo test" -- cargo test
+
+# Take an exclusive lock to run a benchmark on a quiet machine
+gatr perf --what "bench A vs B" --expires 30 -- ./bench.sh
+
+# Give the machine back to yourself without stopping background agents
+gatr mode gaming
+
+# Return to full capacity when you're done
+gatr mode normal
+
+# Inspect the current mode, running jobs, budget, and queue
+gatr status
+gatr status --json
+
+# Override the dynamic job budget with a fixed slot cap (or restore the default)
+gatr limit jobs 4
+gatr limit jobs off
+```
+
+## Using `gatr` with AI agents & harnesses
+
+Because every harness running under the same user shares one lock directory, you
+can keep Claude Code, Codex, opencode, Cursor, and terminal sessions from
+stepping on each other by adding a short rule block to your global or project
+agent instructions (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`, or equivalent):
+
+```markdown
+## Heavy commands (`gatr`)
+
+- Wrap heavy commands (builds, test suites, workspace clippy/lints, fuzzers,
+  large downloads) in `gatr job --what "<short description>" -- <cmd>`.
+- Run lightweight commands (file reads/edits, `git`, formatters on a few files)
+  directly without `gatr`.
+- Run benchmarks and profiles under
+  `gatr perf --what "<short description>" -- <cmd>`, or bracket multi-command
+  runs with `gatr perf-acquire` / `gatr perf-release` and `GATR_PERF_ID=<id>`.
+- Check `gatr mode` before starting heavy work. When `low-compute` is on: do not
+  run GPU work, do not run `gatr perf`, and avoid heavy local full suites; never
+  switch `low-compute` mode off yourself.
+- Inspect active or queued work with `gatr status` (or `gatr status --json`)
+  rather than polling process names.
+```
+
+## Platform & privilege limitations
+
+`gatr` runs on Linux, macOS, and Windows, using each operating system's native
+locking and scheduling primitives. Two design boundaries are worth knowing up
+front:
+
+- **macOS (no hard CPU affinity):** XNU does not expose a hard CPU affinity mask
+  API (even as `root`), so `gatr` cannot pin jobs to specific CPU cores or
+  dynamically shrink and expand a running job's CPU mask on macOS. Instead,
+  macOS enforces job slot caps, startup parallelism environment caps
+  (`CARGO_BUILD_JOBS`, `MAKEFLAGS`, etc.), and in low compute mode sets
+  `niceness 19` plus `PRIO_DARWIN_BG` (routing work to efficiency cores on Apple
+  Silicon and throttling I/O).
+- **Unprivileged by design (Linux, macOS, Windows):** `gatr` intentionally runs
+  without `root` or Administrator privileges so non-interactive agent workflows
+  never hit `sudo` or UAC prompts and never leave root-owned build artifacts. On
+  Unix (Linux and macOS), an unprivileged process cannot lower its niceness back
+  from `19` when switching from `low-compute` back to `normal` mode, so already
+  running jobs remain at niceness `19` until they exit.
+
+| Capability                                | Linux                                                       | macOS                                                  | Windows                            |
+| :---------------------------------------- | :---------------------------------------------------------- | :----------------------------------------------------- | :--------------------------------- |
+| Job slot limits (dynamic & fixed)         | Yes                                                         | Yes                                                    | Yes                                |
+| Build-tool parallelism env caps           | Yes                                                         | Yes                                                    | Yes                                |
+| CPU pinning & dynamic rebalancing         | Yes (affinity masks)                                        | No (XNU has no affinity API)                           | Yes (job object affinity)          |
+| Priority & I/O throttling (`low-compute`) | `nice 19` + lowest best-effort I/O                          | `nice 19` + `PRIO_DARWIN_BG` (E-cores & throttled I/O) | Idle priority class                |
+| Restoring priority on `mode normal`       | CPU mask restored; `nice 19` & I/O priority stay until exit | `PRIO_DARWIN_BG` & `nice 19` stay until exit           | Priority class & CPU mask restored |
+| Runs unprivileged (no `sudo` / UAC)       | Yes                                                         | Yes                                                    | Yes                                |
 
 ## Usage
 
@@ -72,6 +165,8 @@ Options stop at `--` or at the first word that is not an option, so
   explicit budget and `limit jobs off` returns to the dynamic default (see
   below).
 
+### Command resolution on Windows
+
 On Windows `job` and `perf` find a command the way a shell does: a bare name is
 looked up in the directories of `PATH`, in order (not in gatr's own directory,
 `System32` or the working directory first), with each `PATHEXT` extension, so
@@ -83,6 +178,8 @@ under `%SystemRoot%` or in a `WindowsApps` directory), else the `bin\bash.exe`
 or `usr\bin\bash.exe` under the install root of the `git.exe` on `PATH`. WSL
 runs only when asked for with `wsl ...`. Without a Git Bash, a script exits 126
 and `bash` exits 127.
+
+### Locking, queuing, and process lifecycle
 
 Locks are the operating system's own file locks, which the kernel releases when
 their holder exits, however it exits: a killed measurement never holds anyone
@@ -140,12 +237,6 @@ while the job its `GATR_JOB_ID` names runs.
 Ctrl+C reaches both. While the command runs, gatr outlives SIGINT and SIGQUIT
 and passes SIGTERM and SIGHUP on to it (on Windows it outlives Ctrl+C and
 Ctrl+Break), then cleans up and exits with the command's status.
-
-The state lives in `GATR_DIR`, by default `~/.cache/gatr`
-(`$XDG_CACHE_HOME/gatr` when that is set, on Unix). `GATR_AGENT` and
-`GATR_SESSION` name the agent and session `status` shows, in place of the ones
-read from the harness. `GATR_POLL` sets the seconds between looks while waiting
-(1 by default).
 
 `status` prints what jobs and measurements recorded (`--what`, the command, the
 agent, session, repository and host) with control characters and Unicode
@@ -344,6 +435,30 @@ must cover everything its process tree runs, including any `gatr job` started
 inside it that has left it (closed `GATR_JOB_FD`): those run without slots of
 their own.
 
+## Environment variables
+
+| Variable       | Purpose                                                                                                                      |
+| :------------- | :--------------------------------------------------------------------------------------------------------------------------- |
+| `GATR_DIR`     | State directory path. Defaults to `~/.cache/gatr` (`$XDG_CACHE_HOME/gatr` when set, on Unix). Must be on a local filesystem. |
+| `GATR_AGENT`   | Overrides the agent name recorded in job/measurement entries and shown by `status`.                                          |
+| `GATR_SESSION` | Overrides the session identifier recorded in job/measurement entries and shown by `status`.                                  |
+| `GATR_POLL`    | Seconds between polls while waiting for a lock or job slot (default: `1`).                                                   |
+| `GATR_PERF_ID` | Set to the ID returned by `perf-acquire` so nested `gatr job` calls run directly under the measurement.                      |
+| `GATR_JOB_ID`  | Set automatically inside a running `gatr job` to identify the enclosing job (refuses nested `perf` / `perf-acquire`).        |
+| `GATR_JOB_FD`  | Set automatically on Unix to the inherited lock file descriptor number held by a running `gatr job`.                         |
+
+## Exit statuses
+
+| Status        | Meaning                                                                     |
+| ------------- | --------------------------------------------------------------------------- |
+| command's own | `job`, `perf`: the wrapped command's status (128+N for a signal on Unix)    |
+| 126, 127      | `job`, `perf`: the command could not be started (127: not found)            |
+| 2             | usage error, or a gatr failure                                              |
+| 3             | the measurement's lock lapsed before it was released, or `ID` holds no lock |
+| 4             | `perf`/`perf-acquire` gave up waiting for jobs; nothing measured            |
+| 5             | `perf`/`perf-acquire` refused or gave up: low compute mode is on            |
+| 6             | `perf-extend` refused to extend the lock: jobs are queued behind it         |
+
 ## Benchmarks
 
 Wall time per call, measured with
@@ -412,18 +527,6 @@ Windows and macOS have not been measured yet.
 | :------------------ | ------------------: | -----: | :------------- |
 | `agent-lock status` |          12.7 ± 0.4 |        |                |
 | `gatr status`       |           0.5 ± 0.1 | -96.1% | (25.5x faster) |
-
-## Exit statuses
-
-| Status        | Meaning                                                                     |
-| ------------- | --------------------------------------------------------------------------- |
-| command's own | `job`, `perf`: the wrapped command's status (128+N for a signal on Unix)    |
-| 126, 127      | `job`, `perf`: the command could not be started (127: not found)            |
-| 2             | usage error, or a gatr failure                                              |
-| 3             | the measurement's lock lapsed before it was released, or `ID` holds no lock |
-| 4             | `perf`/`perf-acquire` gave up waiting for jobs; nothing measured            |
-| 5             | `perf`/`perf-acquire` refused or gave up: low compute mode is on            |
-| 6             | `perf-extend` refused to extend the lock: jobs are queued behind it         |
 
 ## Installation
 
