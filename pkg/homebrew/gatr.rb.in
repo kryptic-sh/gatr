@@ -5,21 +5,17 @@
 class Gatr < Formula
   desc "Machine-wide readers/writer lock for heavy agent work and perf measurements"
   homepage "https://github.com/kryptic-sh/gatr"
+  url "https://github.com/kryptic-sh/gatr/releases/download/v{VERSION}/gatr-v{VERSION}-aarch64-apple-darwin.tar.gz"
   version "{VERSION}"
+  sha256 "{SHA256_AARCH64_DARWIN}"
   license "MIT"
 
   # Homebrew loads each formula for every OS and architecture when it taps
-  # the tap, and refuses the whole tap if one has no URL there, so the URLs
-  # stay outside `on_macos`; `depends_on :macos` keeps it macOS-only.
+  # the tap, and refuses the whole tap if one has no URL there, so the URL
+  # stays outside any OS or CPU branch; the `depends_on` lines keep it to
+  # Apple Silicon Macs.
+  depends_on arch: :arm64
   depends_on :macos
-
-  if Hardware::CPU.arm?
-    url "https://github.com/kryptic-sh/gatr/releases/download/v{VERSION}/gatr-v{VERSION}-aarch64-apple-darwin.tar.gz"
-    sha256 "{SHA256_AARCH64_DARWIN}"
-  else
-    url "https://github.com/kryptic-sh/gatr/releases/download/v{VERSION}/gatr-v{VERSION}-x86_64-apple-darwin.tar.gz"
-    sha256 "{SHA256_X86_64_DARWIN}"
-  end
 
   def install
     bin.install "gatr"

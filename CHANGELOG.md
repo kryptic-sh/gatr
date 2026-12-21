@@ -8,6 +8,13 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Removed
+
+- Intel macOS (`x86_64-apple-darwin`): no release archive is built for it any
+  more, and the Homebrew formula installs on Apple Silicon only
+  (`depends_on arch: :arm64`). macOS releases are Apple Silicon only from the
+  next release.
+
 ## [0.1.2] - 2026-12-16
 
 ### Added

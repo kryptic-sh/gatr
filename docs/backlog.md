@@ -400,15 +400,6 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
 
 ## Behaviour that surprised us
 
-- **The `x86_64-apple-darwin` build can be cancelled before it starts**, and it
-  recurs on push runs to `main`. Twice on 2026-12-07, attempt 1's "Build
-  x86_64-apple-darwin" job (`build` matrix, runner `macos-latest`) sat queued
-  for about 15 minutes with no runner and no steps, then was cancelled, which
-  turned `CI result` red: run 47783899053 (commit `88f12b0`) and run 47822013457
-  (commit `fd6f356`). Both times `gh run rerun <id> --failed` passed. Cause
-  unverified (GitHub's macOS runner capacity or its cap on concurrent macOS jobs
-  are guesses). The same can stall a tag's release run: rerun the failed jobs
-  there too, never re-tag.
 - **The AUR web page and RPC lag behind its git repository.** After `gatr-bin`'s
   first push the page and cgit showed it while the RPC `info` endpoint returned
   nothing; after the 0.1.1 push the git repository held `gatr-bin 0.1.1-1` while
