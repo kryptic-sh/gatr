@@ -1,11 +1,12 @@
 name: CI
 
 # fmt, clippy, tests and a smoke run on Linux, macOS and Windows, plus
-# dependency hygiene. Pushes to main also build the release binaries and
-# rehearse the release; a `v*` tag publishes it: the GitHub Release with its
-# notes and every archive and package, then crates.io and the Alpine package,
-# then the AUR, Homebrew and Scoop. The checks and release steps that have a
-# shared action in kryptic-sh/actions use it, pinned to an exact tag.
+# dependency hygiene. Every push to main and every manual run also builds the
+# release binaries and packages and rehearses the release (dry runs; a tag
+# push skips the rehearsal). A `v*` tag publishes it: the GitHub Release with
+# its notes and every archive and package, then crates.io and the Alpine
+# package, then the AUR, Homebrew and Scoop. The checks and release steps that
+# have a shared action in kryptic-sh/actions use it, pinned by commit.
 
 on:
   pull_request:
@@ -26,15 +27,22 @@ env:
   APK_URL: https://github.com/kryptic-sh/gatr
   APK_LICENSE: MIT
 
-# Only a pull request's superseded run is cancelled. Every push (each merge
-# to main among them) is its own group, so it runs to the end, the release
-# rehearsal included: a shared group cancels a queued run even without
-# cancel-in-progress.
+# A superseded run is cancelled only where that is safe. Each pull request has
+# one group and pushes to a branch share another, so a newer push cancels the
+# older queued or running one: superseded pushes held the org's shared runners
+# for hours. A newer push to main cancels the bump commit's run too, so push
+# nothing to main between a release's bump commit and its tag. A tag push is
+# the release and must finish, and a workflow_dispatch is started by hand, so
+# both keep their own group per ref and sha and are never cancelled.
 concurrency:
-  group:
-    ci-${{ github.workflow }}-${{ github.event.pull_request.number ||
-    format('{0}-{1}', github.ref, github.sha) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: >-
+    ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' &&
+    github.event.pull_request.number || (github.event_name == 'push' &&
+    github.ref_type == 'branch' && github.ref) || format('{0}-{1}',
+    github.ref, github.sha) }}
+  cancel-in-progress: >-
+    ${{ github.event_name == 'pull_request' || (github.event_name == 'push' &&
+    github.ref_type == 'branch') }}
 
 jobs:
   changes:
@@ -83,7 +91,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: kryptic-sh/actions/rust-setup@v0.6.3
+      - uses: kryptic-sh/actions/rust-setup@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           components: rustfmt
           cache: 'false'
@@ -116,7 +124,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: kryptic-sh/actions/machete@v0.6.3
+      - uses: kryptic-sh/actions/machete@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
 
   deny:
     name: cargo-deny
@@ -125,7 +133,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: kryptic-sh/actions/cargo-deny@v0.6.3
+      - uses: kryptic-sh/actions/cargo-deny@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
 
   audit:
     name: cargo-audit
@@ -136,7 +144,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Fails only on vulnerabilities; an unmaintained or yanked crate is a
       # warning here.
-      - uses: kryptic-sh/actions/cargo-audit@v0.6.3
+      - uses: kryptic-sh/actions/cargo-audit@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
 
   test:
     name: test ${{ matrix.os }}
@@ -295,7 +303,7 @@ jobs:
       # new module is covered without a change here, and not the integration
       # tests, which run the gatr binary. The record tests read and write
       # temporary files, so isolation is off.
-      - uses: kryptic-sh/actions/miri@v0.6.3
+      - uses: kryptic-sh/actions/miri@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           miriflags: -Zmiri-disable-isolation
           tests: '--locked --lib -- --skip sys::'
@@ -351,19 +359,20 @@ jobs:
             exit 1
           fi
       - if: startsWith(github.ref, 'refs/tags/v')
-        uses: kryptic-sh/actions/github-release@v0.6.3
+        uses: kryptic-sh/actions/github-release@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           dry-run: 'true'
 
-  # Builds the release binaries and packages on every push to main, so a
-  # packaging bug surfaces before a tag is cut; a pull request skips it. Each
-  # leg only uploads workflow artifacts: github-release attaches them all to
-  # the release in one step once every leg has passed, so every build leg's
-  # files go public together (the .apk follows from the alpine job). Every
-  # check job and the preflight gate it, because a red check must stop the
-  # release going public.
+  # Builds the release binaries and packages on every push to main, every tag
+  # and every manual run, so a packaging bug surfaces before a tag is cut; a
+  # pull request skips it. Each leg only uploads workflow artifacts, and only
+  # the github-release job, on a `v*` tag, publishes them: it attaches them
+  # all to the release in one step once every leg has passed, so every build
+  # leg's files go public together (the .apk follows from the alpine job).
+  # Every check job and the preflight gate it, because a red check must stop
+  # the release going public.
   build:
-    name: Build ${{ matrix.target }}
+    name: Build ${{ matrix.target }} (dry run; publishes on v* tags)
     needs:
       [
         preflight,
@@ -382,6 +391,8 @@ jobs:
       ]
     if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -594,6 +605,8 @@ jobs:
     needs: [build]
     if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -624,14 +637,18 @@ jobs:
           tar -xzf "$ARCHIVE"
           bash ../scripts/smoke.sh ./gatr
 
+  # Runs on every push to main, every tag and every manual run; it publishes
+  # nothing, the publish-crates job does that on a `v*` tag.
   package:
-    name: cargo package
+    name: cargo package (dry run; publishes on v* tags)
     needs: [changes]
     if: github.event_name != 'pull_request' && needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: kryptic-sh/actions/rust-setup@v0.6.3
+      - uses: kryptic-sh/actions/rust-setup@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
       - run: cargo package --locked
 
   # Creates the GitHub release in one step, once every build leg has passed:
@@ -662,7 +679,7 @@ jobs:
           pattern: gatr-*
           merge-multiple: true
           path: dist
-      - uses: kryptic-sh/actions/github-release@v0.6.3
+      - uses: kryptic-sh/actions/github-release@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           files: dist/*
 
@@ -698,14 +715,14 @@ jobs:
           persist-credentials: false
       # crates-publish needs cargo 1.90 or later, which the stable that
       # rust-setup installs is. No cache: the verify build is a one-off.
-      - uses: kryptic-sh/actions/rust-setup@v0.6.3
+      - uses: kryptic-sh/actions/rust-setup@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           # Empty, so the toolchain action does not add its own warnings
           # setting; the workflow-level `RUSTFLAGS` still applies, so
           # warnings still fail the publish build, as in the check jobs.
           build-warnings: ''
           cache: 'false'
-      - uses: kryptic-sh/actions/crates-publish@v0.6.3
+      - uses: kryptic-sh/actions/crates-publish@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           token: ${{ secrets.CARGO_REGISTRY_TOKEN }}
       # The action returns once the sparse index lists the version; this
@@ -754,7 +771,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: kryptic-sh/actions/aur-bin@v0.6.3
+      - uses: kryptic-sh/actions/aur-bin@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           ssh-key: ${{ secrets.AUR_SSH_KEY }}
           description: ${{ env.APK_DESCRIPTION }} (binary release)
@@ -781,7 +798,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: kryptic-sh/actions/brew-tap@v0.6.3
+      - uses: kryptic-sh/actions/brew-tap@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           ssh-key: ${{ secrets.BREW_SSH_KEY }}
           template: pkg/homebrew/gatr.rb.in
@@ -800,7 +817,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: kryptic-sh/actions/scoop-bucket@v0.6.3
+      - uses: kryptic-sh/actions/scoop-bucket@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           ssh-key: ${{ secrets.SCOOP_SSH_KEY }}
           description: ${{ env.APK_DESCRIPTION }}
@@ -823,7 +840,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: kryptic-sh/actions/alpine-apk@v0.6.3
+      - uses: kryptic-sh/actions/alpine-apk@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           description: ${{ env.APK_DESCRIPTION }}
           url: ${{ env.APK_URL }}
@@ -831,8 +848,9 @@ jobs:
           completions: 'true'
           man: 'true'
 
-  # Rehearses the release on every push to main. The changelog must hold
-  # the section for the current version. crates-publish packages the crate,
+  # Rehearses the release on every push to main and every manual run; a tag
+  # push skips it. The changelog must hold the section for the current version.
+  # crates-publish packages the crate,
   # runs `cargo publish --dry-run` unless it is already on crates.io, and
   # compares a published version with its upload by content: a crate changed
   # without a version bump only warns while every crate is published, and
@@ -843,8 +861,8 @@ jobs:
   # environment; a dry run only reads crates.io and the current release's
   # `.sha256` files.
   rehearse-release:
-    name: Rehearse the release
-    if: github.ref == 'refs/heads/main'
+    name: Rehearse the release (dry run; publishes on v* tags)
+    if: github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/v')
     needs: [fmt, clippy, test, deny]
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -856,7 +874,7 @@ jobs:
           persist-credentials: false
       # Same setting as publish-crates, so the rehearsal builds with the same
       # flags.
-      - uses: kryptic-sh/actions/rust-setup@v0.6.3
+      - uses: kryptic-sh/actions/rust-setup@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           build-warnings: ''
           cache: 'false'
@@ -866,11 +884,11 @@ jobs:
           crate=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="gatr") | .version')
           echo "tag=v$crate" >> "$GITHUB_OUTPUT"
           echo "version=$crate" >> "$GITHUB_OUTPUT"
-      - uses: kryptic-sh/actions/github-release@v0.6.3
+      - uses: kryptic-sh/actions/github-release@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           tag: ${{ steps.version.outputs.tag }}
           dry-run: 'true'
-      - uses: kryptic-sh/actions/crates-publish@v0.6.3
+      - uses: kryptic-sh/actions/crates-publish@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           dry-run: 'true'
       # A stand-in for the release's musl tarball: alpine-apk only installs
@@ -890,7 +908,7 @@ jobs:
           cp README.md LICENSE stub/
           tar -czf "gatr-$TAG-x86_64-unknown-linux-musl.tar.gz" -C stub .
       - if: ${{ !contains(steps.version.outputs.version, '-') }}
-        uses: kryptic-sh/actions/alpine-apk@v0.6.3
+        uses: kryptic-sh/actions/alpine-apk@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           dry-run: 'true'
           tarball:
@@ -932,7 +950,7 @@ jobs:
               ;;
           esac
       - if: steps.released.outputs.exists == 'true'
-        uses: kryptic-sh/actions/aur-bin@v0.6.3
+        uses: kryptic-sh/actions/aur-bin@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           dry-run: 'true'
           tag: ${{ steps.version.outputs.tag }}
@@ -942,13 +960,13 @@ jobs:
           man: 'true'
           files: pkg/aur/LICENSE pkg/aur/.gitignore
       - if: steps.released.outputs.exists == 'true'
-        uses: kryptic-sh/actions/brew-tap@v0.6.3
+        uses: kryptic-sh/actions/brew-tap@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           dry-run: 'true'
           tag: ${{ steps.version.outputs.tag }}
           template: pkg/homebrew/gatr.rb.in
       - if: steps.released.outputs.exists == 'true'
-        uses: kryptic-sh/actions/scoop-bucket@v0.6.3
+        uses: kryptic-sh/actions/scoop-bucket@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           dry-run: 'true'
           tag: ${{ steps.version.outputs.tag }}
@@ -993,7 +1011,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: kryptic-sh/actions/ci-verdict@v0.6.3
+      - uses: kryptic-sh/actions/ci-verdict@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           needs: ${{ toJSON(needs) }}
           allow-skipped: alpine aur-bin brew-tap scoop-bucket
@@ -1021,12 +1039,13 @@ jobs:
         package,
         build,
         smoke-cross,
+        rehearse-release,
       ]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: kryptic-sh/actions/ci-verdict@v0.6.3
+      - uses: kryptic-sh/actions/ci-verdict@70a74f0c11e1d292a9f60511fd4e47a1ee1da217 # v0.6.4
         with:
           needs: ${{ toJSON(needs) }}
           allow-skipped: '*'

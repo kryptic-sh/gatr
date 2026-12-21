@@ -143,7 +143,7 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
 - **A release moved onto the shared `kryptic-sh/actions` and has not run yet.**
   `.github/workflows/ci.yml` now releases through `github-release`,
   `crates-publish`, `alpine-apk`, `aur-bin`, `brew-tap` and `scoop-bucket`
-  (pinned `v0.6.0`), with `preflight`, `rehearse-release` and `ci-verdict`.
+  (pinned by commit), with `preflight`, `rehearse-release` and `ci-verdict`.
   Nothing but its static checks has run: the next tag is the proof, so read that
   run's jobs and the release's assets against v0.1.1's (the archives, packages
   and `.sha256` files, and `gatr-<tag>-completions-man.tar.gz`, now packaged by
