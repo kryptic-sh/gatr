@@ -1,7 +1,6 @@
 # gatr
 
-Machine-wide resource gating and readers/writer locking for AI coding agents and
-performance measurements.
+Machine-wide lock that keeps heavy agent work out of performance runs.
 
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 

@@ -1,5 +1,5 @@
-//! `gatr` — one machine-wide readers/writer lock between heavy agent work and
-//! performance measurements.
+//! `gatr` — machine-wide lock that keeps heavy agent work out of performance
+//! runs.
 
 #![deny(unsafe_code)]
 

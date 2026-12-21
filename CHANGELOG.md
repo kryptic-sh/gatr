@@ -8,6 +8,23 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- The package description is now "Machine-wide lock that keeps heavy agent work
+  out of performance runs" in `gatr --help`, on crates.io, Homebrew, Scoop,
+  Alpine and the `.deb` and `.rpm` packages, and that text followed by " (binary
+  release)" on the AUR, all read from `Cargo.toml`. The `.deb` package's long
+  description no longer repeats it and now only adds what heavy agent work means
+  and the low compute mode.
+- The AUR, Homebrew, Scoop and Alpine packages name
+  <https://www.kryptic.sh/projects/gatr/> as their homepage, in place of the
+  GitHub repository.
+- The AUR package's maintainer changed from
+  `kryptic.sh <hello at kryptic dot sh>` to `mxaddict <mxaddict@kryptic.sh>`,
+  and the AUR repository's `LICENSE` is now the 0BSD license that Arch puts AUR
+  package sources under, in place of a copy of gatr's MIT license; gatr itself
+  is still MIT.
+
 ### Removed
 
 - Intel macOS (`x86_64-apple-darwin`): no release archive is built for it any

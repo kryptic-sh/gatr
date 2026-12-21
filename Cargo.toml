@@ -4,7 +4,7 @@ version = "0.1.2"
 edition = "2024"
 # std::fs::File::lock and its siblings, stable since 1.89.
 rust-version = "1.89"
-description = "Machine-wide readers/writer lock between heavy agent work and performance measurements"
+description = "Machine-wide lock that keeps heavy agent work out of performance runs"
 license = "MIT"
 repository = "https://github.com/kryptic-sh/gatr"
 homepage = "https://www.kryptic.sh/projects/gatr/"
@@ -15,10 +15,19 @@ categories = ["command-line-utilities"]
 # code and tests never read them.
 exclude = ["/.github/", "/docs/", "/pkg/", "/scripts/"]
 
+# Package channel values Cargo has no field for, read by the kryptic-sh/actions
+# packaging actions (alpine-apk, aur-bin, brew-tap, scoop-bucket).
+[package.metadata.kryptic]
+completions = true # `gatr --completions bash|zsh|fish`
+man = true # `gatr --man`
+
+[package.metadata.kryptic.scoop]
+notes = "Enable PowerShell completions: add 'gatr --completions powershell | Out-String | Invoke-Expression' to your $PROFILE."
+
+# The maintainer and copyright are cargo-deb's defaults, from `authors`, and
+# the summary line is `description`: this is only what follows it.
 [package.metadata.deb]
-maintainer = "mxaddict <mxaddict@kryptic.sh>"
-copyright = "2026, mxaddict <mxaddict@kryptic.sh>"
-extended-description = "Machine-wide readers/writer lock between heavy agent work (builds, test suites, fuzzers, GPU work) and performance measurements, shared by every agent harness under one user's home, with a low compute mode that caps agent work while the user needs the machine."
+extended-description = "Heavy agent work means builds, test suites, fuzzers and GPU work. The lock is shared by every agent harness under one user's home, with a low compute mode that caps agent work while the user needs the machine."
 section = "utils"
 priority = "optional"
 assets = [

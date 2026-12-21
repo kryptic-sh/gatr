@@ -7,8 +7,8 @@ use std::io::{self, Write};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 
-/// One machine-wide readers/writer lock between heavy agent work and
-/// performance measurements.
+/// `gatr`'s command line. Its `--help` summary is the package `description` in
+/// `Cargo.toml` (`about` with no value), not this comment.
 #[derive(Debug, Parser)]
 #[command(name = "gatr", version, about, long_about = None)]
 pub struct Cli {
