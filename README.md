@@ -244,6 +244,8 @@ terminal or reorder the line; `status --json` keeps them, escaped.
 
 `gatr --completions SHELL` (bash, zsh, fish, powershell, elvish, nushell) and
 `gatr --man` write shell completions and the man page to stdout.
+`gatr --man-dir DIR` writes `gatr.1` and a man page for each subcommand into an
+existing directory.
 
 ### Network filesystems
 

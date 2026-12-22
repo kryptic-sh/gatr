@@ -3,6 +3,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
@@ -23,6 +24,10 @@ pub struct Cli {
     /// Emit the roff man page to stdout and exit.
     #[arg(long, exclusive = true)]
     pub man: bool,
+
+    /// Write the man pages of gatr and its subcommands into DIR and exit.
+    #[arg(long, value_name = "DIR", exclusive = true)]
+    pub man_dir: Option<PathBuf>,
 }
 
 /// Top-level subcommands.
@@ -206,20 +211,20 @@ fn parse_minutes(s: &str) -> Result<u32, String> {
 
 impl Cli {
     /// Reject combinations clap's `exclusive = true` does not catch on its own
-    /// (such as `--completions` or `--man` combined with a subcommand).
+    /// (`--completions`, `--man` or `--man-dir` combined with a subcommand).
     pub fn validate(&self) -> Result<(), clap::Error> {
         if self.command.is_some() {
-            if self.completions.is_some() {
-                return Err(Self::command().error(
-                    clap::error::ErrorKind::ArgumentConflict,
-                    "the argument '--completions <SHELL>' cannot be used with a subcommand",
-                ));
-            }
-            if self.man {
-                return Err(Self::command().error(
-                    clap::error::ErrorKind::ArgumentConflict,
-                    "the argument '--man' cannot be used with a subcommand",
-                ));
+            for (given, flag) in [
+                (self.completions.is_some(), "--completions <SHELL>"),
+                (self.man, "--man"),
+                (self.man_dir.is_some(), "--man-dir <DIR>"),
+            ] {
+                if given {
+                    return Err(Self::command().error(
+                        clap::error::ErrorKind::ArgumentConflict,
+                        format!("the argument '{flag}' cannot be used with a subcommand"),
+                    ));
+                }
             }
         }
         Ok(())
@@ -232,7 +237,19 @@ impl Cli {
 /// generated into memory first and only the copy to `out` can fail, as an
 /// error the caller reports.
 pub fn write_completions(shell: ShellArg, out: &mut impl Write) -> io::Result<()> {
-    let mut cmd = Cli::command();
+    let full = Cli::command();
+    // Only the root's hidden subcommands are filtered out, none further down.
+    let mut cmd = clap::Command::new("gatr")
+        .version(env!("CARGO_PKG_VERSION"))
+        .args(full.get_arguments().cloned())
+        .subcommands(
+            full.get_subcommands()
+                .filter(|sub| !sub.is_hide_set())
+                .cloned(),
+        );
+    if let Some(about) = full.get_about() {
+        cmd = cmd.about(about.clone());
+    }
     let mut buf = Vec::new();
     match shell {
         ShellArg::Bash => generate(Shell::Bash, &mut cmd, "gatr", &mut buf),
@@ -246,10 +263,18 @@ pub fn write_completions(shell: ShellArg, out: &mut impl Write) -> io::Result<()
     out.flush()
 }
 
-/// Write the generated roff man page (`gatr.1`) to `out`.
+/// Write the roff man page `gatr.1`, as [`write_man_dir`] writes it, to `out`.
 pub fn write_man(out: &mut impl Write) -> io::Result<()> {
-    clap_mangen::Man::new(Cli::command()).render(out)?;
+    // No `help` subcommand, as in `generate_to`: it has no page to point at.
+    clap_mangen::Man::new(Cli::command().disable_help_subcommand(true)).render(out)?;
     out.flush()
+}
+
+/// Write the man page of `gatr` and of each of its visible subcommands, nested
+/// ones included, into `dir`, which must exist: `gatr.1`, `gatr-job.1`,
+/// `gatr-limit-jobs.1` and so on.
+pub fn write_man_dir(dir: &Path) -> io::Result<()> {
+    clap_mangen::generate_to(Cli::command(), dir)
 }
 
 #[cfg(test)]
@@ -504,7 +529,15 @@ mod tests {
         ] {
             let mut buf = Vec::new();
             write_completions(shell, &mut buf).unwrap();
-            assert!(!buf.is_empty(), "empty completion output for {shell:?}");
+            let text = String::from_utf8(buf).unwrap();
+            assert!(
+                text.contains("perf-release"),
+                "{shell:?} lost a subcommand:\n{text}"
+            );
+            assert!(
+                !text.contains(HOLD_SUBCOMMAND),
+                "{shell:?} offers a hidden subcommand:\n{text}"
+            );
         }
 
         let mut man_buf = Vec::new();
@@ -552,5 +585,12 @@ mod tests {
 
         let man_with_subcmd = Cli::try_parse_from(["gatr", "--man", "status"]).unwrap();
         assert!(man_with_subcmd.validate().is_err());
+
+        assert!(Cli::try_parse_from(["gatr", "--man-dir", "d", "--man"]).is_err());
+        assert!(Cli::try_parse_from(["gatr", "--man-dir", "d", "--completions", "bash"]).is_err());
+
+        let man_dir_with_subcmd =
+            Cli::try_parse_from(["gatr", "--man-dir", "d", "status"]).unwrap();
+        assert!(man_dir_with_subcmd.validate().is_err());
     }
 }

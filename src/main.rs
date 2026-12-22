@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser};
-use gatr::cli::{Cli, write_completions, write_man};
+use gatr::cli::{Cli, write_completions, write_man, write_man_dir};
 use gatr::exit;
 
 fn main() -> ExitCode {
@@ -26,6 +26,18 @@ fn main() -> ExitCode {
         let mut stdout = io::stdout().lock();
         if let Err(err) = write_man(&mut stdout) {
             let _ = writeln!(io::stderr(), "gatr: failed to write man page: {err}");
+            return ExitCode::from(exit::USAGE);
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if let Some(dir) = &cli.man_dir {
+        if let Err(err) = write_man_dir(dir) {
+            let _ = writeln!(
+                io::stderr(),
+                "gatr: failed to write man pages to {}: {err}",
+                dir.display()
+            );
             return ExitCode::from(exit::USAGE);
         }
         return ExitCode::SUCCESS;

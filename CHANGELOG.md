@@ -8,8 +8,16 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `gatr --man-dir <DIR>` writes `gatr.1` and a man page for each subcommand
+  (`gatr-job.1`, `gatr-limit-jobs.1` and the rest) into an existing directory.
+
 ### Changed
 
+- The `.deb`, `.rpm`, AUR, Alpine and Homebrew packages install a man page for
+  each subcommand beside `gatr.1`, and the completions and man page tarball
+  carries them all.
 - The package description is now "Machine-wide lock that keeps heavy agent work
   out of performance runs" in `gatr --help`, on crates.io, Homebrew, Scoop,
   Alpine and the `.deb` and `.rpm` packages, and that text followed by " (binary
@@ -31,6 +39,11 @@ and this project adheres to
   more, and the Homebrew formula installs on Apple Silicon only
   (`depends_on arch: :arm64`). macOS releases are Apple Silicon only from the
   next release.
+
+### Fixed
+
+- `gatr --man` no longer lists a `gatr-help(1)` page, which does not exist.
+- Shell completions no longer offer the internal `__hold` subcommand.
 
 ## [0.1.2] - 2026-12-16
 

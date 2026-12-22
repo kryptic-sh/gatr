@@ -154,13 +154,14 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
   and `MIRIFLAGS`, but whether the action's toolchain step leaves that empty
   value alone was not checked), the generated APKBUILD in place of
   `pkg/alpine/APKBUILD.in` (compared by reading `alpine-apk`'s
-  `render_generated` against the template: the same files at the same paths; the
-  `.apk` itself was not built), and the `rehearse-release` job. The `msrv`,
-  `asan` and `build` jobs keep their own `setup-rust-toolchain` steps: the first
-  two need a toolchain other than the repo's own (the manifest's `rust-version`,
-  nightly with a sanitizer), and `build` was left alone when the check jobs
-  moved to `rust-checks`. `changes` still picks two job groups (`rust`, `deps`)
-  in `scripts/ci-changes.sh`, so there is no per-job list for `ci-result` to be
+  `render_generated` against the template: the same files at the same paths,
+  until `man = "dir"` added a man page per subcommand; the `.apk` itself was not
+  built), and the `rehearse-release` job. The `msrv`, `asan` and `build` jobs
+  keep their own `setup-rust-toolchain` steps: the first two need a toolchain
+  other than the repo's own (the manifest's `rust-version`, nightly with a
+  sanitizer), and `build` was left alone when the check jobs moved to
+  `rust-checks`. `changes` still picks two job groups (`rust`, `deps`) in
+  `scripts/ci-changes.sh`, so there is no per-job list for `ci-result` to be
   checked against, as tmxr's `ci-scope.py` has; a job added with the wrong group
   name would read as skipped. Left as it is until the groups need splitting.
 - **The release environment and its secrets.** The `release` environment should
@@ -209,6 +210,14 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
   npm's sh shim `npm` win over `npm.cmd`; a fix would try it last, after every
   `PATHEXT` candidate in every PATH directory, and only for a file starting with
   `#!`.
+
+- **A skipped check can pass `ci-result`.** The check jobs are gated on
+  `== 'true'` of the `changes` outputs and `ci-result` has `allow-skipped: '*'`,
+  so a pull request that misspells both keys in `scripts/ci-changes.sh` would
+  skip every check with a green verdict. A push or tag takes its values from the
+  `changes` job instead, not the script; a tag's verdict would fail on the
+  skips. Possible fix: `ci-result` fails when an output is neither `true` nor
+  `false`, as dsplr's `ci` job does.
 
 ## Coverage notes
 

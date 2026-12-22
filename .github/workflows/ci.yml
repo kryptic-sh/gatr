@@ -64,7 +64,7 @@ jobs:
           {
             echo "### Job groups for this $GITHUB_EVENT_NAME run"
             echo
-            echo '- `rust` (linux, windows, macos, msrv, asan, miri, package):' \
+            echo '- `rust` (linux, windows, macos, msrv, asan, miri):' \
               "$(sed -n 's/^rust=//p' "$RUNNER_TEMP/selected")"
             echo '- `deps` (cargo-deny and cargo-audit in linux):' \
               "$(sed -n 's/^deps=//p' "$RUNNER_TEMP/selected")"
@@ -95,8 +95,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The leak guard looks for files newer than this under the real state
+      # directory. It is made before the first test run, not in the guard, so
+      # that a write by the run in `rust-checks` counts too.
+      - &leak-marker
+        name: Mark the start for the leak guard
+        shell: bash
+        run: touch "$RUNNER_TEMP/leak-marker"
       - id: checks
-        uses: kryptic-sh/actions/rust-checks@65098181195a7b93a1ff7e4c8ce8c8332a4591e5 # v0.8.1
+        uses: kryptic-sh/actions/rust-checks@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
           all-features: 'true'
           extra-clippy-args: --all-features
@@ -104,11 +111,11 @@ jobs:
           cache-on-failure: 'false'
           fmt: 'true'
           machete: 'true'
-          deny: ${{ needs.changes.outputs.deps }}
-          audit: ${{ needs.changes.outputs.deps }}
+          deny: ${{ needs.changes.outputs.deps != 'false' }}
+          audit: ${{ needs.changes.outputs.deps != 'false' }}
       # The binary is the one `rust-checks` built.
       - &smoke
-        name: Completions, man page, and a job and measurement round trip
+        name: Completions, man pages, and a job and measurement round trip
         if: ${{ !cancelled() && steps.checks.outputs.setup-ok == 'true' }}
         shell: bash
         run: bash scripts/smoke.sh target/debug/gatr
@@ -125,7 +132,6 @@ jobs:
         run: |
           set -euo pipefail
           sentinel=$(mktemp -d)
-          marker=$(mktemp)
           if command -v cygpath >/dev/null; then sentinel=$(cygpath -m "$sentinel"); fi
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
           real_states="$HOME/.cache/gatr${XDG_CACHE_HOME:+ $XDG_CACHE_HOME/gatr}"
@@ -139,7 +145,7 @@ jobs:
           leaked="$(find "$sentinel" -mindepth 1 -maxdepth 1 ! -name AppData)"
           for d in $real_states; do
             if [ -e "$d" ]; then
-              hit="$(find "$d" -newer "$marker")"
+              hit="$(find "$d" -newer "$RUNNER_TEMP/leak-marker")"
               if [ -n "$hit" ]; then
                 leaked="${leaked:+$leaked$nl}$hit"
               fi
@@ -162,8 +168,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *leak-marker
       - id: checks
-        uses: kryptic-sh/actions/rust-checks@65098181195a7b93a1ff7e4c8ce8c8332a4591e5 # v0.8.1
+        uses: kryptic-sh/actions/rust-checks@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
           all-features: 'true'
           extra-clippy-args: --all-features
@@ -199,8 +206,9 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *leak-marker
       - id: checks
-        uses: kryptic-sh/actions/rust-checks@65098181195a7b93a1ff7e4c8ce8c8332a4591e5 # v0.8.1
+        uses: kryptic-sh/actions/rust-checks@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
           all-features: 'true'
           extra-clippy-args: --all-features
@@ -268,7 +276,7 @@ jobs:
       # new module is covered without a change here, and not the integration
       # tests, which run the gatr binary. The record tests read and write
       # temporary files, so isolation is off.
-      - uses: kryptic-sh/actions/miri@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
+      - uses: kryptic-sh/actions/miri@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
           miriflags: -Zmiri-disable-isolation
           tests: '--locked --lib -- --skip sys::'
@@ -302,7 +310,7 @@ jobs:
             exit 1
           fi
       - if: startsWith(github.ref, 'refs/tags/v')
-        uses: kryptic-sh/actions/github-release@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
+        uses: kryptic-sh/actions/github-release@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
           dry-run: 'true'
 
@@ -457,7 +465,7 @@ jobs:
           Compress-Archive -Path dist/* -DestinationPath $archive
           $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
           [IO.File]::WriteAllText("$PWD\$archive.sha256", "$hash  $archive`n")
-      - name: Package completions + man page
+      - name: Package completions + man pages
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         shell: bash
         run: |
@@ -467,18 +475,18 @@ jobs:
           for shell in bash zsh fish powershell elvish nushell; do
             "$BIN" --completions "$shell" > "pkgall/completions/gatr.$shell"
           done
-          "$BIN" --man > pkgall/gatr.1
+          "$BIN" --man-dir pkgall
           # Matches the `gatr-*.tar.gz` upload glob on this leg, so it ships
           # as a release asset beside the binary archive.
           tar -C pkgall -czf "gatr-${TAG}-completions-man.tar.gz" .
-      - name: Generate completions + man page for packaging
+      - name: Generate completions + man pages for packaging
         if: matrix.deb == 'true' || matrix.rpm == 'true'
         run: |
-          mkdir -p pkgext/completions
+          mkdir -p pkgext/completions pkgext/man
           for shell in bash zsh fish; do
             cargo run --locked -q -- --completions "$shell" > "pkgext/completions/gatr.$shell"
           done
-          cargo run --locked -q -- --man > pkgext/gatr.1
+          cargo run --locked -q -- --man-dir pkgext/man
       - name: Install cargo-deb
         if: matrix.deb == 'true'
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
@@ -492,6 +500,16 @@ jobs:
           DEB_FILE=${debs[0]}
           cp "$DEB_FILE" .
           sha256sum "$(basename "$DEB_FILE")" > "$(basename "$DEB_FILE").sha256"
+          # Every generated page (which cargo-deb gzips) and completion file
+          # must be in the package; `failglob` fails the step if there are none.
+          shopt -s failglob
+          dpkg-deb --contents "$DEB_FILE" > deb-contents.txt
+          for page in pkgext/man/*.1; do
+            grep "usr/share/man/man1/${page##*/}.gz\$" deb-contents.txt
+          done
+          for path in bash-completion/completions/gatr zsh/vendor-completions/_gatr fish/vendor_completions.d/gatr.fish; do
+            grep "usr/share/$path\$" deb-contents.txt
+          done
       - name: Install cargo-generate-rpm
         if: matrix.rpm == 'true'
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
@@ -505,6 +523,14 @@ jobs:
           RPM_FILE=${rpms[0]}
           cp "$RPM_FILE" .
           sha256sum "$(basename "$RPM_FILE")" > "$(basename "$RPM_FILE").sha256"
+          shopt -s failglob
+          rpm -qlp "$RPM_FILE" > rpm-contents.txt
+          for page in pkgext/man/*.1; do
+            grep "/usr/share/man/man1/${page##*/}\$" rpm-contents.txt
+          done
+          for path in bash-completion/completions/gatr zsh/site-functions/_gatr fish/vendor_completions.d/gatr.fish; do
+            grep "/usr/share/$path\$" rpm-contents.txt
+          done
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: gatr-${{ matrix.target }}
@@ -564,7 +590,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: kryptic-sh/actions/rust-setup@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
+      - uses: kryptic-sh/actions/rust-setup@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
       - run: cargo package --locked
 
   # Creates the GitHub release in one step, once every build leg has passed:
@@ -595,7 +621,7 @@ jobs:
           pattern: gatr-*
           merge-multiple: true
           path: dist
-      - uses: kryptic-sh/actions/github-release@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
+      - uses: kryptic-sh/actions/github-release@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
           files: dist/*
 
@@ -626,14 +652,14 @@ jobs:
           persist-credentials: false
       # crates-publish needs cargo 1.90 or later, which the stable that
       # rust-setup installs is. No cache: the verify build is a one-off.
-      - uses: kryptic-sh/actions/rust-setup@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
+      - uses: kryptic-sh/actions/rust-setup@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
           # Empty, so the toolchain action does not add its own warnings
           # setting; the workflow-level `RUSTFLAGS` still applies, so
           # warnings still fail the publish build, as in the check jobs.
           build-warnings: ''
           cache: 'false'
-      - uses: kryptic-sh/actions/crates-publish@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
+      - uses: kryptic-sh/actions/crates-publish@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
           token: ${{ secrets.CARGO_REGISTRY_TOKEN }}
       # The action returns once the sparse index lists the version; this
@@ -683,7 +709,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: kryptic-sh/actions/aur-bin@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
+      - uses: kryptic-sh/actions/aur-bin@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
           ssh-key: ${{ secrets.AUR_SSH_KEY }}
           files: pkg/aur/.gitignore
@@ -706,7 +732,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: kryptic-sh/actions/brew-tap@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
+      - uses: kryptic-sh/actions/brew-tap@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
           ssh-key: ${{ secrets.BREW_SSH_KEY }}
           template: pkg/homebrew/gatr.rb.in
@@ -729,7 +755,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: kryptic-sh/actions/scoop-bucket@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
+      - uses: kryptic-sh/actions/scoop-bucket@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
           ssh-key: ${{ secrets.SCOOP_SSH_KEY }}
           targets: x86_64-pc-windows-msvc aarch64-pc-windows-msvc
@@ -751,7 +777,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: kryptic-sh/actions/alpine-apk@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
+      - uses: kryptic-sh/actions/alpine-apk@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
 
   # Rehearses the release on every push to main and every manual run; a tag
   # push skips it. The changelog must hold the section for the current version.
@@ -779,7 +805,7 @@ jobs:
           persist-credentials: false
       # Same setting as publish-crates, so the rehearsal builds with the same
       # flags.
-      - uses: kryptic-sh/actions/rust-setup@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
+      - uses: kryptic-sh/actions/rust-setup@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
           build-warnings: ''
           cache: 'false'
@@ -789,18 +815,19 @@ jobs:
           crate=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="gatr") | .version')
           echo "tag=v$crate" >> "$GITHUB_OUTPUT"
           echo "version=$crate" >> "$GITHUB_OUTPUT"
-      - uses: kryptic-sh/actions/github-release@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
+      - uses: kryptic-sh/actions/github-release@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
           tag: ${{ steps.version.outputs.tag }}
           dry-run: 'true'
-      - uses: kryptic-sh/actions/crates-publish@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
+      - uses: kryptic-sh/actions/crates-publish@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
           dry-run: 'true'
       # A stand-in for the release's musl tarball: alpine-apk only installs
       # the files, so a shell script serves as the binary. The packaging runs
-      # it for the completions and the man page, so it answers both. A
-      # package version cannot hold a hyphen, so the real job skips
-      # prerelease tags and so does its rehearsal.
+      # it for the completions and the man pages, so it answers both: a line on
+      # stdout, or a page in the `--man-dir` directory. A package version cannot
+      # hold a hyphen, so the real job skips prerelease tags and so does its
+      # rehearsal.
       - name: Build a stand-in tarball
         if: ${{ !contains(steps.version.outputs.version, '-') }}
         env:
@@ -808,12 +835,12 @@ jobs:
         shell: bash
         run: |
           mkdir stub
-          printf '#!/bin/sh\necho stub\n' > stub/gatr
+          printf '#!/bin/sh\nif [ "$1" = --man-dir ]; then echo stub > "$2/gatr.1"; else echo stub; fi\n' > stub/gatr
           chmod 755 stub/gatr
           cp README.md LICENSE stub/
           tar -czf "gatr-$TAG-x86_64-unknown-linux-musl.tar.gz" -C stub .
       - if: ${{ !contains(steps.version.outputs.version, '-') }}
-        uses: kryptic-sh/actions/alpine-apk@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
+        uses: kryptic-sh/actions/alpine-apk@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
           dry-run: 'true'
           tarball:
@@ -850,19 +877,19 @@ jobs:
               ;;
           esac
       - if: steps.released.outputs.exists == 'true'
-        uses: kryptic-sh/actions/aur-bin@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
+        uses: kryptic-sh/actions/aur-bin@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
           dry-run: 'true'
           tag: ${{ steps.version.outputs.tag }}
           files: pkg/aur/.gitignore
       - if: steps.released.outputs.exists == 'true'
-        uses: kryptic-sh/actions/brew-tap@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
+        uses: kryptic-sh/actions/brew-tap@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
           dry-run: 'true'
           tag: ${{ steps.version.outputs.tag }}
           template: pkg/homebrew/gatr.rb.in
       - if: steps.released.outputs.exists == 'true'
-        uses: kryptic-sh/actions/scoop-bucket@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
+        uses: kryptic-sh/actions/scoop-bucket@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
           dry-run: 'true'
           tag: ${{ steps.version.outputs.tag }}
@@ -897,7 +924,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: kryptic-sh/actions/ci-verdict@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
+      - uses: kryptic-sh/actions/ci-verdict@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
           needs: ${{ toJSON(needs) }}
           allow-skipped: alpine aur-bin brew-tap scoop-bucket
@@ -926,7 +953,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: kryptic-sh/actions/ci-verdict@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
+      - uses: kryptic-sh/actions/ci-verdict@501f4ba05ab261fc2d767cca3dc1a9d11c2c7a79 # v0.9.0
         with:
           needs: ${{ toJSON(needs) }}
           allow-skipped: '*'

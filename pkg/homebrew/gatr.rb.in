@@ -22,7 +22,20 @@ class Gatr < Formula
     # Default shells and shell_parameter_format: bash, zsh and fish, with the
     # shell name appended: `gatr --completions bash|zsh|fish`.
     generate_completions_from_executable(bin/"gatr", "--completions")
-    (man1/"gatr.1").write Utils.safe_popen_read(bin/"gatr", "--man")
+    [bash_completion/"gatr", zsh_completion/"_gatr", fish_completion/"gatr.fish"].each do |file|
+      raise "#{file} is empty" unless file.size?
+    end
+    # A page for gatr and one for each subcommand.
+    man_dir = buildpath/"man-dir"
+    man_dir.mkpath
+    system bin/"gatr", "--man-dir", man_dir
+    raise "gatr: --man-dir wrote no gatr.1" unless (man_dir/"gatr.1").size?
+
+    man_dir.children.each do |page|
+      is_page = page.extname == ".1" && page.file? && !page.symlink? && page.size?
+      raise "gatr: --man-dir wrote '#{page.basename}', which is not a man page" unless is_page
+    end
+    man1.install man_dir.children
   end
 
   test do

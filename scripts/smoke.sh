@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Smoke-tests a built gatr binary: usage, completions and man page, then a job
+# Smoke-tests a built gatr binary: usage, completions and man pages, then a job
 # and a measurement round trip. Usage: scripts/smoke.sh PATH/TO/gatr[.exe]
 # The round trip runs in a state directory of its own, never ~/.cache/gatr.
 set -euo pipefail
@@ -41,6 +41,10 @@ for s in bash zsh fish powershell elvish nushell; do
   gatr --completions "$s" > /dev/null
 done
 gatr --man > /dev/null
+man_dir=$(mktemp -d)
+gatr --man-dir "$man_dir"
+test -s "$man_dir/gatr.1"
+test -s "$man_dir/gatr-limit-jobs.1"
 # A job is registered while its command runs and gone once it exits; a
 # measurement holds the lock while its command runs.
 gatr job --what smoke -- gatr status | grep -Fx 'jobs: 1 running, 0 stale'
