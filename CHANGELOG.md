@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
 ### Added
 
 - `gatr --man-dir <DIR>` writes `gatr.1` and a man page for each subcommand
@@ -22,8 +24,7 @@ and this project adheres to
   out of performance runs" in `gatr --help`, on crates.io, Homebrew, Scoop,
   Alpine and the `.deb` and `.rpm` packages, and that text followed by " (binary
   release)" on the AUR, all read from `Cargo.toml`. The `.deb` package's long
-  description no longer repeats it and now only adds what heavy agent work means
-  and the low compute mode.
+  description is reworded so that it no longer repeats it.
 - The AUR, Homebrew, Scoop and Alpine packages name
   <https://www.kryptic.sh/projects/gatr/> as their homepage, in place of the
   GitHub repository.
@@ -37,8 +38,9 @@ and this project adheres to
 
 - Intel macOS (`x86_64-apple-darwin`): no release archive is built for it any
   more, and the Homebrew formula installs on Apple Silicon only
-  (`depends_on arch: :arm64`). macOS releases are Apple Silicon only from the
-  next release.
+  (`depends_on arch: :arm64`). macOS releases are Apple Silicon only from this
+  release. On an Intel Mac, `cargo install gatr` still builds it from source,
+  though CI no longer builds or tests that target.
 
 ### Fixed
 
@@ -287,7 +289,8 @@ wrapper `agent-lock.ps1` with one native binary for Linux, macOS and Windows.
     keep niceness 19 (Unix), the background band (macOS) and the parallelism
     caps already in their environment until they end.
 
-[Unreleased]: https://github.com/kryptic-sh/gatr/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/kryptic-sh/gatr/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/kryptic-sh/gatr/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/kryptic-sh/gatr/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/kryptic-sh/gatr/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/kryptic-sh/gatr/releases/tag/v0.1.0
