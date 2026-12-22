@@ -1,12 +1,14 @@
 name: CI
 
-# fmt, clippy, tests and a smoke run on Linux, macOS and Windows, plus
-# dependency hygiene. Every push to main and every manual run also builds the
-# release binaries and packages and rehearses the release (dry runs; a tag
-# push skips the rehearsal). A `v*` tag publishes it: the GitHub Release with
-# its notes and every archive and package, then crates.io and the Alpine
-# package, then the AUR, Homebrew and Scoop. The checks and release steps that
-# have a shared action in kryptic-sh/actions use it, pinned by commit.
+# The checks that run on every OS (clippy, tests, a smoke run) are one job each
+# for Linux, macOS and Windows, with formatting and dependency hygiene in the
+# Linux one; the msrv, sanitizer, Miri and packaging checks are Linux jobs of
+# their own. Every push to main and every manual run also builds the release
+# binaries and packages and rehearses the release (dry runs; a tag push skips
+# the rehearsal). A `v*` tag publishes it: the GitHub Release with its notes and
+# every archive and package, then crates.io and the Alpine package, then the
+# AUR, Homebrew and Scoop. The checks and release steps that have a shared
+# action in kryptic-sh/actions use it, pinned by commit.
 
 on:
   pull_request:
@@ -62,9 +64,9 @@ jobs:
           {
             echo "### Job groups for this $GITHUB_EVENT_NAME run"
             echo
-            echo '- `rust` (rustfmt, clippy, machete, test, msrv, leak-guard, asan, miri, smoke):' \
+            echo '- `rust` (linux, windows, macos, msrv, asan, miri, package):' \
               "$(sed -n 's/^rust=//p' "$RUNNER_TEMP/selected")"
-            echo '- `deps` (cargo-deny, cargo-audit):' \
+            echo '- `deps` (cargo-deny and cargo-audit in linux):' \
               "$(sed -n 's/^deps=//p' "$RUNNER_TEMP/selected")"
             if [ -s "$RUNNER_TEMP/changed" ]; then
               echo
@@ -77,159 +79,49 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-  fmt:
-    name: rustfmt
+  # The checks that run on every OS are one job per OS, because macOS runners
+  # are scarce and a job per check queues for one each time. `rust-checks` runs
+  # clippy, the build, the tests and the doc tests; the steps after it run even
+  # when one of those failed. Rustfmt, cargo-machete, cargo-deny and cargo-audit
+  # give the same verdict on every OS, so only this job runs them, the last two
+  # when the `deps` group is selected. cargo-audit fails only on
+  # vulnerabilities; an unmaintained or yanked crate is a warning.
+  linux:
+    name: Linux (fmt, clippy, tests, smoke, leak guard, machete, deny, audit)
     needs: [changes]
-    if: needs.changes.outputs.rust == 'true'
+    if: >-
+      needs.changes.outputs.rust == 'true' || needs.changes.outputs.deps ==
+      'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: kryptic-sh/actions/rust-setup@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
+      - id: checks
+        uses: kryptic-sh/actions/rust-checks@65098181195a7b93a1ff7e4c8ce8c8332a4591e5 # v0.8.1
         with:
-          components: rustfmt
-          cache: 'false'
-      - run: cargo fmt --all --check
-
-  clippy:
-    name: clippy ${{ matrix.os }}
-    needs: [changes]
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          toolchain: stable
-          components: clippy
-          cache: false
-      - run: rustup update --no-self-update stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
-
-  machete:
-    name: cargo-machete (unused deps)
-    needs: [changes]
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: kryptic-sh/actions/machete@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
-
-  deny:
-    name: cargo-deny
-    needs: [changes]
-    if: needs.changes.outputs.deps == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: kryptic-sh/actions/cargo-deny@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
-
-  audit:
-    name: cargo-audit
-    needs: [changes]
-    if: needs.changes.outputs.deps == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Fails only on vulnerabilities; an unmaintained or yanked crate is a
-      # warning here.
-      - uses: kryptic-sh/actions/cargo-audit@2444ef9723f0130f769495ee9ab1d23aaffb07e0 # v0.8.0
-
-  test:
-    name: test ${{ matrix.os }}
-    needs: [changes]
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          toolchain: stable
-          cache: false
-      - run: rustup update --no-self-update stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: nextest
-      - run: cargo nextest run --all-features --locked --no-fail-fast
-      - run: cargo test --doc --all-features --locked
-      # PowerShell mangled agent-lock.ps1's arguments (it ate `--` and read
-      # 007 as the number 7); a native exe must get both as typed. The command
-      # is cmd.exe copied as `--what.exe` (`/d` skips AutoRun): were the `--`
-      # lost, gatr would take `--what /d` as its own option and try to run a
-      # program named `/c`, which cannot exist, and fail with 127.
-      - name: gatr job from pwsh passes its arguments unchanged
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $bin = Join-Path $env:RUNNER_TEMP 'gatr-pwsh-argv-bin'
-          New-Item -ItemType Directory -Force -Path $bin | Out-Null
-          Copy-Item -LiteralPath $env:ComSpec -Destination (Join-Path $bin '--what.exe')
-          $env:PATH = "$bin;$env:PATH"
-          $env:GATR_DIR = Join-Path $env:RUNNER_TEMP 'gatr-pwsh-argv'
-          $out = & ./target/debug/gatr.exe job -- --what /d /c echo 007
-          if ($LASTEXITCODE -ne 0) { throw "gatr job exited $LASTEXITCODE" }
-          $seen = "$out".Trim()
-          if ($seen -ne '007') { throw "the command saw '$seen', not '007'" }
-          Write-Output "the command saw '$seen'"
-
-  msrv:
-    name: msrv (rust-version)
-    needs: [changes]
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # The oldest compiler Cargo.toml's rust-version promises, read from it so
-      # the two cannot drift; a newer feature fails here even though every
-      # other job builds on stable.
-      - id: msrv
+          all-features: 'true'
+          extra-clippy-args: --all-features
+          nextest-args: --no-fail-fast
+          cache-on-failure: 'false'
+          fmt: 'true'
+          machete: 'true'
+          deny: ${{ needs.changes.outputs.deps }}
+          audit: ${{ needs.changes.outputs.deps }}
+      # The binary is the one `rust-checks` built.
+      - &smoke
+        name: Completions, man page, and a job and measurement round trip
+        if: ${{ !cancelled() && steps.checks.outputs.setup-ok == 'true' }}
         shell: bash
-        run: |
-          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="gatr") | .rust_version // empty')
-          test -n "$version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          toolchain: ${{ steps.msrv.outputs.version }}
-          cache: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: rustc --version
-      - run: cargo test --all-targets --all-features --locked
-
-  leak-guard:
-    name: no test writes real user state ${{ matrix.os }}
-    needs: [changes]
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          toolchain: stable
-          cache: false
-      - run: rustup update --no-self-update stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: nextest
+        run: bash scripts/smoke.sh target/debug/gatr
       # Every test points gatr at a temporary home of its own. Run the suite
       # with a sentinel home, which a test that forgot would write into (gatr
       # defaults to ~/.cache/gatr), and look for anything new under the real
-      # state directory too.
-      - shell: bash
+      # state directory too. It is a second run of the suite because the one in
+      # `rust-checks` shares its environment with the toolchain, the cache and
+      # the other tools, which write to the home directory themselves.
+      - &leak-guard
+        name: No test writes real user state
+        if: ${{ !cancelled() && steps.checks.outputs.setup-ok == 'true' }}
+        shell: bash
         run: |
           set -euo pipefail
           sentinel=$(mktemp -d)
@@ -260,6 +152,86 @@ jobs:
           fi
           echo "leak guard: nothing written to the sentinel home or the real state directory"
           exit "$tests"
+
+  # The `linux` job's checks that depend on the OS, and one only Windows needs:
+  # that PowerShell passes gatr its arguments unchanged.
+  windows:
+    name: Windows (clippy, tests, smoke, leak guard)
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: checks
+        uses: kryptic-sh/actions/rust-checks@65098181195a7b93a1ff7e4c8ce8c8332a4591e5 # v0.8.1
+        with:
+          all-features: 'true'
+          extra-clippy-args: --all-features
+          nextest-args: --no-fail-fast
+          cache-on-failure: 'false'
+      - *smoke
+      # PowerShell mangled agent-lock.ps1's arguments (it ate `--` and read
+      # 007 as the number 7); a native exe must get both as typed. The command
+      # is cmd.exe copied as `--what.exe` (`/d` skips AutoRun): were the `--`
+      # lost, gatr would take `--what /d` as its own option and try to run a
+      # program named `/c`, which cannot exist, and fail with 127.
+      - name: gatr job from pwsh passes its arguments unchanged
+        if: ${{ !cancelled() && steps.checks.outputs.setup-ok == 'true' }}
+        shell: pwsh
+        run: |
+          $bin = Join-Path $env:RUNNER_TEMP 'gatr-pwsh-argv-bin'
+          New-Item -ItemType Directory -Force -Path $bin | Out-Null
+          Copy-Item -LiteralPath $env:ComSpec -Destination (Join-Path $bin '--what.exe')
+          $env:PATH = "$bin;$env:PATH"
+          $env:GATR_DIR = Join-Path $env:RUNNER_TEMP 'gatr-pwsh-argv'
+          $out = & ./target/debug/gatr.exe job -- --what /d /c echo 007
+          if ($LASTEXITCODE -ne 0) { throw "gatr job exited $LASTEXITCODE" }
+          $seen = "$out".Trim()
+          if ($seen -ne '007') { throw "the command saw '$seen', not '007'" }
+          Write-Output "the command saw '$seen'"
+      - *leak-guard
+
+  # The `linux` job's checks that depend on the OS.
+  macos:
+    name: macOS (clippy, tests, smoke, leak guard)
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: checks
+        uses: kryptic-sh/actions/rust-checks@65098181195a7b93a1ff7e4c8ce8c8332a4591e5 # v0.8.1
+        with:
+          all-features: 'true'
+          extra-clippy-args: --all-features
+          nextest-args: --no-fail-fast
+          cache-on-failure: 'false'
+      - *smoke
+      - *leak-guard
+
+  msrv:
+    name: msrv (rust-version)
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The oldest compiler Cargo.toml's rust-version promises, read from it so
+      # the two cannot drift; a newer feature fails here even though every
+      # other job builds on stable.
+      - id: msrv
+        shell: bash
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="gatr") | .rust_version // empty')
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+          cache: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: rustc --version
+      - run: cargo test --all-targets --all-features --locked
 
   asan:
     name: AddressSanitizer (nightly, Linux)
@@ -301,28 +273,6 @@ jobs:
           miriflags: -Zmiri-disable-isolation
           tests: '--locked --lib -- --skip sys::'
           cache: 'false'
-
-  smoke:
-    name: build + smoke ${{ matrix.os }}
-    needs: [changes]
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          toolchain: stable
-          cache: false
-      - run: rustup update --no-self-update stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo build --locked
-      - name: Completions, man page, and a job and measurement round trip
-        shell: bash
-        run: bash scripts/smoke.sh target/debug/gatr
 
   # A bad tag must fail before anything is public, and the github-release
   # job makes the release public. On a v* ref this checks the tag against
@@ -366,22 +316,7 @@ jobs:
   # the release going public.
   build:
     name: Build ${{ matrix.target }} (dry run; publishes on v* tags)
-    needs:
-      [
-        preflight,
-        fmt,
-        clippy,
-        machete,
-        deny,
-        audit,
-        test,
-        msrv,
-        leak-guard,
-        asan,
-        miri,
-        smoke,
-        package,
-      ]
+    needs: [preflight, linux, windows, macos, msrv, asan, miri, package]
     if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
     permissions:
@@ -668,17 +603,12 @@ jobs:
     name: Publish to crates.io
     needs:
       [
-        fmt,
-        clippy,
-        machete,
-        deny,
-        audit,
-        test,
+        linux,
+        windows,
+        macos,
         msrv,
-        leak-guard,
         asan,
         miri,
-        smoke,
         package,
         build,
         smoke-cross,
@@ -838,7 +768,7 @@ jobs:
   rehearse-release:
     name: Rehearse the release (dry run; publishes on v* tags)
     if: github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/v')
-    needs: [fmt, clippy, test, deny]
+    needs: [linux, windows, macos]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -947,17 +877,12 @@ jobs:
       [
         changes,
         preflight,
-        fmt,
-        clippy,
-        machete,
-        deny,
-        audit,
-        test,
+        linux,
+        windows,
+        macos,
         msrv,
-        leak-guard,
         asan,
         miri,
-        smoke,
         package,
         build,
         smoke-cross,
@@ -986,17 +911,12 @@ jobs:
       [
         changes,
         preflight,
-        fmt,
-        clippy,
-        machete,
-        deny,
-        audit,
-        test,
+        linux,
+        windows,
+        macos,
         msrv,
-        leak-guard,
         asan,
         miri,
-        smoke,
         package,
         build,
         smoke-cross,

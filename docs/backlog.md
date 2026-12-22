@@ -21,8 +21,10 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
   dispatch CI on the branch: the Windows code and both new CI steps have never
   run, and it is unknown whether GitHub's ubuntu runner delegates the memory
   controller to the user manager. Then fast-forward `main` and close phase 08.
-  The branch adds steps to `ci.yml`, whose release jobs the shared-actions
-  migration rewrote, so rebase it onto `main` first.
+  The branch adds its steps to `ci.yml`'s old `test` matrix, which `main` has
+  replaced with the `linux`, `windows` and `macos` jobs, so rebase it onto
+  `main` first and put each step after `rust-checks` in its OS's job, gated on
+  `setup-ok` as the steps there are.
 - **Release and handoff after phases 08–13.** The owner asked (2026-12-12) for
   one release once phases 07–13 are all done, the next minor version, then
   `paru` to update gatr on this machine. Until then the installed gatr has no
@@ -154,12 +156,11 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
   `pkg/alpine/APKBUILD.in` (compared by reading `alpine-apk`'s
   `render_generated` against the template: the same files at the same paths; the
   `.apk` itself was not built), and the `rehearse-release` job. The `msrv`,
-  `asan`, `clippy`, `test`, `leak-guard`, `smoke` and `build` jobs keep their
-  own `setup-rust-toolchain` steps: the first two need a toolchain other than
-  the repo's own (the manifest's `rust-version`, nightly with a sanitizer), the
-  rest are macOS and Windows matrices, which `rust-setup` does not run on.
-  `changes` still picks two job groups (`rust`, `deps`) in
-  `scripts/ci-changes.sh`, so there is no per-job list for `ci-result` to be
+  `asan` and `build` jobs keep their own `setup-rust-toolchain` steps: the first
+  two need a toolchain other than the repo's own (the manifest's `rust-version`,
+  nightly with a sanitizer), and `build` was left alone when the check jobs
+  moved to `rust-checks`. `changes` still picks two job groups (`rust`, `deps`)
+  in `scripts/ci-changes.sh`, so there is no per-job list for `ci-result` to be
   checked against, as tmxr's `ci-scope.py` has; a job added with the wrong group
   name would read as skipped. Left as it is until the groups need splitting.
 - **The release environment and its secrets.** The `release` environment should
