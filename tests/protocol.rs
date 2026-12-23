@@ -2035,6 +2035,37 @@ fn damaged_job_records_never_panic() {
         assert_eq!(e.run_gatr("clean", &["clean"]), 0, "{}", e.log("clean"));
         assert!(path.exists(), "clean removed a running job's description");
     }
+
+    // A record that parses, with numbers gatr never writes: the last start
+    // time there is, and a CPU no affinity set or mask holds at each end of
+    // the job's own, so that its threads' CPUs still look like gatr's doing.
+    let record: Value = serde_json::from_slice(&whole).unwrap();
+    let mut cpus = vec![Value::from(1024)];
+    cpus.extend(record["cpus"].as_array().into_iter().flatten().cloned());
+    cpus.push(Value::from(1024));
+    fs::write(&path, &whole).unwrap();
+    e.set_job("j", "cpus", Value::Array(cpus));
+    e.set_job("j", "started", u64::MAX.into());
+    let cpus = cpu_count(&probe_values());
+    if cfg!(target_os = "linux") && cpus < 2 {
+        eprintln!(
+            "note: one CPU: gatr re-pins no thread here, so the CPUs out of range \
+             cannot fail this test"
+        );
+    }
+    // Where the default budget has a second slot: another job rebalances the
+    // running jobs' CPUs before its command starts and again after it ends
+    // (not on macOS, which has no CPU affinity).
+    if normal_default_budget(cpus) >= 2 {
+        e.probe_job("next", true);
+    } else {
+        eprintln!("note: no second job slot on {cpus} CPU(s): the `gatr job` part is skipped");
+    }
+    assert_eq!(e.mode(&["low-compute"]), "low-compute");
+    assert_eq!(e.mode(&["normal"]), "normal");
+    assert_eq!(e.limit(&["4"]), "4");
+    assert_eq!(e.limit(&["off"]), "off");
+
     e.release("j");
     assert_eq!(e.wait(j), 0);
     assert_eq!(e.jobs_count(), 0);

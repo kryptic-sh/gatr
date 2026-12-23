@@ -3,11 +3,9 @@
 ## Status
 
 Planned 2026-12-23 at the owner's request. Nothing is done. No slice starts
-until the owner says so. Slice 1 is the exception: the owner approved it, and it
-is being done on `fix/record-cpus`. It stays here until it lands, and its commit
-removes it and the backlog entry. The plan brings the whole repository in line
-with the organisation rules in [AGENTS.md](../../AGENTS.md): "File size",
-"Finding a seam", "Splitting is a move", "Naming" and "Rust".
+until the owner says so. The plan brings the whole repository in line with the
+organisation rules in [AGENTS.md](../../AGENTS.md): "File size", "Finding a
+seam", "Splitting is a move", "Naming" and "Rust".
 
 A planned refactor goes before new work in its area, so these slices go before
 phases 09 to 13. The parked memory cap is the open question (first decision).
@@ -15,15 +13,15 @@ phases 09 to 13. The parked memory cap is the open question (first decision).
 ## Survey
 
 Lines measured on 2026-12-23, production and test apart. The crate has 31 Rust
-files and 7,788 production lines. A slice that changes a listed file measures
+files and 7,803 production lines. A slice that changes a listed file measures
 its row again. New directories use `mod.rs`, as `cmd/` and `sys/` do.
 
 | File                       | Prod / test | Verdict                                                                                               |
 | -------------------------- | ----------- | ----------------------------------------------------------------------------------------------------- |
-| `tests/protocol.rs`        | 0 / 4,295   | past the test limit: `tests/protocol/{main,harness,roles}.rs` and one module per area                 |
+| `tests/protocol.rs`        | 0 / 4,326   | past the test limit: `tests/protocol/{main,harness,roles}.rs` and one module per area                 |
 | `src/gate.rs`              | 1,341 / 102 | several responsibilities: `gate/{mod,holder,entries,member,wait_log,job_side,measurement}.rs`         |
 | `.github/workflows/ci.yml` | 960 / 0     | checks and release in one file: leave (see "Left alone")                                              |
-| `src/limit.rs`             | 838 / 163   | start limits, mode follow, CPU rebalance: `limit/{mod,cpus,members,rebalance,linux,macos,windows}.rs` |
+| `src/limit.rs`             | 853 / 163   | start limits, mode follow, CPU rebalance: `limit/{mod,cpus,members,rebalance,linux,macos,windows}.rs` |
 | `src/state.rs`             | 489 / 156   | the directory, the records, terminal text: `record.rs`, `text.rs`, `state.rs` keeps the rest          |
 | `src/cmd/acquire.rs`       | 454 / 0     | one purpose, a measurement held across commands: leave                                                |
 | `src/sys/windows.rs`       | 424 / 49    | job objects beside the rest: `sys/windows/{mod,job_object}.rs`                                        |
@@ -62,10 +60,11 @@ name and size.
 - `limit/rebalance.rs`: `rebalance_normal`, `widen_normal`.
 - `limit/{linux,macos,windows}.rs`: each OS's `limit_job_start`, `own_cpus`,
   `follow_job`, `change_process` and pinning.
-- `limit/mod.rs`: `job_start`, `cpu_count`, `Running`, `running_jobs`,
-  `follow_mode`, `in_normal_dynamic` and `said`. `rebalance_normal` and Linux's
-  `rebalance_job` both use `in_normal_dynamic`, so in `rebalance.rs` it would
-  make a cycle. `said` serves the Linux and macOS start limits.
+- `limit/mod.rs`: `job_start`, `cpu_count`, `MAX_CPUS`, `Running`,
+  `running_jobs`, `follow_mode`, `in_normal_dynamic` and `said`.
+  `rebalance_normal` and Linux's `rebalance_job` both use `in_normal_dynamic`,
+  so in `rebalance.rs` it would make a cycle. `said` serves the Linux and macOS
+  start limits.
 - `parallelism.rs`: `PARALLELISM_VARS`, `capped_env`, `count_within`,
   `cap_makeflags`, then `cap_parallelism` from `limit`.
 - `record.rs`: `Owner`, `PerfKind`, `PerfRecord`, `STALE_MARGIN_MIN`,
@@ -230,8 +229,8 @@ org's Rust rules:
 
 ## Slices, in build order
 
-The record bug is fixed first. Then moves, cuts, renames and idiom. Each move
-slice has one source file. No move needs a refactor before it.
+Moves, then cuts, renames and idiom. Each move slice has one source file. No
+move needs a refactor before it.
 
 A move is proven as AGENTS.md says: compare old and new lines by script, showing
 it first catches a planted change, and list test names before and after
@@ -240,55 +239,48 @@ compile). A cut is proven by putting the pieces back and comparing with the old
 function, with its tests green. A move or cut must not change output, exit
 statuses, state files or `--json`.
 
-1. **Check a record's CPU numbers** (in the backlog). In `limit::running_jobs`,
-   a `cpus` list with any number out of range (`CpuSet::MAX_CPU` on Linux, the
-   mask's width on Windows) counts as not recorded. On macOS both steps of
-   `(started + 1) * 1_000_000` in `limit::follow_job` saturate.
-   `damaged_job_records_never_panic` writes only records that do not parse: add
-   parsable ones for a running job, then run another `job`, `mode` and
-   `limit jobs`, and see it fail before the fix. A `Fixed` entry.
-2. **Keep `AGENTS.md` out of the crate.** Add `/AGENTS.md` to `exclude` in
+1. **Keep `AGENTS.md` out of the crate.** Add `/AGENTS.md` to `exclude` in
    `Cargo.toml` and name it in the AGENTS.md project section. Proven by
    `cargo package --list`.
-3. **`tests/protocol.rs` to a directory, harness first.** `main.rs`,
+2. **`tests/protocol.rs` to a directory, harness first.** `main.rs`,
    `harness.rs`, `roles.rs`; the cases stay in `main.rs`. `helper` stays at the
    root.
-4. **The `protocol` cases by area,** out of `tests/protocol/main.rs`. The same
+3. **The `protocol` cases by area,** out of `tests/protocol/main.rs`. The same
    `#[test]` functions before and after.
-5. **`gate.rs` to `gate/`.** "See the module doc" in `enter_job` and
+4. **`gate.rs` to `gate/`.** "See the module doc" in `enter_job` and
    `Measurement::acquire` now names `gate`.
-6. **`mode.rs`: parallelism caps to `parallelism.rs`.** Before slice 7, which
+5. **`mode.rs`: parallelism caps to `parallelism.rs`.** Before slice 6, which
    moves `cap_parallelism` there too.
-7. **`limit.rs` to `limit/`.** Needs CI on Windows and macOS.
-8. **`state.rs`: `record.rs` and `text.rs`.** Re-exported from `state`.
-9. **`budget.rs` to `budget/`.**
-10. **`resolve.rs` to `resolve/`.** Windows CI runs `windows_spawn`.
-11. **`cmd/status.rs` to `cmd/status/`.**
-12. **`sys/windows.rs` to `sys/windows/`.** Only Windows CI compiles it.
-13. **Cut `Measurement::acquire`, `drain` and `enter_job`.** The queue, budget
+6. **`limit.rs` to `limit/`.** Needs CI on Windows and macOS.
+7. **`state.rs`: `record.rs` and `text.rs`.** Re-exported from `state`.
+8. **`budget.rs` to `budget/`.**
+9. **`resolve.rs` to `resolve/`.** Windows CI runs `windows_spawn`.
+10. **`cmd/status.rs` to `cmd/status/`.**
+11. **`sys/windows.rs` to `sys/windows/`.** Only Windows CI compiles it.
+12. **Cut `Measurement::acquire`, `drain` and `enter_job`.** The queue, budget
     and drain cases stay green, and the lock order in `gate`'s module doc holds.
-14. **Cut `status` and `human`.** `status_reads_well`, `status_lists_the_queue`
+13. **Cut `status` and `human`.** `status_reads_well`, `status_lists_the_queue`
     and `scripts/smoke.sh` check the text.
-15. **Cut `perf_extend` and `hold`** in `cmd/acquire.rs`. Nothing is logged
+14. **Cut `perf_extend` and `hold`** in `cmd/acquire.rs`. Nothing is logged
     under a mutex that was not before, here and in the next three.
-16. **Cut `job` and `start_in_mode`** in `cmd/job.rs`.
-17. **Cut `mode`** in `cmd/mode.rs`.
-18. **Cut `clean`** in `cmd/clean.rs`.
-19. **Cut the tests:** `helper` and the admission test.
-20. **Rename `limit` to `throttle`.** `cmd::limit` is the job budget, a
+15. **Cut `job` and `start_in_mode`** in `cmd/job.rs`.
+16. **Cut `mode`** in `cmd/mode.rs`.
+17. **Cut `clean`** in `cmd/clean.rs`.
+18. **Cut the tests:** `helper` and the admission test.
+19. **Rename `limit` to `throttle`.** `cmd::limit` is the job budget, a
     different thing. Update the backlog's symbol paths.
-21. **Rename the constants, functions and types,** one commit per rename.
+20. **Rename the constants, functions and types,** one commit per rename.
     `STALL_MIN` is also in README.
-22. **Rename the tests and `GATR_TEST_M`.**
-23. **Rename `GATR_POLL`.** README's variable table, the `ignoring GATR_POLL`
+21. **Rename the tests and `GATR_TEST_M`.**
+22. **Rename `GATR_POLL`.** README's variable table, the `ignoring GATR_POLL`
     message, the harness, a `Breaking` entry with both names. The website page
     changes with the release that ships the rename, not when this slice lands.
-24. **Lints.** `[lints.clippy]` with the shared set, what it finds, and the
+23. **Lints.** `[lints.clippy]` with the shared set, what it finds, and the
     `expect` in `lib.rs`.
-25. **Admission types:** the `Admitted` return, the queue place, `budgeted`.
-26. **The other types:** `Mode` for `low`, one `Status`, the sink enum, the
+24. **Admission types:** the `Admitted` return, the queue place, `budgeted`.
+25. **The other types:** `Mode` for `low`, one `Status`, the sink enum, the
     status `slots`, and the empty-command check.
-27. **Standard traits, borrowing and the shared helpers.** Each `Display` prints
+26. **Standard traits, borrowing and the shared helpers.** Each `Display` prints
     what `describe` printed.
 
 ## What breaks silently here
@@ -314,10 +306,10 @@ statuses, state files or `--json`.
   `limit::MAX_LOOKS`, `sys::windows::JobObject`).
 - The shared agent rules in the dotfiles repository cite `DRAIN_MIN` and
   `STALE_MARGIN_MIN` in `src/state.rs`, `src/budget.rs`, and `LOW_COMPUTE_CPUS`
-  and `LOW_COMPUTE_JOBS` in `src/mode.rs`. Slices 8, 9 and 21 need a change
+  and `LOW_COMPUTE_JOBS` in `src/mode.rs`. Slices 7, 8 and 20 need a change
   there.
 - The website page for gatr, in the organisation's site repository, documents
-  `GATR_POLL`. It changes with the release that ships slice 23's rename.
+  `GATR_POLL`. It changes with the release that ships slice 22's rename.
 - `scripts/smoke.sh`, the Homebrew template's `test do` and the protocol cases
   match output text.
 - `scripts/ci-changes.sh` skips `docs/`, so this plan's own commit runs no Rust
@@ -329,13 +321,13 @@ No file uses `include_str!`, `#[path]`, `module_path!`, `file!` or a log target.
 
 Per slice, the commands in the AGENTS.md project section: the formatter check,
 clippy, build, tests, doc tests and `scripts/smoke.sh`, then `cargo package` for
-slice 2. Before a slice lands, the whole set passes on the final tree.
+slice 1. Before a slice lands, the whole set passes on the final tree.
 
 Only CI proves the Windows and macOS code, `windows_spawn`, the MSRV build,
 AddressSanitizer and Miri. CI runs on pull requests, pushes to `main` and manual
-runs, so a slice that touches per-OS code (1, 3 to 5, 7, 10, 12, 15 to 21 and 24
-to 26 at least) goes through a pull request or a dispatched run before it
-reaches `main`.
+runs, so a slice that touches per-OS code (2 to 4, 6, 9, 11, 14 to 20 and 23 to
+25 at least) goes through a pull request or a dispatched run before it reaches
+`main`.
 
 ## Order against other plans and branches
 
@@ -350,8 +342,8 @@ reaches `main`.
     split, Git will not follow code into new files, and the branch has 33 hunks
     in the Rust files this plan moves or cuts, to port by hand.
   - Recommended: rebase it and run its CI now. If green, land it before slices
-    3, 4, 8, 11, 12, 14, 16 and 18. If not, split first. Slices 1, 2, 5 to 7, 9
-    and 10 go either way.
+    2, 3, 7, 10, 11, 13, 15 and 17. If not, split first. Slices 1, 4 to 6, 8 and
+    9 go either way.
   - Its `memory.rs` is 977 production lines with a second responsibility, its
     Linux `mod group`. It should land as `memory/{mod,systemd}.rs`.
   - Its `MIN_CAP` breaks the naming rule: `MIN_MEMORY_CAP_BYTES`.

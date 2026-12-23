@@ -8,6 +8,17 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- A damaged record of a running job (`jobs/<id>.json`) that still parses no
+  longer breaks other commands. On Linux a CPU number out of range in it could
+  make another `gatr job` panic before its command started, or lose that
+  command's exit status, and could make `gatr mode` and `gatr limit jobs` panic
+  after saving; on Windows, release builds wrapped the number onto another CPU.
+  Such a job's recorded CPUs are now ignored, as if it had none. On macOS a huge
+  start time in it no longer overflows in `gatr mode low-compute`. Nothing to
+  do.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

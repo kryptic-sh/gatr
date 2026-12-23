@@ -244,6 +244,13 @@ pub fn own_cpus() -> Option<Vec<usize>> {
     None
 }
 
+/// The CPU numbers an affinity set (Linux) or mask (Windows) holds are those
+/// below this.
+#[cfg(target_os = "linux")]
+const MAX_CPUS: usize = rustix::thread::CpuSet::MAX_CPU;
+#[cfg(windows)]
+const MAX_CPUS: usize = usize::BITS as usize;
+
 /// A registered job whose processes `gatr mode` changes.
 struct Running {
     id: String,
@@ -254,7 +261,8 @@ struct Running {
     /// started: a process given that pid later started after it.
     #[cfg(target_os = "macos")]
     started: u64,
-    /// The CPUs its `gatr job` could use as it started.
+    /// The CPUs its `gatr job` could use as it started, each below
+    /// [`MAX_CPUS`].
     #[cfg(any(target_os = "linux", windows))]
     cpus: Option<Vec<usize>>,
     /// The job slots it holds (`0` for nested jobs).
@@ -280,8 +288,14 @@ fn running_jobs(paths: &Paths) -> Vec<Running> {
             pid: j.owner.as_ref().map(|o| o.pid),
             #[cfg(target_os = "macos")]
             started: j.owner.as_ref().map_or(0, |o| o.started),
+            // Anyone can write a record, and a number of `MAX_CPUS` or more
+            // panics or wraps where it is used: such a list counts as none.
             #[cfg(any(target_os = "linux", windows))]
-            cpus: j.owner.as_ref().and_then(|o| o.cpus.clone()),
+            cpus: j
+                .owner
+                .as_ref()
+                .and_then(|o| o.cpus.clone())
+                .filter(|cpus| cpus.iter().all(|&cpu| cpu < MAX_CPUS)),
             #[cfg(any(target_os = "linux", windows))]
             slots: crate::budget::slots_of(j.owner.as_ref()),
             #[cfg(windows)]
@@ -709,8 +723,9 @@ fn follow_job(paths: &Paths, job: &Running, low: bool) {
         return;
     };
     // The recorded pid is the job's `gatr job` only if that process started
-    // no later than the record was written (to the second).
-    let started_by = (job.started + 1) * 1_000_000;
+    // no later than the record was written (to the second). Saturating:
+    // anyone can write a record.
+    let started_by = job.started.saturating_add(1).saturating_mul(1_000_000);
     let tally = change_members(
         || sys::macos::processes(lock),
         |procs| {

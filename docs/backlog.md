@@ -132,17 +132,6 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
   free to compete with a game. Neither bash nor gatr's plan addresses it; a
   per-OS GPU priority (Windows `D3DKMTSetProcessSchedulingPriorityClass`, Linux
   DRM scheduler priorities) needs research.
-- **CPU numbers from a job record are not checked** (found while writing the
-  refactor plan; read in the code, not run). `limit::running_jobs` passes
-  `Owner::cpus` from `jobs/<id>.json` on as it is, so it takes a record of a
-  running job that parses. On Linux `sys::linux::pin` hands each number to
-  rustix's `CpuSet::set`, which indexes out of bounds for 1024 or more, in
-  release builds too. Another `gatr job` can then panic before its command
-  starts, or lose its command's status, and `gatr mode` and `gatr limit jobs`
-  can panic after saving. `status`, `perf*` and `clean` never use these numbers.
-  On Windows `limit::cpus_mask` shifts past the mask's width, and on macOS
-  `limit::follow_job` computes `(job.started + 1) * 1_000_000`; in release both
-  wrap. Slice 1 of [the refactor plan](plan/14-refactor.md) fixes it.
 - **`help_lists_every_subcommand` misses `limit`** (`tests/cli.rs`; read, not
   run). Its list has no `limit`, and `starts_with("perf")` also matches the
   `perf-acquire` line, so neither going missing would fail it. Compare whole
@@ -397,6 +386,12 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
   inheriting handles (`bInheritHandles` false, or a handle list) stays in the
   job but stops keeping the entry alive once every process holding the handle
   has exited. No test starts such a process.
+- **A process that spans processor groups may read as having no CPUs**
+  (Windows). By the documentation of `GetProcessAffinityMask` as remembered, not
+  checked against it, the call can succeed with a mask of 0 for such a process.
+  `limit::own_cpus` would then record an empty list, and low compute mode would
+  set an affinity of 0 (`limit::limit_job_start`). Read in the code, not checked
+  on a machine.
 - **On Windows the `gatr job` wrapper is a member of its own job object:** it
   joins before spawning the command (no moment in which the command could start
   a process outside the job, which assigning the command after `spawn` would
