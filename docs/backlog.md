@@ -6,6 +6,40 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
 
 ---
 
+## Write a refactor plan: file sizes, seams and names (asked by the owner, 2026-12-23)
+
+`AGENTS.md` now carries the org-wide rules on file size, seams, splitting and
+naming. Write the plan that brings this repo in line with them, as
+`docs/plan/NN-file-splits.md`, listed in `docs/plan/00-index.md`. No split
+starts before the plan is reviewed.
+
+Past the limits (over 1,500 production or 3,000 test lines), measured at
+`f00358d` with inline `#[cfg(test)]` modules counted as tests:
+
+| File                | Production | Tests |
+| ------------------- | ---------- | ----- |
+| `tests/protocol.rs` | 0          | 4,295 |
+
+Between 1,000 and 1,500 production lines, to check for a second responsibility:
+`src/gate.rs` (1,341).
+
+The plan needs:
+
+- **Seams.** Read each file whole and list its responsibilities; name each new
+  module for what it owns. The line counts say where to look, not where to cut.
+- **Long functions** that need cutting at their steps, whatever their file's
+  size (not measured yet).
+- **Names** that break the naming rules, listed from a read of the config keys,
+  environment variables, CLI flags, constants, tests and modules (not checked
+  yet). Existing names that break the rules are renamed too, each in a commit of
+  its own.
+- **Order:** one slice per file, set against the other open plans and branches
+  that touch the same files. `wip/memory-cap` (under "In progress") changes
+  `tests/protocol.rs`, not `src/gate.rs`.
+
+For `tests/protocol.rs`, a first seam is already proposed under "Deferred"
+("`tests/protocol.rs` has grown past 2000 lines"); start from it.
+
 ## In progress (parked 2026-12-13)
 
 - **Memory cap, the second half of phase 08, is parked on `wip/memory-cap`**
