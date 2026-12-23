@@ -25,16 +25,29 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
   replaced with the `linux`, `windows` and `macos` jobs, so rebase it onto
   `main` first and put each step after `rust-checks` in its OS's job, gated on
   `setup-ok` as the steps there are.
-- **Release and handoff after phases 08–13.** The owner asked (2026-12-12) for
-  one release once phases 07–13 are all done, the next minor version, then
-  `paru` to update gatr on this machine. Until then the installed gatr has no
-  queue, so a sweep can still starve waiting jobs. After it ships:
-  - Update the global agent rules ("Performance measurements" in the dotfiles
-    repo's `.config/agents/AGENTS.md`): the fair queue, `status` showing the
-    queue, `perf-extend` refused with exit 6 while jobs wait, `--drain` bounding
-    the whole wait, `limit jobs`, `--slots` sizing, and the memory cap.
-  - Tell infr it can drop the two-minute pause between its sweep's runs.
-  - Tell grft the fair queue shipped.
+- **Handoff of the fair queue and the job budget.** Both shipped in v0.1.2
+  (2026-12-16), though the plan had them wait for one release after phase 13. On
+  2026-12-23 the owner approved v0.2.0 without phases 08–13, so the phases left
+  ship in later releases as they are done. Left from the handoff:
+  - Update the global agent rules ("Performance measurements" and "Low compute
+    mode" in the dotfiles repo's `.config/agents/AGENTS.md`): the fair queue,
+    `status` showing the queue, `perf-extend` refused with exit 6 while jobs
+    wait, `--drain` bounding the whole wait for jobs, `limit jobs`, `--slots`
+    sizing, and low compute mode's job slots. Add the memory cap when it ships.
+  - Tell infr it can drop the two-minute pause between its sweep's runs, and
+    tell grft the fair queue shipped.
+- **README offers an Alpine package for ARM that does not exist.** The archives
+  paragraph under Install lists `.apk` beside `aarch64`, but the `alpine` job
+  builds x86_64 only (v0.2.0 has the one `gatr-0.2.0-r0.apk`). Say so there, or
+  build the ARM one.
+- **The `.deb` declares the wrong glibc** (read from the published v0.2.0
+  packages, 2026-12-23). `[package.metadata.deb]` sets no `depends`, so
+  cargo-deb takes the list from the build host: the amd64 package asks for
+  `libc6 (>= 2.34)`, which apt refuses on Debian 10 and 11 and Ubuntu 20.04, and
+  the arm64 one declares nothing. The binaries need 2.28. Set
+  `depends = "libc6 (>= 2.28)"` in `Cargo.toml`, as tmxr 0.21.0 does, with a
+  `Fixed` changelog entry, and read `Depends` in both packages from the CI
+  artifacts.
 
 ## Settled decisions (2026-12-07)
 
@@ -142,26 +155,13 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
   MSYS does not convert, so they would need `cygpath -w` (and the binary is
   `gatr.exe` there).
 
-- **A release moved onto the shared `kryptic-sh/actions` and has not run yet.**
-  `.github/workflows/ci.yml` now releases through `github-release`,
-  `crates-publish`, `alpine-apk`, `aur-bin`, `brew-tap` and `scoop-bucket`
-  (pinned by commit), with `preflight`, `rehearse-release` and `ci-verdict`.
-  Nothing but its static checks has run: the next tag is the proof, so read that
-  run's jobs and the release's assets against v0.1.1's (the archives, packages
-  and `.sha256` files, and `gatr-<tag>-completions-man.tar.gz`, now packaged by
-  the `x86_64-unknown-linux-gnu` build leg). Not verified until then: the `miri`
-  action in place of the hand-written job (it keeps the job's `RUSTFLAGS: ''`
-  and `MIRIFLAGS`, but whether the action's toolchain step leaves that empty
-  value alone was not checked), the generated APKBUILD in place of
-  `pkg/alpine/APKBUILD.in` (compared by reading `alpine-apk`'s
-  `render_generated` against the template: the same files at the same paths,
-  until `man = "dir"` added a man page per subcommand; the `.apk` itself was not
-  built), and the `rehearse-release` job. The `msrv`, `asan` and `build` jobs
-  keep their own `setup-rust-toolchain` steps: the first two need a toolchain
-  other than the repo's own (the manifest's `rust-version`, nightly with a
-  sanitizer), and `build` was left alone when the check jobs moved to
-  `rust-checks`. `changes` still picks two job groups (`rust`, `deps`) in
-  `scripts/ci-changes.sh`, so there is no per-job list for `ci-result` to be
+- **Left as they were when the release moved onto `kryptic-sh/actions`** (v0.2.0
+  was the first through it, run 51243985307, every channel checked). The `msrv`,
+  `asan` and `build` jobs keep their own `setup-rust-toolchain` steps: the first
+  two need a toolchain other than the repo's own (the manifest's `rust-version`,
+  nightly with a sanitizer), and `build` was left alone when the check jobs
+  moved to `rust-checks`. `changes` still picks two job groups (`rust`, `deps`)
+  in `scripts/ci-changes.sh`, so there is no per-job list for `ci-result` to be
   checked against, as tmxr's `ci-scope.py` has; a job added with the wrong group
   name would read as skipped. Left as it is until the groups need splitting.
 - **The release environment and its secrets.** The `release` environment should
