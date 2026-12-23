@@ -31,3 +31,5 @@ Open decisions, declined alternatives and coverage notes live in the
 - [12 — Priorities, with ageing](12-priorities.md) — planned
 - [13 — Show jobs blocked on a build directory lock](13-cargo-lock-visibility.md)
   — planned
+- [14 — Refactor: modules, long functions, names and idiom](14-refactor.md) —
+  planned, goes before 09–13
