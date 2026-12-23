@@ -196,7 +196,7 @@ org's Rust rules:
   - `admit`'s `ticket: Option<Ticket>` and `queued: bool` encode three states.
     One enum holds them.
   - `jobs_first`'s `budgeted` is `true` at its only caller. Drop it, and fix the
-    wording in the backlog entry "The queue's promise is stated too broadly" in
+    wording of [the queue's promise](../backlog/queue-promise-too-broad.md) in
     the same commit.
   - In `cmd::status`, `BudgetView`'s `slots` is always `Some`. Make it `u32`,
     and drop the dead `None` arms and `queue_entries`' `budgeted`. `--json` does
@@ -268,7 +268,7 @@ statuses, state files or `--json`.
 17. **Cut `clean`** in `cmd/clean.rs`.
 18. **Cut the tests:** `helper` and the admission test.
 19. **Rename `limit` to `throttle`.** `cmd::limit` is the job budget, a
-    different thing. Update the backlog's symbol paths.
+    different thing. Update the symbol paths in the backlog and the topic docs.
 20. **Rename the constants, functions and types,** one commit per rename.
     `STALL_MIN` is also in README.
 21. **Rename the tests and `GATR_TEST_M`.**
@@ -302,8 +302,8 @@ statuses, state files or `--json`.
   `mode.rs`, `limit.rs`, `tests/protocol.rs` and, in its list of what Linux does
   not compile, `src/sys/windows.rs`. README names `src/queue.rs`, `STALL_LOOKS`
   and `STALL_MIN`.
-- The backlog cites symbols by module path (`resolve::msys_arg`,
-  `limit::MAX_LOOKS`, `sys::windows::JobObject`).
+- The backlog and the topic docs cite symbols by module path
+  (`resolve::msys_arg`, `limit::MAX_LOOKS`, `sys::windows::JobObject`).
 - The shared agent rules in the dotfiles repository cite `DRAIN_MIN` and
   `STALE_MARGIN_MIN` in `src/state.rs`, `src/budget.rs`, and `LOW_COMPUTE_CPUS`
   and `LOW_COMPUTE_JOBS` in `src/mode.rs`. Slices 7, 8 and 20 need a change
@@ -354,9 +354,10 @@ runs, so a slice that touches per-OS code (2 to 4, 6, 9, 11, 14 to 20 and 23 to
   `cmd/status` and the job side of `gate`; 11 edits `state`, `status` and every
   event in `gate`; 12 edits `queue`, `gate` and `cli`; 13 edits `status` and
   `sys/linux`.
-- **Backlog fixes** in `resolve` (MSYS2 quoting, extensionless scripts) and
-  `limit` (`--slots` and CPU slices) wait for their file's move, or land before
-  it starts.
+- **Backlog fixes** in `resolve`
+  ([Windows commands](../backlog/windows-command-resolution.md)) and `limit`
+  ([`--slots` and CPU slices](../backlog/slots-cpu-slices.md)) wait for their
+  file's move, or land before it starts.
 - The open Dependabot pull request changes only an action pin in `ci.yml`.
 
 ## Left alone

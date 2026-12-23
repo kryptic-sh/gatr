@@ -1,0 +1,81 @@
+# Design
+
+Why the locks, the dependencies and CI are the way they are, what no test
+reaches, and what was declined. The lock protocol itself is the module doc of
+`src/gate.rs`, the job budget's that of `src/budget.rs` and the queue's that of
+`src/queue.rs`.
+
+## Replacing agent-lock
+
+`gatr` replaced the dotfiles' bash `agent-lock` script and its `agent-lock.ps1`
+wrapper. Only their command names and exit statuses were kept: the owner decided
+on 2026-12-07 that `gatr` exists to drop the limitations of the bash and
+PowerShell versions and should be better in every way, so anything kept only for
+compatibility is dropped. The 0.1.0 entry in [CHANGELOG.md](../CHANGELOG.md)
+lists what a migration has to account for.
+
+## Dependencies
+
+Approved by the owner on 2026-12-07 (`e0ed6c9`): `clap` (`derive`),
+`clap_complete`, `clap_complete_nushell` and `clap_mangen`; `serde` (`derive`)
+and `serde_json` for the records; `rustix` on Unix; `windows-sys` on Windows;
+`libc` on Unix; `tempfile` for tests.
+
+- `libc` is on every Unix, though it was planned for Linux's `ioprio_set` alone:
+  the `sigaction` and `errno` handling, and macOS's `libproc` and
+  `PRIO_DARWIN_PROCESS` calls, need it too.
+- No file-lock crate: `std::fs::File::lock` and its siblings are stable since
+  Rust 1.89.
+- Declined: `fs2` and `fs4` (std has it), `nix` (`rustix` is safer and smaller),
+  `jiff` and `chrono` (local-time display is not worth a dependency; times are
+  UTC, computed by `time::civil_from_days`).
+
+## Locking
+
+- A job has no expiry, and `gatr job` takes no `--expires`: the kernel frees a
+  dead job's lock, and a live job is never dropped.
+- A measurement past its deadline is bypassed by jobs. Its lock is not taken
+  back (a kernel lock cannot be taken from a live holder) and it is not killed.
+  It exits `LOST` (3) when it notices, and a second measurement still waits for
+  it to exit.
+- Jobs and measurements go in arrival order across both kinds (chosen in review
+  on 2026-12-12; no record says by whom). Letting a measurement wait only for
+  the first queued job, and only while that job fits, broke the queue's
+  guarantee: with a budget of 1 and back-to-back measurements, jobs queued
+  during one hold went out one per hold. The guarantee as written elsewhere is
+  [too broad](backlog/queue-promise-too-broad.md).
+- `clean` and a drain remove a dead entry without taking `gate`. Declined:
+  having whoever removes one take `gate` exclusive first, to guard the instant
+  between a job creating its lock file and locking it. Instead the job creates
+  and locks the file under a temporary name and renames it into place
+  (`state::create_locked`), so every visible entry is locked from the moment it
+  appears, and whoever can take its lock may remove it. This also lets jobs that
+  go past a lapsed measurement register safely without `gate`. Renaming an open
+  file on Windows needs `FILE_SHARE_DELETE`, which std passes by default.
+
+## Not tested
+
+No test can stop a process or switch the mode in these instants:
+
+- a measurement stopped between taking `gate` and storing its deadline (the
+  tests store a deadline themselves);
+- low compute mode coming on just as a measurement's drain ends, where it gives
+  up at the restamp (`Measurement::drain`).
+  `a_mode_switch_waits_for_the_perf_mutex` shows only that the switch takes the
+  mutex.
+
+## CI and release
+
+- The `msrv` and `asan` jobs set up their own toolchain, as they need one other
+  than stable. `build` kept its own `setup-rust-toolchain` steps too when the
+  check jobs moved to `kryptic-sh/actions/rust-checks`.
+- The CI run of a release's bump commit skips the AUR, Homebrew and Scoop dry
+  runs, as there is no release for them to read yet, so their first run against
+  a new version is the real one.
+- Verify an AUR update by `git ls-remote` or a clone of
+  `https://aur.archlinux.org/gatr-bin.git`, not by the web page or the RPC,
+  which lag behind the git repository (seen on the first push and on 0.1.1).
+- `cron.yml` does not run `cargo machete` (declined): an unused dependency
+  arrives only in a commit, where `ci.yml` runs it. `cargo deny` and
+  `cargo audit` are in `cron.yml` because a new advisory can land on an
+  unchanged tree.

@@ -308,10 +308,11 @@ While it is on:
   - **Linux:** a job's processes are those holding its entry lock through the
     open file description its `gatr job` locked (the one the command and what it
     starts inherit), and everything they started; each of their threads gets
-    niceness 19 and the I/O priority, and, if it is still on the CPUs the job
-    started with, is pinned to the 2 highest of them. `gatr mode normal` puts
-    threads still on those 2 back on the job's CPUs. A thread that chose its own
-    CPUs keeps them either way.
+    niceness 19 and the I/O priority, and is pinned to the 2 highest of the
+    job's CPUs if it is on CPUs `gatr` could have given it: all of the job's, or
+    a contiguous run of two or more of them. `gatr mode normal` puts threads
+    still on those 2 back on the job's CPUs. A thread on any other set keeps it;
+    one that chose such a run itself is moved as if `gatr` had put it there.
   - **macOS:** a job's processes are its `gatr job` and every process holding
     its entry lock through a descriptor that survives `exec`, and everything
     they started; each gets niceness 19 and the background band.
@@ -380,9 +381,10 @@ file never lifts the budget it held.
   16 each, 4 get 8 each, 8 get 4 each, and 16 get 2 each. Its log line says so:
   `dynamic budget: K of N slot(s), A active, parallelism P`. On Linux and
   Windows, running budgeted jobs are also partitioned into disjoint contiguous
-  CPU slices as jobs start and widened back as jobs exit (on Linux, threads that
-  chose their own custom affinity are never moved; macOS has no CPU affinity API
-  so only dynamic env parallelism applies).
+  CPU slices as jobs start and widened back as jobs exit (on Linux, a thread on
+  CPUs `gatr` could not have given it, such as a single one, is never moved,
+  while one that chose a contiguous run of two or more of the job's CPUs is;
+  macOS has no CPU affinity API so only dynamic env parallelism applies).
 - **Fixed parallelism (`gatr limit jobs N`):** under an explicit budget of `N`,
   a job of `K` slots gets the same build-tool parallelism variables capped at
   its fixed share of the CPUs: `CPUs × K / N`, rounded down, at least 1,

@@ -1,18 +1,9 @@
 # Plans
 
-`gatr` (`kryptic-sh/gatr`, crate and binary `gatr`, said "gator": it gates heavy
-work) is a machine-wide lock that keeps heavy agent work (builds, test suites,
-fuzzers, GPU work) out of performance runs, shared by every agent harness
-running under one user's home, plus a low compute ("gaming") mode that caps
-agent work while the user needs the machine. It replaces the dotfiles' bash
-`agent-lock` and `agent-lock.ps1`, keeping only their command names and exit
-statuses so the migration is a rename. Nothing else is kept for compatibility:
-the aim is a tool better than the bash one in every way, without its
-limitations.
-
 One line per phase in build order, linking to its phase file, with its status.
-Open decisions, declined alternatives and coverage notes live in the
-[backlog](../backlog.md).
+Open work is in the [backlog](../backlog/README.md). The owner approved v0.2.0
+without phases 08 to 13 (2026-12-23): the phases left ship in later releases as
+they are done.
 
 - 01 — Crate scaffold, CLI surface, and CI checks — done
 - 02 — Lock protocol on kernel locks — done
@@ -21,9 +12,7 @@ Open decisions, declined alternatives and coverage notes live in the
 - 05 — Benchmarks and hardening — done
 - 06 — Packaging, release, and dotfiles handoff — done
 - 07 — Fair queue between jobs and measurements — done
-- [08 — A machine budget for jobs, and a memory cap](08-job-budget.md) — in
-  progress (job budget released in v0.1.2; memory cap parked on
-  `wip/memory-cap`)
+- [08 — A memory cap for all jobs together](08-job-budget.md) — in progress
 - [09 — A GPU lock](09-gpu-lock.md) — planned
 - [10 — Jobs that do not block the caller](10-detached-jobs.md) — planned
 - [11 — Start estimates and a history log](11-status-eta-and-history.md) —

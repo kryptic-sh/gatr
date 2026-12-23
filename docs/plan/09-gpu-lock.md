@@ -19,9 +19,13 @@ running the card out of VRAM or timing each other.
   jobs).
 - Decide during the phase whether one lock per machine is enough, or one per
   device (`--gpu 0`); start with one per machine and record the decision.
-- The backlog entry "GPU use is limited by nothing in low compute mode" is
-  closed by the refusal; GPU scheduling priority during a game stays out of
-  scope (record it as declined or deferred with the research it needs).
+- The refusal is what has to limit GPU work: CPU affinity, priority and
+  parallelism caps leave compute shaders, CUDA and Vulkan benches free to
+  compete with a game.
+- A GPU scheduling priority during a game stays out of scope. Windows
+  `D3DKMTSetProcessSchedulingPriorityClass` and Linux's DRM scheduler priorities
+  need research first: when the phase closes, record it in the backlog, or as
+  declined.
 
 ## Tests
 

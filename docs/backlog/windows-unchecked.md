@@ -1,0 +1,21 @@
+# Check on a Windows machine what CI's tests do not
+
+2026-12-07
+
+CI's tests do not settle these on Windows:
+
+- How quickly `status` lists a new job. `gatr job` registers its entry
+  (`gate::enter_job`) before it spawns the command, so it should be at once; the
+  global agent rules say it is unmeasured.
+- The console control handler (`sys::windows::SignalGuard`): no test sends a
+  Ctrl+C.
+- Whether a harness that runs commands in a job object with `KILL_ON_JOB_CLOSE`
+  kills the detached `perf-acquire` holder when its command ends.
+- Whether a job object's `ActiveProcesses` can still count a process whose wait
+  has returned, which would leave ended entries behind.
+- That a job object's name goes with its last handle while processes still run
+  in it ([platforms](../platforms.md#windows)): no test starts a process that
+  does not inherit the handle.
+- Whether affinity and the Idle priority class are enough in low compute mode
+  while gaming. If not, a CPU rate cap on the job object
+  (`JobObjectCpuRateControlInformation`) is next.

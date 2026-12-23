@@ -9,7 +9,8 @@ user is waiting on. Arrival order cannot express that.
 
 - `gatr job --priority high|normal|low` and the same on `perf` / `perf-acquire`.
   Within the queue, higher priority goes first among waiters of the same kind;
-  phase 07's rule that waiting jobs go before the next measurement is unchanged.
+  the rules between jobs and measurements (the module doc of `src/gate.rs`) are
+  unchanged.
 - **Ageing, so priorities cannot starve anything:** a waiter's effective
   priority rises one level for every fixed interval it has waited (a named
   constant), so a low-priority waiter eventually ranks as high. Prove the bound

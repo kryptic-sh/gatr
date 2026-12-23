@@ -1,0 +1,41 @@
+# Finish the parked memory cap
+
+2026-12-13
+
+The second half of [phase 08](../plan/08-job-budget.md) is parked on
+`wip/memory-cap` (commit `00ecdc1`, one commit on top of `b53f0af`). It adds
+`gatr limit memory SIZE|off` (`src/memory.rs`): a systemd user slice with
+`MemoryMax` and `MemorySwapMax=0` on Linux, a job object around the jobs' own on
+Windows, a stated no-op on macOS. It adds its design decisions to its copy of
+the phase file, and two CI steps that run the memory tests again (Linux under
+the user manager with linger on, Windows outside nextest), each requiring
+`GATR_TEST_REQUIRE_MEMORY_CAP=1` and exactly 2 passed tests.
+
+State: review rounds 1 and 2 found 5 blockers and then 1, all fixed on the
+branch; round 3 had not reported when the session wrapped up. The Windows code
+and both CI steps have never run, and it is unknown whether GitHub's Ubuntu
+runner delegates the memory controller to the user manager.
+
+On Windows the branch's cap stands: one group and one cap per session.
+Microsoft's `CreateJobObjectW` page says that all processes of a job must run in
+the same session, so a `Global\` group could be opened from another session but
+its jobs could not join it. The reason the branch gives is wrong ("`Global\`
+names need a privilege users do not have": that
+[privilege check](windows-job-objects-across-sessions.md) does not cover job
+objects).
+
+Left:
+
+- Rebase onto `main`. The branch adds its CI steps to the old `test` matrix: put
+  each after `rust-checks` in its OS's job, gated on `setup-ok` as the steps
+  there are.
+- Correct that reason in the module doc of `src/memory.rs` and in the "Decided"
+  bullet the branch adds to phase 08.
+- A fresh review of the whole branch, the full gate, then a dispatched CI run.
+- Fast-forward `main`, close phase 08, and add the cap to the global agent rules
+  ("Performance measurements" in the dotfiles repository's
+  `.config/agents/AGENTS.md`), which cover the fair queue and the job budget as
+  of v0.2.0.
+
+Whether it lands before or after the refactor is one of the
+[refactor plan's questions](refactor-plan-decisions.md).
