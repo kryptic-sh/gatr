@@ -25,17 +25,24 @@ item ships, delete it here rather than marking it done (`CHANGELOG.md` and
   replaced with the `linux`, `windows` and `macos` jobs, so rebase it onto
   `main` first and put each step after `rust-checks` in its OS's job, gated on
   `setup-ok` as the steps there are.
-- **Handoff of the fair queue and the job budget.** Both shipped in v0.1.2
-  (2026-12-16), though the plan had them wait for one release after phase 13. On
-  2026-12-23 the owner approved v0.2.0 without phases 08–13, so the phases left
-  ship in later releases as they are done. Left from the handoff:
-  - Update the global agent rules ("Performance measurements" and "Low compute
-    mode" in the dotfiles repo's `.config/agents/AGENTS.md`): the fair queue,
-    `status` showing the queue, `perf-extend` refused with exit 6 while jobs
-    wait, `--drain` bounding the whole wait for jobs, `limit jobs`, `--slots`
-    sizing, and low compute mode's job slots. Add the memory cap when it ships.
-  - Tell infr it can drop the two-minute pause between its sweep's runs, and
-    tell grft the fair queue shipped.
+- **The memory cap's handoff.** When it ships, add it to the global agent rules
+  ("Performance measurements" in the dotfiles repo's
+  `.config/agents/AGENTS.md`), which cover the fair queue and the job budget as
+  of v0.2.0. The owner approved v0.2.0 on 2026-12-23 without phases 08–13, so
+  the phases left ship in later releases as they are done.
+- **The queue's promise is stated too broadly.** README's Measurements bullet,
+  rule 1 in `src/gate.rs`'s module doc and the v0.1.2 changelog say that every
+  job queued during a hold starts before the next measurement takes the lock.
+  `Measurement::acquire` always calls `jobs_first` with `budgeted` set, so a
+  measurement lets only the jobs queued before its own ticket go first: one
+  already waiting when a job queues goes ahead of that job. Reword the README
+  and the module doc, and drop the `budgeted` parameter if no caller passes
+  `false`. Read in the code, not run.
+- **`--slots` does not widen a job's CPU slice.** Under the default budget
+  `dynamic_parallelism` gives a job of K slots K shares of build parallelism,
+  but `rebalance_normal` splits the CPUs evenly per job, so on Linux and Windows
+  a wide job beside others runs more build processes than its CPUs. Weigh
+  `partition_cpus` by slots, or document it. Read in the code, not measured.
 - **README offers an Alpine package for ARM that does not exist.** The archives
   paragraph under Install lists `.apk` beside `aarch64`, but the `alpine` job
   builds x86_64 only (v0.2.0 has the one `gatr-0.2.0-r0.apk`). Say so there, or
