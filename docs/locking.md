@@ -71,8 +71,9 @@ it is taken to be stuck:
 A job or measurement keeps its place in the queue only while its `gatr` runs and
 looks at the queue. If it is killed, its place is gone. If it is stopped
 (Ctrl+Z, say), those behind it notice after about 10 looks, or 5 seconds if that
-is longer, and go past it; `gatr status` marks it as stalled. When it goes on,
-it has its old place again.
+is longer, and go past it; `gatr status` marks it as stalled. A job that starts
+to wait after that has to notice for itself first. When it goes on, it has its
+old place again.
 
 Setting the clock, or suspending the machine, does not make anyone lose their
 place. The exception is

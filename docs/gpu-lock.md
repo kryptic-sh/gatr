@@ -43,7 +43,9 @@ too.
   [has ended](locking.md#how-long-a-job-counts), however it ended. A running job
   whose record cannot be read counts as holding every card.
 
-`gatr status` shows who holds each card and who waits for it.
+`gatr status` says whether a small GPU job for every card would start now. While
+GPU jobs run or wait, it also has a line for each card with who holds it, for
+how long, and who waits for it ([its output](commands.md#gatr-status)).
 
 ## Inside a job or a measurement
 

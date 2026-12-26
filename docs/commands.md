@@ -26,7 +26,9 @@ gatr limit large [N | off]
 ## `gatr job`
 
 Runs a command as heavy work, and exits with the command's status. The job waits
-for its turn first, if it has to.
+for its turn first, if it has to. Then it says what it waits for and how many
+waiting jobs go before it, again when that changes, and once how to change its
+[priority](#gatr-priority).
 
 - `--size` says what the job costs the machine. Without it the job is medium,
   and says so.
@@ -100,16 +102,83 @@ already, if it is [part of another job](locking.md#jobs-inside-jobs), or if a
 
 ## `gatr status`
 
-Shows the mode, who holds the measurement lock, the jobs that run, how many
-medium and large ones may, who holds each graphics card, and the queue in the
-order it stands in now. Each start of a job can change that order. It changes
-nothing itself.
+Shows whether a new job would start now, what runs, and who waits for what. It
+changes nothing itself.
 
-<!-- TODO before v0.3.0: sample output of `gatr status`, and the fields of `--json`, once the new layout is in. -->
+```
+Would a new job of yours start now, at normal priority?
+  small:  yes
+  medium: yes
+  large:  no, 2 waiting job(s) go before it
+  gpu:    no, a running job holds a graphics card
+mode: normal
+perf: free
+medium: 1 of 7 running (default), 0 waiting
+large: 1 of 1 running, 2 waiting
+gpu, every card: a job would wait; held for 36s by codex (session 8ab3e617) in acme/api
+gpu, card card0: a job would wait; held for 36s by codex (session 8ab3e617) in acme/api
+jobs: 3 running, 0 stale
+  YOURS  SIZE    PRIORITY  GPU         RUNS  WAITED  AGENT   SESSION   REPO      WHAT
+  yes    large   normal    -           1m    0s      claude  5f0c91d2  acme/web  full test suite
+  -      medium  normal    -           37s   0s      codex   8ab3e617  acme/api  clippy
+  -      small   normal    card card0  36s   0s      codex   8ab3e617  acme/api  render tests
+queue: 3 waiting, the next first (`gatr priority ID high|normal|low` moves one)
+  #  YOURS  SIZE         PRIORITY  GPU  WAITED  WAITS FOR      AGENT   SESSION   REPO      ID                                        WHAT
+  1  -      large        high      -    23s     a large place  codex   8ab3e617  acme/api  20261226T111128Z-devbox-3900326-1a1ecefd  security fix: full tests
+  2  yes    large        normal    -    35s     #1             claude  5f0c91d2  acme/web  20261226T111116Z-devbox-3895779-eed865ba  release build
+  3  yes    measurement  normal    -    14s     #2             claude  5f0c91d2  acme/web  20261226T111137Z-devbox-3903365-ec2fb4ff  startup, A vs B
+```
 
-`--json` prints it as one JSON object, for scripts and agents. Text that jobs
-recorded about themselves (`--what`, the command) is cleaned of control
-characters for the terminal; `--json` has it as it was recorded.
+From the top:
+
+- **Would a new job start now:** the answer for a job of each size, and for a
+  small one with `--gpu`, and if it is no, why. They are for a job of the
+  session that asks, started outside any other job.
+- **`mode`**, and **`perf`**: who holds the measurement lock, and until when at
+  most.
+- **`medium`** and **`large`**: how many jobs of that size run, how many may,
+  and how many wait. `(default)` means that no limit is set.
+- **`gpu`**: only while a GPU job runs or waits. Whether a small job for that
+  card would start now, who holds it, and who waits for it.
+- **`jobs`**: one line for each running job, those of the session that asks
+  first. `stale` counts what ended jobs left behind, which holds up nobody;
+  [`gatr clean`](#gatr-clean) removes it.
+- **`queue`**: the waiting jobs and measurements, in the order they stand in
+  now. Each start of a job can change that order. `#1` under `WAITS FOR` is the
+  waiter at that place, `a large place` means that it is next for its limit, and
+  a priority that waiting has raised shows as `low (now normal)`.
+
+Long text is cut, and a job without `--what` shows its command. Control
+characters are removed from what jobs recorded about themselves.
+
+`gatr status --json` prints one JSON object, for scripts, with everything whole:
+control characters are escaped, not removed. Times are Unix seconds, `now` among
+them.
+
+| Field     | What it holds                                                                                                                                                                                                 |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `new_job` | `small`, `medium`, `large` and `gpu`, each with `starts_now`, `waits_for`, `waiting_on` and `jobs_ahead`                                                                                                      |
+| `mode`    | `normal` or `low-compute`                                                                                                                                                                                     |
+| `perf`    | `state` (`free` when nobody holds the lock), `deadline` (when jobs stop waiting for it) and the holder's `record`                                                                                             |
+| `lanes`   | `medium` and `large`, each with its `limit`, the limit `set` or null, `running`, `waiting`, `over` (more run than it allows) and `damaged`                                                                    |
+| `gpu`     | a list, every card first: `card` (null for every card), `starts_now`, `held_by` (`id` and `since`) and `waiting` (ids)                                                                                        |
+| `jobs`    | a list: `id`, `state` (`running`, `stale` or `unknown`), `yours`, `size`, `priority` and `record`                                                                                                             |
+| `queue`   | a list: `id`, `position`, `kind` (`job` or `measurement`), `yours`, `stalled`, `waits_for`, `waiting_on`, `jobs_ahead`, `size`, `priority`, `effective_priority` (as waiting raised it), `since` and `record` |
+
+`waiting_on` is the id of what is in the way, if it has one. `jobs_ahead` counts
+the waiting jobs that go first. `waits_for` is null if nothing is in the way, or
+if `record` is null too, as the waiter has not written it yet, else one of
+these:
+
+| `waits_for`    | Waits for                                            |
+| -------------- | ---------------------------------------------------- |
+| `perf-lock`    | the measurement that holds the lock                  |
+| `jobs`         | waiting jobs that go before it                       |
+| `place`        | a running job of its size to end; it is next         |
+| `card-held`    | a graphics card that a running job holds             |
+| `card-awaited` | a graphics card for which waiting jobs go before it  |
+| `measurement`  | for a measurement: another one that goes before it   |
+| `normal-mode`  | in `new_job` only: low compute mode refuses GPU jobs |
 
 ## `gatr mode`
 

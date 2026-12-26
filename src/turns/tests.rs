@@ -592,3 +592,54 @@ fn a_service_is_stored_with_the_cards_and_read_without() {
     let read = serde_json::from_str::<LastServed<Kind>>(json).unwrap();
     assert_eq!(read, served);
 }
+
+#[test]
+fn a_waiting_job_counts_those_before_it_that_want_its_lane_or_its_card_once() {
+    let mut turns = turns(vec![
+        gpu_job("both", Size::Medium, Some("a"), 9),
+        gpu_job("lane", Size::Medium, None, 8),
+        gpu_job("other-lane", Size::Large, None, 7),
+        gpu_job("other-card", Size::Small, Some("b"), 6),
+        gpu_job("me", Size::Medium, Some("a"), 5),
+        gpu_job("later", Size::Medium, Some("a"), 4),
+        nested(job("nested", "n", Priority::Normal, NOW - 1)),
+    ]);
+    let ahead = |turns: &Turns, id: &str| {
+        let t = turns.ticket(id).unwrap();
+        turns.jobs_ahead(&t.record.as_ref().unwrap().owner, t.waiter().unwrap())
+    };
+    for (id, count) in [
+        ("both", 0),
+        ("lane", 1),
+        ("other-lane", 0),
+        ("other-card", 0),
+        ("me", 2),
+        ("later", 3),
+        ("nested", 0),
+    ] {
+        assert_eq!(ahead(&turns, id), count, "{id}");
+    }
+    // Without its card, `both` leaves the lane to the others, but not the card.
+    turns.jobs = vec![running(&gpu_job("holder", Size::Small, Some("a"), 9))];
+    assert_eq!(ahead(&turns, "lane"), 0);
+    assert_eq!(ahead(&turns, "me"), 2);
+}
+
+#[test]
+fn a_waiter_goes_by_a_priority_that_rises_as_it_waits() {
+    let turns = turns(vec![
+        job("aged", "a", Priority::Low, NOW - HOUR),
+        measurement("aged-m", Priority::Normal, NOW - HOUR),
+        job("new", "b", Priority::Low, NOW - 1),
+        nested(job("nested", "c", Priority::Normal, NOW - HOUR)),
+    ]);
+    for (id, effective) in [
+        ("aged", Some(Priority::Normal)),
+        ("aged-m", Some(Priority::High)),
+        ("new", Some(Priority::Low)),
+        ("nested", None),
+    ] {
+        let t = turns.ticket(id).unwrap();
+        assert_eq!(turns.effective_priority(t), effective, "{id}");
+    }
+}

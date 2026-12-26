@@ -114,7 +114,8 @@ fn jobs_of_one_session_and_priority_go_in_arrival_order() {
     });
     let c = e.bg_job("c", "large");
     e.wait_until("the third job waits behind the second", || {
-        e.logged("c", "waiting: queued behind job ") && e.logged("c", ": b\n")
+        e.logged("c", "waiting: queued behind job ")
+            && e.logged("c", ": b; 1 waiting job(s) go before this one\n")
     });
     let b_id = e.status_json()["queue"][0]["id"].clone();
     assert_eq!(
@@ -226,9 +227,9 @@ fn low_compute_mode_runs_one_medium_and_one_large_job() {
         let status = e.status();
         for want in [
             "\nmedium: ",
-            " of 1 running (low compute mode; set: 4)\n",
+            " of 1 running (low compute mode; set: 4), ",
             "\nlarge: ",
-            " of 1 running (low compute mode)\n",
+            " of 1 running (low compute mode), ",
         ] {
             assert!(status.contains(want), "status lacks {want:?}: {status}");
         }
@@ -258,7 +259,9 @@ fn little_memory_lowers_the_default_limits_everywhere() {
     };
     for size in ["medium", "large"] {
         assert_eq!(e.limit(size, &["2"]), "2");
-        assert!(little("status", &["status"]).contains(&format!("{size}: 0 of 2 running\n")));
+        assert!(
+            little("status", &["status"]).contains(&format!("{size}: 0 of 2 running, 0 waiting\n"))
+        );
         let names = ["1", "2", "3"].map(|n| format!("{size}{n}"));
         let running = [&names[0], &names[1]].map(|name| (e.bg_job(name, size), name));
         e.wait_until("both jobs run", || {
@@ -267,7 +270,7 @@ fn little_memory_lowers_the_default_limits_everywhere() {
         let said = little("off", &["limit", size, "off"]);
         assert!(said.contains("until fewer than 1 run"), "{said}");
         let status = little("status", &["status"]);
-        let line = format!("{size}: 2 of 1 running (default) [OVER: ");
+        let line = format!("{size}: 2 of 1 running (default), 0 waiting [OVER: ");
         assert!(status.contains(&line), "{status}");
         let mut cmd = e.gatr_helper(&["job", "--size", size, "--"], "gate", &names[2]);
         cmd.env(MEMORY, "1");

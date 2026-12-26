@@ -26,6 +26,13 @@ and this project adheres to
   `queue` has a `size`, null for a measurement or a nested job. A job's record
   has `size` in place of `slots`, and one started inside another job that it has
   left has `nested_in`, that job's id.
+- The text of `gatr status` is laid out anew: one line for each running job and
+  each waiter in place of three, without their pid, host and command line, long
+  text cut, and entries whose job ended only counted
+  (`jobs: N running, M stale`). A lane's line ends with how many wait. `--json`
+  has everything, and its fields keep their names; its `jobs` list has the
+  caller's session first, and `waiting_on` of a job no longer names a
+  measurement that has lapsed, which no job waits for.
 - Waiting jobs and measurements go by priority, then in turns or by arrival,
   where they went by arrival alone. A measurement lets only the queued jobs that
   go before it start first, and takes the lock while the others still wait.
@@ -67,10 +74,18 @@ and this project adheres to
   a job that does not hold the card, `--gpu` is a usage error. Low compute mode
   refuses GPU jobs and makes waiting ones give up (exit 5), and
   `gatr mode low-compute` names those that go on.
-- `gatr status` has a line for every graphics card together and one for each
-  card a job names, with who holds it since when, who waits for it, and whether
-  a job for it would start now; `--json` has the list `gpu`. The record of a
-  running job has `admitted`, when it was let start, and of a GPU job `gpu`.
+- `gatr status` begins with whether a new small, medium, large and GPU job of
+  the caller's session would start now, and if not, why. `--json` has it as
+  `new_job`, and gains `now`, `waiting` for each lane, `yours` for each job and
+  waiter, and `position`, `effective_priority`, `waits_for` and `jobs_ahead` for
+  each waiter.
+- A waiting job says how many waiting jobs go before it, and once, how to see
+  the queue and change its priority.
+- While GPU jobs run or wait, `gatr status` has a line for every graphics card
+  together and one for each card a job names, with who holds it and for how
+  long, who waits for it, and whether a job for it would start now; `--json` has
+  the list `gpu`. The record of a running job has `admitted`, when it was let
+  start, and of a GPU job `gpu`.
 - `gatr status` shows the priority of every job and measurement and lists the
   queue in the order it stands in now, not by arrival. `--json` has a `priority`
   for each entry of `jobs` and `queue`, null for a nested job, and records have
@@ -118,6 +133,7 @@ and this project adheres to
   Such a job's recorded CPUs are now ignored, as if it had none. On macOS a huge
   start time in it no longer overflows in `gatr mode low-compute`. Nothing to
   do.
+- `gatr status --json` escapes every control character.
 
 ## [0.2.0] - 2026-12-23
 

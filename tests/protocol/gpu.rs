@@ -120,7 +120,7 @@ fn a_card_is_shared_by_nobody_and_two_cards_are_independent() {
         e.logged(
             "late",
             "waiting: queued for the GPU (card vulkan1) behind job ",
-        ) && e.logged("late", ": every\n")
+        ) && e.logged("late", ": every; 1 waiting job(s) go before this one\n")
     });
     e.stays_false("a job shared a card or jumped the queue", || {
         ["again", "every", "late"]
@@ -239,12 +239,8 @@ fn low_compute_mode_refuses_gpu_jobs_and_lets_a_running_one_go_on() {
     let late = e.bg_gpu("late", "small", "--gpu=b");
     assert_eq!(e.wait(late), refused, "{}", e.log("late"));
     assert!(e.logged("late", "low compute mode is on: no GPU jobs"));
-    let id = e.id_of("runs");
-    let line = format!(
-        "\ngpu, card a: refused in low compute mode; held by {} since ",
-        id.as_str().unwrap()
-    );
-    assert!(e.status().contains(&line), "{}", e.status());
+    let line = "\ngpu, card a: refused in low compute mode; held for ";
+    assert!(e.status().contains(line), "{}", e.status());
     assert_eq!(e.card(Some("a"))["starts_now"], false);
     finish(&e, runs, "runs");
     assert_eq!(e.card(None)["starts_now"], false);
@@ -463,8 +459,8 @@ fn an_entry_of_0_2_0_holds_no_card_and_an_unreadable_one_every_card() {
 #[test]
 fn status_shows_who_holds_each_card_and_who_waits() {
     let e = Env::new();
-    let free = "\ngpu, every card: a job would start now\n";
-    assert!(e.status().contains(free), "{}", e.status());
+    assert!(e.status().contains("\n  gpu:    yes\n"), "{}", e.status());
+    assert!(!e.status().contains("\ngpu, "), "{}", e.status());
     let empty = serde_json::json!([]);
     assert_eq!(e.status_json()["gpu"].as_array().unwrap().len(), 1);
 
@@ -494,17 +490,24 @@ fn status_shows_who_holds_each_card_and_who_waits() {
             ("b".to_owned(), every_id.clone())
         ]
     );
-    let [a_id, every_id, b_id] = [&a_id, &every_id, &b_id].map(|id| id.as_str().unwrap());
     let status = e.status();
     for want in [
-        format!("\ngpu, every card: a job would wait; held by {a_id} since "),
-        format!("; waiting: {every_id}, {b_id}\n"),
-        format!("\ngpu, card b: a job would wait; waiting: {every_id}, {b_id}\n"),
-        format!(", waiting on {a_id}, pid "),
-        ", small, gpu: card a, normal priority\n".to_owned(),
-        ", small, gpu: every card, normal priority\n".to_owned(),
+        "\ngpu, every card: a job would wait; held for ",
+        "(session a) in ",
+        "; wanted by #1, #2\n",
+        "\ngpu, card a: a job would wait; held for ",
+        "; wanted by #1\n",
+        "\ngpu, card b: a job would wait; wanted by #1, #2\n",
+        "  small  normal    card a  ",
     ] {
-        assert!(status.contains(&want), "status lacks {want:?}: {status}");
+        assert!(status.contains(want), "status lacks {want:?}: {status}");
+    }
+    for (what, gpu, waits_for) in [
+        ("every", "every card", "every card, in use"),
+        ("b", "card b", "card b, after #1"),
+    ] {
+        let row = queue_row(&status, what);
+        assert_eq!((row.gpu, row.waits_for), (gpu, waits_for), "{status}");
     }
 
     for (idx, name) in [(a, "a"), (every, "every"), (b, "b")] {
