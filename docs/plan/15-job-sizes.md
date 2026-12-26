@@ -167,6 +167,18 @@ the model: a short landing page, with the reference in `docs/`.
 - Every statement is checked against the code of the release, and every example
   is run. Benchmark figures are measured again under `gatr perf` or keep the
   version they were taken with.
+- **The organisation rules** in `AGENTS.md` ("Backlog and plans", "Docs",
+  "Naming") bind all of it, and the reviewer checks the result against them.
+  Checked on 2026-12-26, what has to change: `tests/protocol.rs` cites plan
+  phases, which only the backlog and open plans may; the backlog item
+  `desktop-session-room.md` is 66 lines, partly settled by this phase, and is
+  cut to what stays open; `AGENTS.md` gains a line for each new topic doc that
+  says when to read it. `AGENTS.md` itself is one rule behind the template, the
+  dev build profile, which lands with the first code push.
+- **Closing the phases:** what 08, 09 and 15 established goes to the topic docs,
+  their files go and `docs/plan/README.md` marks them done, except that the
+  memory cap of 08 stays open. Backlog items they settle are deleted with their
+  lines, and the rest are checked against the tree.
 - **Website**, `content/gatr.html` in the `kryptic-sh.github.io` repository,
   once v0.3.0 is out. It predates the job budget: it says that any number of
   jobs run at once and that low compute pins them to 2 CPUs, and knows neither
