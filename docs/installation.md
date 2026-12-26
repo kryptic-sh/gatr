@@ -70,6 +70,6 @@ also has all of them in `gatr-<version>-completions-man.tar.gz`.
 
 Upgrade every copy of `gatr` on a machine at the same time, and let the running
 jobs finish first: two versions side by side may not agree on who goes next. The
-[changelog](../CHANGELOG.md) says what each version needs, under "Breaking".
-Before 1.0, any release may change or remove an option without keeping the old
-one.
+[changelog](../CHANGELOG.md) says what each version needs, at the top of its
+section or under "Breaking". Before 1.0, any release may change or remove an
+option without keeping the old one.
