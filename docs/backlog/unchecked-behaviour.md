@@ -5,6 +5,9 @@
 - The fair queue across a real suspend or clock step, on any OS: only
   `queue::Watcher` unit tests with injected clocks cover it, and on Windows and
   macOS it rests on CI and the platforms' clock documentation.
+- The memory a medium or a large job really needs: `MEDIUM_JOB_BYTES` and
+  `LARGE_JOB_BYTES` (`src/memory_limit.rs`), which lower the default limits, are
+  a first guess.
 - Old and new `gatr` versions running side by side during an upgrade. A `gatr`
   older than 0.1.2 ignores `queue/`, so its `perf` can still jump queued jobs.
 - Network filesystem detection against a real NFS, SMB or FUSE mount: the tests

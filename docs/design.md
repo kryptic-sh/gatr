@@ -76,8 +76,30 @@ and `serde_json` for the records; `rustix` on Unix; `windows-sys` on Windows;
   go past a lapsed measurement register safely without `gate`. Renaming an open
   file on Windows needs `FILE_SHARE_DELETE`, which std passes by default.
 
+## Sizes and turns
+
+- **Two limits, not one budget.** Up to 0.2.0 every job took slots from one
+  budget, so a queue of test suites held up a linter. Medium and large jobs now
+  have a limit and a queue each.
+- **The memory a job is taken to need** (`MEDIUM_JOB_BYTES`, `LARGE_JOB_BYTES`)
+  is a first guess, [not measured](backlog/unchecked-behaviour.md).
+- **A formatter over a whole repository is small,** as it compiles nothing (the
+  owner, 2026-12-26).
+- **Waiting raises a priority once an hour** (`PRIORITY_AGE`). Simulated with 20
+  minutes, urgent jobs waited behind aged backlogs.
+- **An urgent job can wait for aged jobs of other sessions.** Accepted: ranked
+  before them, a stream of urgent jobs would hold them back for good.
+- **Measurements take no turns between sessions,** as they are few.
+- **A new waiter never waits behind one of gatr 0.2.0 of its kind,** not even
+  behind one that came earlier. An old one goes by arrival alone, so the two
+  could wait for each other; leaving out only the later ones would still allow a
+  circle through a third.
+
 ## Graphics cards
 
+- **One card can be taken by name,** as suites that run side by side on two
+  cards would take twice as long under a single lock. Without a name a job takes
+  every card, which is safe where nobody has agreed on names.
 - **No lock file of its own.** A lock taken apart from the lane's place would
   let a job hold one while it waits for the other. The card is in the job's
   entry, so one step under `budget.lock` gives both or neither, and the entry's
@@ -121,6 +143,10 @@ and `serde_json` for the records; `rustix` on Unix; `windows-sys` on Windows;
   (reproduced on 2026-12-26: 12 of 12 links crashed, none with a fixed set).
   Medium and large jobs now have the same CPUs, and the kernel divides them by
   their niceness or priority class.
+- **gatr never needs `root` or Administrator rights.** Agents run without
+  anybody to answer a `sudo` or UAC prompt, and builds as `root` leave files
+  that belong to `root`. The price is that a job's niceness cannot be lowered
+  again on Unix.
 - **Switching the mode still moves running jobs,** and growing the set as low
   compute mode goes off keeps that risk, once per switch: a job left on 2 CPUs
   would crawl to its end.

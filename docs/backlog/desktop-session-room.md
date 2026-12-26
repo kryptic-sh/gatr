@@ -2,15 +2,14 @@
 
 2026-12-23
 
-The owner asked on 2026-12-23 that a desktop session stay responsive beside
-jobs. The CPU half is done: no job runs on the desktop's CPUs, and medium and
-large jobs run at a lower priority ([design](../design.md#cpus-and-priority)).
-Whether to hold new jobs while the disk is busy is open.
+The owner asked that a desktop session stay responsive beside jobs. The CPUs are
+[taken care of](../sizes-and-priority.md#cpus-and-priority); whether to hold new
+jobs while the disk is busy is open.
 
-Measured that day while the desktop lagged and several sessions were building,
-one sample: disk pressure (`io some avg60` in `/proc/pressure/io`) 54%, CPU
-1.5%, 10.5 GB in swap, and an NVMe disk whose scheduler is `none`, where I/O
-priority does nothing. Free CPUs alone would not have helped then.
+Measured on 2026-12-23 while the desktop lagged and several sessions were
+building, one sample: disk pressure (`io some avg60` in `/proc/pressure/io`)
+54%, CPU 1.5%, 10.5 GB in swap, and an NVMe disk whose scheduler is `none`,
+where I/O priority does nothing. Free CPUs alone would not have helped then.
 
 What it costs:
 

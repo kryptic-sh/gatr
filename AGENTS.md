@@ -1,7 +1,7 @@
 # Repository instructions
 
 `gatr` is a machine-wide lock, built on the kernel's file locks, that keeps
-heavy agent work out of performance runs; [README.md](README.md) describes it.
+heavy agent work out of performance runs; [README.md](README.md) introduces it.
 Plans are listed in [docs/plan/README.md](docs/plan/README.md), open work in
 [docs/backlog/README.md](docs/backlog/README.md) and the topic docs in
 [docs/README.md](docs/README.md):
@@ -10,6 +10,20 @@ Plans are listed in [docs/plan/README.md](docs/plan/README.md), open work in
   dependency, or CI and the release.
 - [docs/platforms.md](docs/platforms.md): read before changing `src/sys/`,
   `src/limit.rs` or other per-OS code.
+- [docs/commands.md](docs/commands.md): read before changing an option, a
+  message, an exit status or an environment variable.
+- [docs/sizes-and-priority.md](docs/sizes-and-priority.md): read before changing
+  `src/size.rs`, `share.rs`, `budget.rs`, `rank.rs` or `turns.rs`.
+- [docs/gpu-lock.md](docs/gpu-lock.md): read before changing `src/gpu.rs` or who
+  waits for a card.
+- [docs/low-compute-mode.md](docs/low-compute-mode.md): read before changing
+  `src/mode.rs` or what `gatr mode` does to running jobs.
+- [docs/locking.md](docs/locking.md): read before changing `src/gate.rs` or
+  `queue.rs`, or what counts as inside a job.
+- [docs/windows-commands.md](docs/windows-commands.md): read before changing
+  `src/resolve.rs`.
+- [docs/installation.md](docs/installation.md): read before changing what a
+  release builds or a package installs.
 
 <!-- org-rules:start -->
 <!-- This block comes from kryptic-sh/template: edit it there, not here. -->
@@ -360,9 +374,9 @@ RUSTFLAGS=-Zsanitizer=address RUSTDOCFLAGS=-Zsanitizer=address cargo +nightly te
 - Miri runs the unit tests of every module outside `sys`; one it cannot run
   takes `cfg_attr(miri, ignore = "…")` with the reason.
 - Exit statuses are a public interface: `src/exit.rs`, `src/run.rs` (126
-  and 127) and the "Exit statuses" table in `README.md` change together.
+  and 127) and the "Exit statuses" table in `docs/commands.md` change together.
 - Environment variables are `GATR_*` (test knobs `GATR_TEST_*`); the user-facing
-  ones are tabled in `README.md`. There is no config file.
+  ones are tabled in `docs/commands.md`. There is no config file.
 - The crate excludes `docs/`, `pkg/`, `scripts/` and `.github/` (`Cargo.toml`),
   so code and tests must not read them.
 - Push nothing to `main` between a release's bump commit and its tag: a newer

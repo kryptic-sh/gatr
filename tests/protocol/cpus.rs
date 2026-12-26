@@ -5,7 +5,7 @@ use super::*;
 
 pub const SIZES: [&str; 3] = ["small", "medium", "large"];
 
-/// Fewer than this and nothing is set aside, as the README gives it.
+/// Fewer than this and nothing is set aside.
 const SHARED_LEAST: usize = 6;
 
 /// How many of `cpus` CPUs the medium and large jobs share.

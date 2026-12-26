@@ -8,4 +8,7 @@
 from reports of what those harnesses export, and no Codex marker is known.
 
 To confirm, read each harness's source for the variables it exports to child
-commands. Until then a wrong guess only mislabels `status` output.
+commands. Until then a wrong agent marker only mislabels `status` output, but a
+missing session id also changes whose turn it is: such jobs take turns by
+repository (`rank::FairnessKey`), so two sessions of that harness in one
+repository count as one.

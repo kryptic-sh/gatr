@@ -1,9 +1,11 @@
 # Platforms
 
 What the per-OS code (`src/sys/`, `src/limit.rs`) rests on and does not say
-itself. The user's view is
-[README.md](../README.md#platform--privilege-limitations). A Linux build
-compiles neither the Windows nor the macOS arms: only CI checks them.
+itself. The user's view is in
+[Sizes and priority](sizes-and-priority.md#cpus-and-priority),
+[Low compute mode](low-compute-mode.md) and
+[Commands on Windows](windows-commands.md). A Linux build compiles neither the
+Windows nor the macOS arms: only CI checks them.
 
 ## Linux
 
@@ -12,6 +14,8 @@ compiles neither the Windows nor the macOS arms: only CI checks them.
   their `MAJOR:MINOR:INODE`. The `ino:` line (Linux 5.14+) is not needed. A
   kernel without `lock:` lines finds no members, and `gatr mode` then logs a
   WARNING for each running job.
+- A job's processes are those members and everything they started. A thread's
+  CPUs, niceness and I/O priority are its own, so a switch changes each thread.
 - Listing `/proc/<pid>/task` while other threads exit can skip entries, so no
   unit test asserts that a thread is listed: one was flaky under the parallel
   test runner. `limit` looks again while a look still changes something.
@@ -34,6 +38,9 @@ compiles neither the Windows nor the macOS arms: only CI checks them.
 
 ## Linux and macOS
 
+- A child counts as part of a job only if it started no earlier than its parent
+  (`limit::job_members`), so a parent's pid that is reused during the look does
+  not adopt the children of another process.
 - A process forked from one not yet limited, after `gatr mode`'s last look
   (`limit::MAX_LOOKS`), keeps normal limits until it ends. Reasoned, not
   observed.
@@ -44,6 +51,13 @@ compiles neither the Windows nor the macOS arms: only CI checks them.
 
 ## macOS
 
+- A job's processes are its `gatr job`, every process that holds its entry lock
+  through a descriptor that survives `exec`, and everything they started. So a
+  process outside the job that opened the entry's lock file without
+  close-on-exec is changed too, with its descendants.
+- Start times are wall-clock times. A clock set back between the start of a
+  job's process and that of its child can leave the child out of the job: it
+  misses the limits, and nothing outside the job is changed for it.
 - From the XNU source: `setpriority(PRIO_DARWIN_PROCESS)` (`do_background_proc`
   in `bsd/kern/kern_resource.c`) sets the internal darwinbg policy when a
   process targets itself, and the external one when it targets another pid.

@@ -18,8 +18,9 @@ and this project adheres to
   removes the old `budget` file.
 - The default limit on jobs has changed. It was `CPUs / 2` jobs of any kind; now
   medium and large jobs have one each, 7 and 3 on 32 CPUs with enough memory
-  (the README says how they are counted), so fewer run at once except on a
-  machine with few CPUs. A job without `--size` is medium.
+  ([Sizes and priority](docs/sizes-and-priority.md) says how they are counted),
+  so fewer run at once except on a machine with few CPUs. A job without `--size`
+  is medium.
 - `gatr status` shows a `medium:` and a `large:` line in place of `budget:`, and
   `--json` a `lanes` object in place of `budget`. Each entry of `jobs` and
   `queue` has a `size`, null for a measurement or a nested job. A job's record

@@ -9,7 +9,7 @@ bind-mounts the same home does share the lock, as kernel locks do not depend on
 pid namespaces.
 
 **A state directory on a network filesystem is warned about, not refused,**
-though its locks are not dependable (README, "Network filesystems"). A FUSE
+though its locks are [not dependable](../locking.md#network-filesystems). A FUSE
 mount that locks locally works on one machine, and refusing would stop every
 agent on a machine whose home is mounted. Unixes other than Linux and macOS do
 not check (`sys::network_fs`).
@@ -23,6 +23,6 @@ Options, one choice for each:
   not reach into a VM.
 - Network state directory: keep warning, or refuse to run there.
 
-Recommendation: keep both and record them in `docs/design.md`: heavy work in WSL
-or a container can be started under the host's `gatr`, and `GATR_DIR` points a
-networked home at a local directory. A recommendation, not an answer.
+Recommendation: keep both and record them in [Design](../design.md): heavy work
+in WSL or a container can be started under the host's `gatr`, and `GATR_DIR`
+points a networked home at a local directory. A recommendation, not an answer.
