@@ -28,6 +28,7 @@ it can place its own.
 - The sessions share one machine, so the queue is fair between them.
 - Jobs leave 5 to 10% of the machine free, so that the desktop does not lag or
   freeze while agents work.
+- The GPU lock ([phase 09](09-gpu-lock.md)) ships in the same release.
 
 ## Sizes
 
@@ -137,7 +138,8 @@ is still on v0.1.1.
 2. CPUs, niceness and priority class per size, weighted shares and the headroom.
 3. Priority: ordering, ageing, `gatr priority`, the rule for measurements.
 4. Fairness between sessions and the memory limit.
-5. `status`, the waiting messages and the README rewrite around all of it.
+5. The GPU lock ([phase 09](09-gpu-lock.md)).
+6. `status`, the waiting messages and the README rewrite around all of it.
 
 Then the release, the upgrade of every machine, and last the global agent rules
 in the dotfiles repository, drafted with that session on 2026-12-26: rules that
@@ -178,10 +180,7 @@ with the owner's examples as the usual case.
 - From the sessions' input (2026-12-26), for later: a group whose jobs run one
   at a time, for steps that share a build directory; pausing a session's own
   queue; `gatr stop ID` for one's own job, as stopping the script around a
-  `gatr job` leaves the job running; a GPU lock ([phase 09](09-gpu-lock.md)),
-  asked for by both infr sessions. Until that lock exists the README and the
-  agent rules say that GPU work is never small, since any number of small jobs
-  run at once, and that sizes do not keep two GPU jobs apart.
+  `gatr job` leaves the job running.
 - Hybrid CPUs and SMT: which cores a share lands on can change a job's speed.
   State it in the README.
 - Work in a container daemon is outside the job's process tree, so CPU limits do

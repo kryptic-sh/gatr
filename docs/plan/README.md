@@ -13,7 +13,7 @@ they are done.
 - 06 — Packaging, release, and dotfiles handoff — done
 - 07 — Fair queue between jobs and measurements — done
 - [08 — A memory cap for all jobs together](08-job-budget.md) — in progress
-- [09 — A GPU lock](09-gpu-lock.md) — planned
+- [09 — A GPU lock](09-gpu-lock.md) — in progress, a slice of 15
 - [10 — Jobs that do not block the caller](10-detached-jobs.md) — planned
 - [11 — Start estimates and a history log](11-status-eta-and-history.md) —
   planned
@@ -21,5 +21,5 @@ they are done.
 - [13 — Show jobs blocked on a build directory lock](13-cargo-lock-visibility.md)
   — planned
 - [14 — Refactor: modules, long functions, names and idiom](14-refactor.md) —
-  planned, goes after 15 and before 09–13
+  planned, goes after 15 and before 10–13
 - [15 — Job sizes and queue priority](15-job-sizes.md) — in progress, goes first
