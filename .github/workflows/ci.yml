@@ -182,6 +182,15 @@ jobs:
           nextest-args: --no-fail-fast
           cache-on-failure: 'false'
       - *smoke
+      # Whether a runner lets gatr read the disk's counters is not known, so the
+      # test of that passes without. This tells which it is, and fails for
+      # neither.
+      - name: Show what gatr sees of the disk here
+        if: ${{ !cancelled() && steps.checks.outputs.setup-ok == 'true' }}
+        shell: bash
+        run: |
+          export GATR_DIR="$RUNNER_TEMP/gatr-disk"
+          target/debug/gatr status | grep '^disk: '
       # PowerShell mangled agent-lock.ps1's arguments (it ate `--` and read
       # 007 as the number 7); a native exe must get both as typed. The command
       # is cmd.exe copied as `--what.exe` (`/d` skips AutoRun): were the `--`

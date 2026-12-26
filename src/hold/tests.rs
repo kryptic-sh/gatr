@@ -1,6 +1,6 @@
 use super::*;
 use crate::budget::{Admission, Admitted, Machine, Waiting, admit};
-use crate::disk::{Directory, MeanLoad};
+use crate::disk::{COUNTERS_MAY_HOLD, Directory, MeanLoad};
 use crate::gpu::Gpu;
 use crate::queue::{Ticket, TicketRecord, WaiterKind, now_nanos};
 use crate::rank::Priority;
@@ -18,6 +18,17 @@ const BUSY: Option<Busy> = Some(Busy {
         requests_in_flight: 8.0,
     },
 });
+
+/// By the disk under the crate, so it can fail only on a system where the
+/// counters may not hold a job.
+#[test]
+#[cfg_attr(miri, ignore = "finding the disk makes system calls that Miri lacks")]
+fn a_job_looks_at_no_disk_that_may_not_hold_it() {
+    let mut holding = Holding::default();
+    holding.read_disk();
+    let watch = holding.watch.expect("made at the first look");
+    assert!(COUNTERS_MAY_HOLD || watch.is_empty());
+}
 
 /// A state directory in which jobs ask to be admitted.
 struct World {

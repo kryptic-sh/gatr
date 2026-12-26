@@ -119,8 +119,9 @@ from `/proc/diskstats` (`sys::linux::Disk`). Which fields it reads is said at
 
 ## Windows
 
-- The load of a disk is not measured yet, only its free space. That and the size
-  are what `GetDiskFreeSpaceExW` gives for the user, so a quota counts.
+- The free space of a disk and the size are what `GetDiskFreeSpaceExW` gives for
+  the user, so a quota counts. Its load [is measured](#the-disk-on-windows), but
+  holds no job back yet.
 - A `LockFileEx` lock is freed when the process that took it dies, though a
   child still holds an inherited handle
   (`a_lock_outlives_its_taker_only_on_unix`), which is why a job runs in a job
@@ -159,3 +160,52 @@ from `/proc/diskstats` (`sys::linux::Disk`). Which fields it reads is said at
   Unix one does with `GATR_JOB_FD`. No Windows shell can close an inherited
   handle by its value, and a program that closed it would still run in the job
   object.
+
+### The disk on Windows
+
+`sys::windows::disk` reads the counters of the whole physical disk, with
+`IOCTL_DISK_PERFORMANCE` on `\\.\PhysicalDriveN`. So far they are only shown, by
+`gatr status` and at a measurement: none of this has been compared with a real
+machine's own figures yet
+([what to check](backlog/windows-unchecked.md#the-load-of-a-disk)), and until
+then `COUNTERS_MAY_HOLD` in `src/disk.rs` keeps them from holding a job. What
+follows is from Microsoft's documentation where it is linked, else reasoned.
+
+- **From a path to its disk:** the path's volume by its GUID
+  (`GetFinalPathNameByHandleW`), which sees through links, folders that a volume
+  is mounted in and `SUBST` drives; then the volume's disk
+  (`IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`).
+- **No administrator needed:** the handles have no access right, which
+  [`CreateFileW`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew#physical-disks-and-volumes)
+  allows "for reading statistics", and the control codes used ask for none
+  (`FILE_ANY_ACCESS`).
+- **The times are in units of 100 ns.** The page for programs does not say so,
+  but that
+  [for drivers](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntdddisk/ns-ntdddisk-_disk_performance)
+  does. [psutil](https://github.com/giampaolo/psutil/issues/1012) settled on the
+  same by comparing them with `perfmon`, and
+  [gopsutil](https://github.com/shirou/gopsutil/blob/master/disk/disk_windows.go)
+  converts them so. `gatr` counts them in whole milliseconds, so the latency can
+  be off as on Linux.
+- **The requests in flight** are `QueueDepth`, a snapshot by the same page, and
+  again the mean of two looks.
+- **The counters can be off.** The call
+  [turns them on](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntdddisk/ni-ntdddisk-ioctl_disk_performance)
+  where it may. Each call adds a reference that `gatr` never gives back, so they
+  stay on, as with psutil and gopsutil. gopsutil notes that it is refused on
+  Windows Server 2016 unless `EnableCounterForIoctl` is set for the partition
+  manager in the registry, which `gatr` does not touch. Then the load is not
+  measured, nor is that of a disk that has never counted a request, as it would
+  look idle.
+- **The requests are counted in 32 bits,** so that counter wraps. The one
+  reading across that is not measured.
+- **A volume on several disks** (spanned, striped or mirrored) is not measured,
+  as no one disk's load is its own. One of Storage Spaces is on a virtual disk,
+  which has counters of its own, as an md device has on Linux. So is one in a
+  virtual disk file, as a Dev Drive can be: requests to the disk below that come
+  from elsewhere are not seen.
+- **Not measured** either: network drives, and drives that the mount manager
+  does not know, as those of some RAM disks.
+- **A disk spins** unless it says that it has no seek penalty
+  (`StorageDeviceSeekPenaltyProperty`).
+- There is no pressure as on Linux.

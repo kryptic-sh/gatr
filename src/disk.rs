@@ -54,6 +54,11 @@ const SPINNING_THRESHOLD: Threshold = Threshold {
     requests_in_flight: 2.0,
 };
 
+/// Whether a job may be held by what the counters of a disk say. Not on Windows:
+/// there they are only shown, until someone has compared them on a real machine
+/// with what Windows itself says (docs/backlog/windows-unchecked.md).
+pub const COUNTERS_MAY_HOLD: bool = !cfg!(windows);
+
 /// The share of the time in which some task waited for a disk below which no
 /// disk is busy for a job, whatever its load: hardly anybody waits for it.
 const LOW_PRESSURE_PERCENT: f64 = 10.0;
@@ -246,6 +251,14 @@ impl Source {
             Self::Counters(_) | Self::Test(_) => SOLID_STATE_THRESHOLD,
         }
     }
+
+    /// Whether its load may hold a job.
+    fn may_hold(&self) -> bool {
+        match self {
+            Self::Counters(_) => COUNTERS_MAY_HOLD,
+            Self::Test(_) => true,
+        }
+    }
 }
 
 /// A disk with the loads seen on it, and when.
@@ -268,6 +281,26 @@ impl Watch {
     /// The disks of [`directories`]. May log.
     pub fn new() -> Self {
         Self::of(directories(), TestDisk::from_env().as_ref())
+    }
+
+    /// Those of them whose load may hold a job: none where [`COUNTERS_MAY_HOLD`]
+    /// says so, so that no job spends time on a look that means nothing. May log.
+    pub fn for_a_job() -> Self {
+        let test = TestDisk::from_env();
+        Self::that_may_hold(directories(), test.as_ref(), COUNTERS_MAY_HOLD)
+    }
+
+    /// [`for_a_job`](Self::for_a_job), where `counters_may_hold` says whether
+    /// disks other than those of a `test` may hold one.
+    fn that_may_hold(
+        directories: impl Iterator<Item = (Directory, PathBuf)>,
+        test: Option<&TestDisk>,
+        counters_may_hold: bool,
+    ) -> Self {
+        if test.is_none() && !counters_may_hold {
+            return Self { disks: Vec::new() };
+        }
+        Self::of(directories, test)
     }
 
     fn of(
@@ -295,13 +328,13 @@ impl Watch {
     /// Look at the disks for a job, which takes [`LOOKS_APART`] where the load of
     /// one can be measured, so for a caller that holds no lock. Returns the first
     /// that is busy now, by this look and the earlier ones, unless the pressure is
-    /// low.
+    /// low. One that may not hold a job ([`COUNTERS_MAY_HOLD`]) is not busy for it.
     pub fn look(&mut self) -> Option<Busy> {
         let pressure_percent = self.take_loads();
         if pressure_percent.is_some_and(|percent| percent < LOW_PRESSURE_PERCENT) {
             return None;
         }
-        self.first_busy()
+        self.first_busy(Source::may_hold)
     }
 
     /// Look at the disks for a measurement so many times, one after the other, and
@@ -315,7 +348,7 @@ impl Watch {
         for _ in 0..looks {
             self.take_loads();
         }
-        self.first_busy()
+        self.first_busy(|_| true)
     }
 
     /// Take in the load that each disk has now. Returns the pressure, if it is
@@ -346,14 +379,21 @@ impl Watch {
         pressure_percent
     }
 
-    /// The first disk whose loads are over its threshold.
-    fn first_busy(&self) -> Option<Busy> {
-        self.disks.iter().find_map(|disk| {
+    /// The first disk that `counts` and whose loads are over its threshold.
+    fn first_busy(&self, counts: impl Fn(&Source) -> bool) -> Option<Busy> {
+        let mut disks = self.disks.iter().filter(|disk| counts(&disk.source));
+        disks.find_map(|disk| {
             Some(Busy {
                 directory: disk.directory,
                 load: busy(&disk.loads, disk.threshold)?,
             })
         })
+    }
+
+    /// Whether there is no disk to look at, so that a look takes no time.
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.disks.is_empty()
     }
 
     /// The mean load of each disk whose load the looks measured, and the first
@@ -363,10 +403,22 @@ impl Watch {
         self.disks.iter().filter_map(load)
     }
 
+    /// The disk of the working directory.
+    fn working(&self) -> Option<&Watched> {
+        let mut disks = self.disks.iter();
+        disks.find(|disk| disk.directory == Directory::Working)
+    }
+
+    /// Whether the load of the disk of the working directory is measured, but may
+    /// not hold a job.
+    pub fn only_shows_here(&self) -> bool {
+        self.working()
+            .is_some_and(|disk| !disk.loads.is_empty() && !disk.source.may_hold())
+    }
+
     /// The disk of the working directory, as the last look that found it saw it.
     pub fn here(&self) -> Reading {
-        let mut disks = self.disks.iter();
-        let disk = disks.find(|disk| disk.directory == Directory::Working);
+        let disk = self.working();
         let space = match disk.map(|disk| &disk.source) {
             Some(Source::Test(test)) => test.read().reading.space,
             Some(Source::Counters(_)) | None => sys::disk_space(Path::new(".")).ok(),
@@ -796,6 +848,52 @@ mod tests {
         assert!(null.is_spinning());
         let threshold = Source::Counters(null).threshold();
         assert_eq!(threshold.latency_ms, SPINNING_THRESHOLD.latency_ms);
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn a_disk_whose_counters_nobody_checked_holds_no_job_and_is_remarked_on() {
+        #[cfg(target_os = "linux")]
+        let disk = sys::Disk::numbered("0:0").unwrap();
+        #[cfg(windows)]
+        let disk = sys::Disk::numbered(u32::MAX);
+        let busy_with = |source| Watch {
+            disks: vec![Watched {
+                directory: Directory::Working,
+                source,
+                threshold: SOLID_STATE_THRESHOLD,
+                loads: vec![(Instant::now(), BUSY)],
+            }],
+        };
+        let checked = cfg!(target_os = "linux");
+        let test = TestDisk::File("disk".into());
+        for (source, holds) in [
+            (Source::Counters(disk), checked),
+            (Source::Test(test), true),
+        ] {
+            let watch = busy_with(source.clone());
+            let for_a_job = watch.first_busy(Source::may_hold);
+            assert_eq!(for_a_job.is_some(), holds, "{source:?}");
+            assert_eq!(watch.only_shows_here(), !holds, "{source:?}");
+            assert!(watch.first_busy(|_| true).is_some(), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn a_job_looks_for_its_disks_only_where_their_load_may_hold_it() {
+        let watch_for = |test: Option<&TestDisk>, counters_may_hold| {
+            let mut asked = false;
+            let directories = iter::from_fn(|| {
+                asked = true;
+                None
+            });
+            Watch::that_may_hold(directories, test, counters_may_hold);
+            asked
+        };
+        let test = TestDisk::File("disk".into());
+        assert!(!watch_for(None, false));
+        assert!(watch_for(None, true));
+        assert!(watch_for(Some(&test), false), "a test sets the load");
     }
 
     /// A watch of directories below a new one, each with its reading in a file

@@ -1,7 +1,7 @@
 //! Windows: a detached holder, a console control handler while a command
 //! runs, the job objects that keep a job's entry alive and carry its limits,
-//! the kind of drive the state lives on, where the Windows directory is, and
-//! the machine's memory.
+//! the kind of drive the state lives on, where the Windows directory is, the
+//! machine's memory, and a disk's counters (`disk.rs`).
 //!
 //! Not run locally: CI's windows runner is the only verification.
 
@@ -42,6 +42,10 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::core::BOOL;
 
 use super::DiskSpace;
+
+mod disk;
+
+pub use disk::Disk;
 
 // Process creation flags (winbase.h), fixed by the Win32 ABI.
 const DETACHED_PROCESS: u32 = 0x0000_0008;

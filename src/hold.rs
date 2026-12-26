@@ -6,7 +6,8 @@
 //!   queued measurement waits for ([`Turns::measurement_waits_for`]): a few of
 //!   those could hold it up one after the other.
 //! - **When:** its own looks at its disks say that one is busy. A disk whose
-//!   load is not known is not.
+//!   load is not known is not, nor is any yet on Windows, where none is looked at
+//!   ([`COUNTERS_MAY_HOLD`](crate::disk::COUNTERS_MAY_HOLD)).
 //! - **How long:** for [`HoldTimes::longest`] at most. The load may come from
 //!   outside `gatr`, and would keep it waiting for good. That time runs from when
 //!   the job was first held, or first queued behind a job that was, in its lane
@@ -296,7 +297,7 @@ impl Holding {
 
     /// Look at the disk, holding no lock, for the next time it asks.
     pub fn read_disk(&mut self) {
-        let busy = self.watch.get_or_insert_with(Watch::new).look();
+        let busy = self.watch.get_or_insert_with(Watch::for_a_job).look();
         self.seen = Some((Instant::now(), busy.map_or(Seen::Free, Seen::Busy)));
     }
 

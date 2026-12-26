@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use super::{Status, paths};
 use crate::budget::{Machine, read_limit, running, write_limit};
 use crate::cli::{LimitArg, LimitCommand};
+use crate::disk::COUNTERS_MAY_HOLD;
 use crate::exit;
 use crate::gate::scan_jobs;
 use crate::hold::DiskLimit;
@@ -23,7 +24,8 @@ pub fn limit(limit: LimitCommand) -> Result<Status, Status> {
     }
 }
 
-/// Show whether a busy disk holds jobs back, or set it.
+/// Show whether a busy disk holds jobs back, or set it. Says so where it holds
+/// none back yet whatever is set.
 fn disk_limit(want: Option<DiskLimit>) -> Result<Status, Status> {
     let paths = paths()?;
     let set = match want {
@@ -39,6 +41,12 @@ fn disk_limit(want: Option<DiskLimit>) -> Result<Status, Status> {
             want
         }
     };
+    if set == DiskLimit::On && !COUNTERS_MAY_HOLD {
+        log!(
+            "on Windows a busy disk holds no job back yet, whatever is set: `gatr status` only \
+             shows its load"
+        );
+    }
     print(set)
 }
 

@@ -19,9 +19,9 @@ rounds are shown as hyperfine printed them.
 
 No later version has been measured, and neither have
 [Windows and macOS](backlog/benchmarks-other-oses.md). Since then `gatr status`
-also watches the disk for a tenth of a second on Linux (`LOOKS_APART` in
-`src/disk.rs`), and `gatr perf` does so several times (`src/cmd/disk_load.rs`),
-which the times below do not have.
+also watches the disk for a tenth of a second on Linux and Windows
+(`LOOKS_APART` in `src/disk.rs`), and `gatr perf` does so several times
+(`src/cmd/disk_load.rs`), which the times below do not have.
 
 ## `job -- true`
 

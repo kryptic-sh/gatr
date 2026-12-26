@@ -296,8 +296,8 @@ fn card_line(view: &CardView, report: &Report) -> String {
 }
 
 /// `disk: 12.34 ms a request, 4.1 in flight, 219.4 GiB free`, or what of it is
-/// not measured, whether the space is low, and what is wrong with its limit or
-/// that it is off.
+/// not measured, whether the space is low, what is wrong with its limit or that
+/// it is off, and whether the load is only shown.
 fn disk_line(disk: &DiskView) -> String {
     let load = disk.requests_in_flight.map_or_else(
         || "load not measured".to_owned(),
@@ -326,7 +326,12 @@ fn disk_line(disk: &DiskView) -> String {
         (DiskLimit::Off, false) => " (limit off: it holds no job back)".to_owned(),
         (DiskLimit::On, false) => String::new(),
     };
-    format!("disk: {load}, {free}{low}{limit}\n")
+    let only_shown = if disk.only_shown && disk.limit == DiskLimit::On {
+        " (only shown: on Windows it holds no job back yet)"
+    } else {
+        ""
+    };
+    format!("disk: {load}, {free}{low}{limit}{only_shown}\n")
 }
 
 fn job_row(job: &JobEntry, now: u64) -> [String; 10] {

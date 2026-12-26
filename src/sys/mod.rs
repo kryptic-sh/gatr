@@ -70,12 +70,12 @@ pub fn io_pressure_percent() -> Option<f64> {
     None
 }
 
-/// A disk whose counters can be read: none yet outside Linux.
-#[cfg(not(target_os = "linux"))]
+/// A disk whose counters can be read: none yet on macOS and other Unixes.
+#[cfg(not(any(target_os = "linux", windows)))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Disk {}
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 impl Disk {
     /// Always `None`: not measured.
     pub fn of(_path: &std::path::Path) -> Option<Self> {

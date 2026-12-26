@@ -3,8 +3,10 @@
 Builds share a disk as well as the CPUs. When it can no longer keep up, each
 further build slows down all of them. So a medium or large job that could start
 now waits for a while if its disk is busy and another medium or large job runs.
-The load of a disk is [measured on Linux only](platforms.md#the-disk) so far;
-where it is not measured, no job waits for it.
+So far this is so on Linux only. On Windows `gatr`
+[measures the load](platforms.md#the-disk-on-windows) and shows it, but no job
+waits for it until that has been checked on a real machine. On macOS it is not
+measured.
 
 No job waits for free space, but one [says when little is left](#low-space). A
 measurement never waits for the disk either, but
@@ -48,7 +50,7 @@ A disk is busy while both of these are over their threshold:
 - For a job, no disk is busy if in less than 10% of the last 10 seconds at least
   one task on the machine waited for a disk (`some avg10` in
   `/proc/pressure/io`).
-- A disk that Linux does not call an SSD counts as spinning.
+- A disk that the system does not call an SSD counts as spinning.
 - If no request finished between the two looks, those that were in flight have
   taken as long as the looks are apart, at least. That time counts then, so a
   disk that has stalled is busy.
@@ -85,6 +87,9 @@ gatr: waiting: the disk of the working directory is busy (20.00 ms a request, 8.
 `gatr limit disk off` turns the rule off for the whole machine, and
 `gatr limit disk on` turns it on again. Without either it is on. If the file
 that keeps this is damaged, it is on, and `gatr status` says so.
+
+On Windows no job waits for a busy disk yet, or even looks at it, whatever is
+set: `gatr limit disk` and `gatr status` say so.
 
 ## Measurements
 

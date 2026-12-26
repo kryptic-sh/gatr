@@ -14,20 +14,21 @@ and this project adheres to
   as `disk`: the mean time of a request (`latency_ms`), how many requests are in
   flight (`requests_in_flight`), the free space (`free_bytes`) and the size of
   the filesystem (`size_bytes`). It watches the disk for a tenth of a second, so
-  it takes that much longer. The first two are measured on Linux only so far;
-  macOS and Windows show the free space and the size.
-- Jobs wait for a busy disk (Linux only so far). A medium or large job that
-  could start waits while its disk is busy and another medium or large job runs,
-  for 5 minutes and 30 seconds at most. It says so, and so does `gatr status`;
-  in `--json` its `waits_for` is `disk`, with `held_until`, and `disk` says
-  which directory's disk is `busy`. `gatr limit disk off` turns this off for the
-  machine. How it decides is in
+  it takes that much longer. The first two are measured on Linux and Windows;
+  macOS shows the free space and the size.
+- Jobs wait for a busy disk (Linux only so far; on Windows its load is shown,
+  but holds no job back yet, and `gatr status` and `gatr limit disk` say so). A
+  medium or large job that could start waits while its disk is busy and another
+  medium or large job runs, for 5 minutes and 30 seconds at most. It says so,
+  and so does `gatr status`; in `--json` its `waits_for` is `disk`, with
+  `held_until`, and `disk` says which directory's disk is `busy`.
+  `gatr limit disk off` turns this off for the machine. How it decides is in
   [Waiting for a busy disk](https://github.com/kryptic-sh/gatr/blob/main/docs/busy-disk.md).
 - A medium or large job says when it starts with little disk space left, for its
   working directory, `CARGO_TARGET_DIR` or `TMPDIR`: less than 50 GiB, or less
   than 5% of the filesystem if that is lower. It runs all the same.
   `gatr status` marks low space too, and `--json` has it as `low` in `disk`.
-- `gatr perf` says on stderr how busy its disks are (Linux only so far), just
+- `gatr perf` says on stderr how busy its disks are (Linux and Windows), just
   before it starts the command and when that has ended, and remarks at the start
   if one is so busy that the numbers may suffer. The writes of earlier jobs can
   go on for minutes after them. It does not wait for the disk, and the exit

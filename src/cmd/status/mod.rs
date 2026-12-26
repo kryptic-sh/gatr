@@ -24,7 +24,7 @@ use serde::Serialize;
 use super::enclosing::{Enclosing, Outer};
 use super::{Status, paths};
 use crate::budget::{self, Look, Machine, Waiting, look, read_limit_quietly};
-use crate::disk::{self, Directory, Reading, Watch};
+use crate::disk::{self, Directory, Watch};
 use crate::exit;
 use crate::gate::{JobState, JobView, gate_held, holder, refused_in, scan_jobs_quietly};
 use crate::gpu::{CardName, Gpu};
@@ -317,11 +317,16 @@ struct DiskView {
     limit: DiskLimit,
     /// As for [`LaneView::damaged`].
     damaged: bool,
+    /// Whether the load is measured but holds no job back, whatever the limit
+    /// ([`Watch::only_shows_here`]). For the text alone.
+    #[serde(skip)]
+    only_shown: bool,
 }
 
-/// The disk as it was just `read`, and the directory whose disk is `busy` for a
+/// The disk as `watch` just saw it, and the directory whose disk is `busy` for a
 /// new job. A damaged limit file is logged.
-fn disk_view(paths: &Paths, read: Reading, busy: Option<Directory>) -> DiskView {
+fn disk_view(paths: &Paths, watch: &Watch, busy: Option<Directory>) -> DiskView {
+    let read = watch.here();
     let (limit, warning) = DiskLimit::read_quietly(paths);
     if let Some(warning) = &warning {
         log!("{warning}");
@@ -335,6 +340,7 @@ fn disk_view(paths: &Paths, read: Reading, busy: Option<Directory>) -> DiskView 
         busy,
         limit,
         damaged: warning.is_some(),
+        only_shown: watch.only_shows_here(),
     }
 }
 
@@ -381,7 +387,7 @@ fn report(paths: &Paths) -> Result<Report, Status> {
     // time than passes between the two looks at the disk.
     let mut watch = Watch::new();
     let busy = watch.look().map(|busy| busy.directory);
-    let disk = disk_view(paths, watch.here(), busy);
+    let disk = disk_view(paths, &watch, busy);
     let mode = read_mode(paths);
     let machine = Machine::with_cpus(cpu_count_outside(paths));
     // In this order: see the module doc.

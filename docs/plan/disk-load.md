@@ -25,14 +25,14 @@ Research of 2026-12-27, with two one-minute samples of a saturated NVMe disk:
   delegate to the user on the Arch machine checked (2026-12-24).
 - **A disk stays busy after its jobs:** 7.4 GB waited to be written at 35 MB/s.
 
-| System  | Source                                    | Open                                                             |
-| ------- | ----------------------------------------- | ---------------------------------------------------------------- |
-| Linux   | `/proc/diskstats`, by the path's disk     | btrfs and stacked devices; none on tmpfs or a network filesystem |
-| Windows | `IOCTL_DISK_PERFORMANCE`                  | whether a standard user may; units; the counters can be off      |
-| macOS   | IOKit, `IOBlockStorageDriver` total times | whether Apple Silicon's own SSD fills them in; needs `extern`s   |
+| System  | Source                                    | Open                                                                              |
+| ------- | ----------------------------------------- | --------------------------------------------------------------------------------- |
+| Linux   | `/proc/diskstats`, by the path's disk     | btrfs and stacked devices; none on tmpfs or a network filesystem                  |
+| Windows | `IOCTL_DISK_PERFORMANCE`                  | [the check on a real machine](../backlog/windows-unchecked.md#the-load-of-a-disk) |
+| macOS   | IOKit, `IOBlockStorageDriver` total times | whether Apple Silicon's own SSD fills them in; needs `extern`s                    |
 
-No new dependency: Windows needs two more features of `windows-sys`, and macOS a
-few declarations of our own in `src/sys/macos.rs`.
+No new dependency: macOS needs a few declarations of our own in
+`src/sys/macos.rs`.
 
 ## Rules
 
@@ -77,15 +77,20 @@ few declarations of our own in `src/sys/macos.rs`.
 
 1. **Read and show, Linux:** done. `gatr status` and `--json` show the latency,
    the depth and the free space of the disk it is asked on (`src/disk.rs`): the
-   whole disk, as swap on another partition slows a job too. The other systems
-   show only the free space
-   ([what the reading leaves out](../platforms.md#the-disk)).
+   whole disk, as swap on another partition slows a job too. macOS shows only
+   the free space ([what the reading leaves out](../platforms.md#the-disk)).
 2. **Hold, Linux:** done, on by default until the real run below has decided
    ([how it works](../busy-disk.md), [why](../design.md#a-busy-disk)).
 3. **Free space, every system:** done ([low space](../busy-disk.md#low-space)).
 4. **Measurements:** done ([what they say](../busy-disk.md#measurements)).
-5. **Windows**, then **macOS**, each checked on a real machine before it may
-   hold a job.
+5. **The other systems**, each checked on a real machine before it may hold a
+   job:
+   - **Windows** measures and shows the load
+     ([how](../platforms.md#the-disk-on-windows)). Left:
+     [the check](../backlog/windows-unchecked.md#the-load-of-a-disk). If it
+     passes, delete `COUNTERS_MAY_HOLD` in `src/disk.rs` with all that asks for
+     it.
+   - **macOS** is still to do.
 
 ## Tests
 

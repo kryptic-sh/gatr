@@ -94,7 +94,8 @@ fn status_shows_the_load_and_the_free_space_of_the_disk_and_what_is_not_measured
 }
 
 /// The real disk here, whatever it is: every figure is in `--json`, the
-/// free space is known, and the load is that of no other system than Linux.
+/// free space is known, the load is that of no other system than Linux and
+/// Windows, and on Windows the line says that it is only shown.
 #[test]
 fn the_disk_here_is_read_and_a_damaged_test_variable_changes_nothing() {
     let e = Env::new();
@@ -117,13 +118,20 @@ fn the_disk_here_is_read_and_a_damaged_test_variable_changes_nothing() {
         } else {
             ""
         };
-        assert!(line.ends_with(&format!(" {unit} free{low}")), "{line}");
+        let only_shown = if cfg!(windows) && !json["requests_in_flight"].is_null() {
+            " (only shown: on Windows it holds no job back yet)"
+        } else {
+            ""
+        };
+        let end = format!(" {unit} free{low}{only_shown}");
+        assert!(line.ends_with(&end), "{line}");
         assert!(bytes("free_bytes") > 0, "{json:#}");
         assert!(bytes("size_bytes") >= bytes("free_bytes"), "{json:#}");
         for figure in ["latency_ms", "requests_in_flight"] {
             let figure = json.get(figure).expect("each figure, measured or not");
             assert!(figure.is_null() || figure.as_f64().unwrap() >= 0.0);
-            assert!(figure.is_null() || cfg!(target_os = "linux"), "{json:#}");
+            let measured = cfg!(any(target_os = "linux", windows));
+            assert!(figure.is_null() || measured, "{json:#}");
         }
         let ignored = "gatr: ignoring GATR_TEST_DISK=junk: not a reading of a disk\n";
         assert_eq!(said, if set.is_some() { ignored } else { "" });
@@ -361,6 +369,19 @@ fn no_job_waits_for_a_disk_with_the_limit_off() {
     for (idx, name) in [(next, "next"), (held, "held"), (running, "running")] {
         finish(&e, idx, name);
     }
+}
+
+#[test]
+fn the_disk_limit_says_on_windows_alone_that_it_holds_no_job_back_yet() {
+    let e = Env::new();
+    let says = "on Windows a busy disk holds no job back yet";
+    assert_eq!(e.limit("disk", &["off"]), "off");
+    assert_eq!(e.limit("disk", &[]), "off");
+    assert!(!e.logged("limit", says), "{}", e.log("limit"));
+    assert_eq!(e.limit("disk", &["on"]), "on");
+    assert_eq!(e.limit("disk", &[]), "on");
+    let said = e.log("limit").matches(says).count();
+    assert_eq!(said, if cfg!(windows) { 2 } else { 0 });
 }
 
 #[test]
