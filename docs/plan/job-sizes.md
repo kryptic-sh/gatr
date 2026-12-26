@@ -16,11 +16,13 @@ it can place its own.
 ## Decided by the owner
 
 - Three sizes besides measurements. Small: prettier, docs changes and the like;
-  all small jobs share 2 CPUs and any number may run. Medium: lints, formatters
-  and the like. Large: full test suites and the like. Each size has its own CPU
-  affinity and priority. A measurement waits for the queue to drain, then runs
-  alone.
+  all small jobs share 2 CPUs and any number may run. Medium: lints and the
+  like. Large: full test suites and the like. Each size has its own CPU affinity
+  and priority. A measurement waits for the queue to drain, then runs alone.
 - A job without `--size` is medium.
+- A formatter over a whole repository is small, `cargo fmt` too, since it
+  compiles nothing. One over just the files an agent touched runs outside
+  `gatr`.
 - `--slots` and `gatr limit jobs` go; `gatr limit medium N|off` and
   `gatr limit large N|off` replace them.
 - Each job has a priority, waiting jobs run in priority order, and an agent can
