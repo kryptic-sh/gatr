@@ -2,8 +2,9 @@
 //! holder, signal and console-control handling while a command runs, reading
 //! a command's exit status, the priority, CPU and process-listing calls a job's
 //! limits need, telling a network filesystem (`network_fs`), the machine's
-//! memory (`total_memory`), and a disk's counters (`Disk`) and free space
-//! (`free_space`). The only module allowed `unsafe`.
+//! memory (`total_memory`), and a disk's counters (`Disk`), the wait for disks
+//! (`io_pressure_percent`) and free space (`free_space`). The only module
+//! allowed `unsafe`.
 
 #[cfg(unix)]
 mod unix;
@@ -18,7 +19,7 @@ pub use windows::*;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{Disk, network_fs, total_memory};
+pub use linux::{Disk, io_pressure_percent, network_fs, total_memory};
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -51,8 +52,15 @@ pub struct DiskCounters {
     pub in_flight: u64,
 }
 
+/// Only Linux tells it.
+#[cfg(not(target_os = "linux"))]
+pub fn io_pressure_percent() -> Option<f64> {
+    None
+}
+
 /// A disk whose counters can be read: none yet outside Linux.
 #[cfg(not(target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Disk {}
 
 #[cfg(not(target_os = "linux"))]
@@ -63,6 +71,10 @@ impl Disk {
     }
 
     pub fn counters(&self) -> Option<DiskCounters> {
+        match *self {}
+    }
+
+    pub fn is_spinning(&self) -> bool {
         match *self {}
     }
 }

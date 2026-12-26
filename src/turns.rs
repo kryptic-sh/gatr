@@ -47,12 +47,15 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::gate::{JobState, JobView, scan_jobs_quietly};
 use crate::gpu::Gpu;
-use crate::queue::{TicketView, WaiterKind, Watched, now_nanos, queued_jobs, scan_queue_quietly};
+use crate::queue::{
+    NANOS_PER_SEC, TicketView, WaiterKind, Watched, now_nanos, queued_jobs, scan_queue_quietly,
+};
 use crate::rank::{LastServed, Priority, Waiter, WaitingJob};
 use crate::size::{Lane, Size};
 use crate::state::{Owner, Paths, read_json, write_json};
@@ -320,6 +323,46 @@ impl Turns {
             .any(|j| j.state != JobState::Ended && Some(&j.id) == owner.nested_in.as_ref())
     }
 
+    /// How long ago the last of the medium and large jobs that run was let in, to
+    /// the second; `None` when none runs. One of gatr 0.2.0 or older, which
+    /// records only when it came, is taken to have been let in then.
+    pub fn last_let_in_ago(&self) -> Option<Duration> {
+        let now = self.now_nanos / NANOS_PER_SEC;
+        let running = self.jobs.iter().filter(|j| j.state != JobState::Ended);
+        running
+            .filter_map(|j| j.owner.as_ref())
+            .filter(|owner| owner.lane().is_some())
+            .map(|owner| now.saturating_sub(owner.admitted.unwrap_or(owner.started)))
+            .min()
+            .map(Duration::from_secs)
+    }
+
+    /// Whether a queued measurement can wait for job `me`, which `owner`
+    /// describes: it lets that go first, or another that wants the same lane, or
+    /// a card too. That one may be behind this one, though the measurement goes
+    /// before this one, as jobs go among themselves in another order. Any two
+    /// cards count as the same, as a waiter for every card links them all.
+    /// A measurement that goes by arrival (see the module doc) may wait for
+    /// anyone, and so may one without a readable record.
+    pub fn measurement_waits_for(&self, owner: &Owner, me: Waiter<'_>) -> bool {
+        let alike = |t: &TicketView| {
+            t.record.as_ref().is_none_or(|record| {
+                let other = &record.owner;
+                (other.lane().is_some() && other.lane() == owner.lane())
+                    || (other.gpu.is_some() && owner.gpu.is_some())
+            })
+        };
+        let goes_before = |measurement: Waiter<'_>| {
+            self.job(owner, me)
+                .is_none_or(|job| job.goes_before_measurement(&measurement, self.now_nanos))
+                || self.jobs_first(measurement).into_iter().any(alike)
+        };
+        self.queue
+            .iter()
+            .filter(|t| t.kind == WaiterKind::Measurement && t.counts(self.watched))
+            .any(|t| t.goes_by_arrival() || t.waiter().is_none_or(goes_before))
+    }
+
     /// What keeps waiting job `me`, which `owner` describes, from starting: see
     /// the module doc. `None` for one that needs only a place in its lane, if
     /// that. A waiter that goes by arrival is never in the way (see the module
@@ -332,6 +375,26 @@ impl Turns {
         held_back
             .lane_obstacle(owner)
             .or_else(|| held_back.card_obstacle(owner))
+    }
+
+    /// Those that job `me`, which `owner` describes, is queued behind and that
+    /// can be next themselves: the first of its lane, and if it wants a card, all
+    /// that hold one back.
+    pub fn first_ahead(&self, owner: &Owner, me: Waiter<'_>) -> Vec<&TicketView> {
+        let held_back = self.held_back_before(owner, me);
+        let mut lanes = held_back.lanes.iter();
+        let first = lanes.find(|(lane, _)| Some(*lane) == owner.lane());
+        let cards = held_back.cards.iter().filter(|_| owner.gpu.is_some());
+        first
+            .map(|(_, t)| *t)
+            .into_iter()
+            .chain(cards.map(|(_, t)| *t))
+            .collect()
+    }
+
+    /// Until when waiter `id` has said that its disk holds it back.
+    pub fn held_until(&self, id: &str) -> Option<u64> {
+        self.ticket(id)?.record.as_ref()?.held_until
     }
 
     /// How many waiting jobs go before `me`, which `owner` describes, for its

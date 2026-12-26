@@ -95,6 +95,51 @@ and `serde_json` for the records; `rustix` on Unix; `windows-sys` on Windows;
   could wait for each other; leaving out only the later ones would still allow a
   circle through a third.
 
+## A busy disk
+
+[Waiting for a busy disk](busy-disk.md) has the rule.
+
+- **The load decides, not the pressure or the utilisation.** One blocked task on
+  an idle machine can dominate `/proc/pressure/io` (a stray `find /` kept it
+  near 60%), and it swung from 11% to 85% while the throughput of a saturated
+  disk stayed flat (2026-12-27). Low pressure does show that the disk is free.
+  Utilisation counts any request in flight, so it stands at 100% on a parallel
+  disk with room to spare.
+- **Never on a guess.** What cannot be measured keeps no job waiting.
+- **A job goes by its own looks,** made while it waits. Declined: a daemon, or
+  readings that the jobs share in a file, as every job would have to trust how
+  old they are. `gatr status` has no looks of a waiting job, so that writes on
+  its ticket until when it waits at most.
+- **The disk is read last, and holding no lock.** A look takes a tenth of a
+  second, and a lock held for that long would keep every other job from
+  starting. So `admit` answers that the disk has to be looked at, and decides
+  everything anew when the job asks again. The job has its ticket by then, so
+  none that comes later takes its place meanwhile. One behind it asks again
+  after 50 ms rather than a whole poll, or jobs that arrive together would start
+  a second apart. One further back waits 50 ms for each job ahead of it, so that
+  a long queue does not keep the lock busy. If nothing moves for a whole poll,
+  they go back to that.
+- **Time behind a held job counts as a hold,** so that a queue stands once. If
+  each job had 5 minutes of its own, 20 short jobs behind a load from outside
+  `gatr` would take about 100 minutes.
+- **Starts stay apart after that,** or all those jobs would start at once on the
+  disk that is still busy. That wait has a bound of its own, 30 seconds: a
+  steady stream of starts on another disk could hold a job for good.
+- **The five minutes run on** while a job waits for something else. Stopping
+  them would need a clock that each reason to wait starts and stops. The price
+  is that a job which then waits long for a place is no longer held by a busy
+  disk, only kept apart from the last start.
+- **A measurement can wait for a job that it goes before.** Jobs go among
+  themselves in another order than before a measurement: it lets job A go first,
+  and job B, which came later but whose session was not served lately, goes
+  before A in the queue. Were B held, the measurement would wait for it. So any
+  job that wants the same limit as one let go first, or a card too, is not held.
+  Which jobs really stand in the way is not worked out, as a mistake there costs
+  a measurement its turn.
+- **No I/O priority or bandwidth limit instead.** An NVMe disk usually has the
+  scheduler `none`, which ignores priorities, and `io.max` needs a controller
+  that systemd does not hand to users everywhere.
+
 ## Graphics cards
 
 - **One card can be taken by name,** as suites that run side by side on two

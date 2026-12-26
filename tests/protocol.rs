@@ -99,7 +99,7 @@
 //! Job sizes and lanes: `protocol/sizes.rs`. Priorities, the turns of the
 //! sessions and what a measurement waits for: `protocol/priority.rs`. The
 //! CPUs, priority and parallelism of a job: `protocol/cpus.rs`. GPU jobs:
-//! `protocol/gpu.rs`. The disk in `status`: `protocol/disk.rs`. What `status`
+//! `protocol/gpu.rs`. The disk, and who waits for it: `protocol/disk.rs`. What `status`
 //! and a waiting job tell an agent: `protocol/status.rs`. Switches of mode that
 //! overlap or are cut short: `protocol/switch.rs`.
 
@@ -147,7 +147,7 @@ const TICK: Duration = Duration::from_millis(20);
 /// test says otherwise, that the default limits follow the CPUs alone.
 const MEMORY: &str = "GATR_TEST_MEMORY_BYTES";
 /// What `gatr` takes the disk to be like: not measured, unless a test says
-/// otherwise, so that no `gatr status` takes the time to watch it.
+/// otherwise, so that no job waits for it and nobody takes the time to watch it.
 const DISK: &str = "GATR_TEST_DISK";
 const ROLE: &str = "GATR_TEST_ROLE";
 const DIR: &str = "GATR_TEST_M";

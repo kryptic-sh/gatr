@@ -48,6 +48,10 @@
 //! half-made entry or ticket whose removal may log, are handed back to the
 //! caller). A job that has to wait lets go of both, and waits holding neither.
 //!
+//! **The disk.** A job that nothing of this keeps waiting can still be held back
+//! while its disk is busy, for a limited time: `hold.rs` says whom, and why
+//! [`admit`] may first answer that the disk has to be looked at.
+//!
 //! **Measurements.** A measurement that has taken `gate` lets go for every
 //! queued job that goes before it, whatever its lane and whether or not it can
 //! start yet, and for no other ([`Turns::jobs_first`]): a nested one always,
@@ -64,17 +68,21 @@
 
 use std::fs;
 use std::io;
+use std::time::Duration;
 
+use crate::disk::Busy;
 use crate::gate::{Job, JobState, JobView, Unregistered};
 use crate::gpu::Gpu;
+use crate::hold::{Asking, DiskLimit, DiskRule};
 use crate::log::log;
 use crate::memory_limit::{LARGE_JOB_BYTES, MEDIUM_JOB_BYTES, lower_to_memory, total_bytes};
 use crate::mode::{LOW_COMPUTE_LANE_LIMIT, Mode, read_mode_quietly};
-use crate::queue::{Ticket, WaiterKind, Watched};
+use crate::queue::{Ticket, WaiterKind, Watched, rewrite_record};
 use crate::rank::Waiter;
 use crate::share::{least_cpus, shared_cpus, weight};
 use crate::size::Lane;
 use crate::state::{Owner, Paths, remove_if_exists, with_budget_mutex, write_atomic};
+use crate::time;
 use crate::turns::{Obstacle, Turns};
 
 /// The limit a damaged limit file reads as: a damaged file must not lift the
@@ -232,7 +240,7 @@ fn share_weight(owner: Option<&Owner>) -> usize {
 }
 
 /// Why a job waits to be admitted.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Waiting {
     /// Behind a job of its lane that goes before it and still waits: its
     /// ticket's id and description. `ahead` waiting jobs, that one included,
@@ -263,6 +271,8 @@ pub enum Waiting {
         running: u64,
         limit: u32,
     },
+    /// For its disk, which is busy, for as long as `left` at most (`hold.rs`).
+    DiskBusy { busy: Busy, left: Duration },
 }
 
 impl Waiting {
@@ -299,7 +309,7 @@ impl Waiting {
             Self::Behind { ahead, .. }
             | Self::CardHeld { ahead, .. }
             | Self::CardAwaited { ahead, .. } => *ahead,
-            Self::Full { .. } => 0,
+            Self::Full { .. } | Self::DiskBusy { .. } => 0,
         }
     }
 }
@@ -332,9 +342,14 @@ pub enum Admission {
     Admitted(Admitted),
     /// It waits.
     Waiting(Waiting),
+    /// Only its disk can keep it waiting: it has to look at that, holding no
+    /// lock, and ask again (`hold.rs`). Not the answer to a job that has just
+    /// looked.
+    ReadDisk,
 }
 
-/// What a job has to wait for, or that it may start.
+/// What a job has to wait for, or that it may start as far as the other jobs go:
+/// its disk can still hold it back (`hold.rs`).
 pub enum Look {
     /// It may start, in its place if it has one.
     Start(Option<Place>),
@@ -409,6 +424,13 @@ impl Deferred {
         self.said.extend(warning);
         machine.limit(lane, set, mode)
     }
+
+    /// Whether a busy disk holds jobs back, keeping what reading it says.
+    fn disk_limit(&mut self, paths: &Paths) -> DiskLimit {
+        let (limit, warning) = DiskLimit::read_quietly(paths);
+        self.said.extend(warning);
+        limit
+    }
 }
 
 /// Admit job `owner`, or say why it waits, all under the `budget.lock` mutex
@@ -420,7 +442,9 @@ impl Deferred {
 /// tried already (as [`Ticket::join`] does, it then waits without one, from
 /// that time). Taken under the mutex, a ticket is in the queue before the next
 /// admission looks, so none that has to go behind it overlooks it. Before that,
-/// the job arrives now. `machine` is made from the CPUs that `owner` records.
+/// the job arrives now. `machine` is made from the CPUs that `owner` records, and
+/// `disk` is what the job knows of its disk, and takes in what the answer means
+/// for how long that may hold it back.
 ///
 /// A job admitted past a lapsed measurement may be taken back (`enter_job` in
 /// `gate.rs`); its session still counts as served then, and waits a turn.
@@ -433,6 +457,7 @@ pub fn admit(
     queued: &mut Option<u64>,
     watched: Option<Watched>,
     machine: Machine,
+    disk: &mut Asking,
 ) -> (io::Result<Admission>, Vec<String>) {
     let mut deferred = Deferred::default();
     let mut decide = |deferred: &mut Deferred| -> io::Result<Admission> {
@@ -446,15 +471,36 @@ pub fn admit(
         let (turns, looks) = Turns::read(paths, watched, false)?;
         deferred.said.extend(looks);
         let me = turns.myself(owner, ticket.as_ref().map(Ticket::arrived).or(*queued));
-        let waiting = match look(owner, me, &turns, |lane| {
+        let answer = match look(owner, me, &turns, |lane| {
             deferred.limit(paths, lane, machine)
         }) {
             Look::Start(place) => {
-                let job = deferred.register(paths, &turns.with_own_priority(owner))?;
-                deferred.said.extend(turns.serve(paths, owner));
-                return Ok(Admission::Admitted(Admitted { job, place }));
+                match disk.rule(owner, me, &turns, || deferred.disk_limit(paths)) {
+                    DiskRule::Start => {
+                        let job = deferred.register(paths, &turns.with_own_priority(owner))?;
+                        deferred.said.extend(turns.serve(paths, owner));
+                        return Ok(Admission::Admitted(Admitted { job, place }));
+                    }
+                    DiskRule::Read => Admission::ReadDisk,
+                    DiskRule::Hold { busy, left } => {
+                        Admission::Waiting(Waiting::DiskBusy { busy, left })
+                    }
+                }
             }
-            Look::Wait(waiting) => waiting,
+            Look::Wait(waiting) => {
+                if matches!(
+                    waiting,
+                    Waiting::Behind { .. } | Waiting::CardAwaited { .. }
+                ) {
+                    // What is wrong with their files is said where they decide.
+                    let mode = read_mode_quietly(paths).0;
+                    let limit = |lane| machine.limit(lane, read_limit_quietly(paths, lane).0, mode);
+                    disk.look_ahead(owner, me, &turns, limit, || {
+                        DiskLimit::read_quietly(paths).0
+                    });
+                }
+                Admission::Waiting(waiting)
+            }
         };
         if queued.is_none() {
             let joined = Ticket::join_quietly(paths, owner, WaiterKind::Job, me.arrived_nanos);
@@ -463,7 +509,25 @@ pub fn admit(
             deferred.said.extend(joined.said);
             deferred.ticket = joined.leftover;
         }
-        Ok(Admission::Waiting(waiting))
+        // Said until when at first, and again where that was lost (an older gatr
+        // that changed its priority left it out) or turns out to be later: its
+        // time runs on while it waits for a place, and it may be kept apart only
+        // after that. A second is what rounding makes of the same time.
+        if let Admission::Waiting(Waiting::DiskBusy { left, .. }) = answer
+            && let until = time::now().saturating_add(time::whole_secs(left))
+            && turns
+                .held_until(&owner.id)
+                .is_none_or(|said| until > said.saturating_add(1))
+            && ticket.is_some()
+        {
+            let written = rewrite_record(paths, &owner.id, WaiterKind::Job, |record| {
+                record.held_until = Some(until);
+            });
+            deferred.said.extend(written.err().map(|err| {
+                format!("cannot note in the queue that the disk holds this job back: {err}")
+            }));
+        }
+        Ok(answer)
     };
     let decided = with_budget_mutex(paths, || decide(&mut deferred));
     // The mutex is let go: what was made and not kept may go now.
@@ -628,6 +692,7 @@ mod tests {
                 match admission {
                     Admission::Admitted(_) => None,
                     Admission::Waiting(why) => Some(why),
+                    Admission::ReadDisk => unreachable!("it has looked"),
                 }
             });
             assert!(
@@ -812,6 +877,11 @@ mod tests {
         assert_eq!(share_weight(None), 2);
     }
 
+    /// What a job knows that has looked at its disk and found it free.
+    fn free_disk() -> Asking {
+        Asking::after_a_look(None, None)
+    }
+
     /// One look of job `owner` past `gate`, with what it says, on a machine
     /// whose memory is not known.
     fn look(paths: &Paths, owner: &Owner, ticket: &mut Option<Ticket>) -> (Admission, Vec<String>) {
@@ -830,7 +900,15 @@ mod tests {
             cpus: crate::limit::cpu_count(owner.cpus.as_deref()),
             memory,
         };
-        let (admission, said) = admit(paths, owner, ticket, &mut queued, None, machine);
+        let (admission, said) = admit(
+            paths,
+            owner,
+            ticket,
+            &mut queued,
+            None,
+            machine,
+            &mut free_disk(),
+        );
         (admission.unwrap(), said)
     }
 
@@ -839,6 +917,7 @@ mod tests {
         match look(paths, owner, &mut None).0 {
             Admission::Admitted(admitted) => admitted,
             Admission::Waiting(why) => panic!("{} waits: {why:?}", owner.id),
+            Admission::ReadDisk => unreachable!("it has looked"),
         }
     }
 
@@ -848,6 +927,7 @@ mod tests {
         match look(paths, owner, &mut ticket).0 {
             Admission::Admitted(_) => panic!("{} was admitted", owner.id),
             Admission::Waiting(why) => (why, ticket.expect("a waiting job has a ticket")),
+            Admission::ReadDisk => unreachable!("it has looked"),
         }
     }
 
@@ -925,6 +1005,7 @@ mod tests {
                     match look_with(&paths, &job, &mut None, memory).0 {
                         Admission::Admitted(admitted) => held.push(admitted),
                         Admission::Waiting(why) => panic!("{} waits: {why:?}", job.id),
+                        Admission::ReadDisk => unreachable!("it has looked"),
                     }
                 }
                 let next = on_32_cpus(format!("{size}-next"), size);
@@ -936,6 +1017,7 @@ mod tests {
                 match look_with(&paths, &next, &mut None, memory).0 {
                     Admission::Admitted(_) => panic!("{} was admitted", next.id),
                     Admission::Waiting(why) => assert_eq!(why, full),
+                    Admission::ReadDisk => unreachable!("it has looked"),
                 }
             }
         }
@@ -1030,7 +1112,15 @@ mod tests {
         let (mut ticket, mut queued) = (None, None);
         let machine = Machine::with_cpus(1);
         let mut look_first = || {
-            let (admission, _) = admit(&paths, &first, &mut ticket, &mut queued, None, machine);
+            let (admission, _) = admit(
+                &paths,
+                &first,
+                &mut ticket,
+                &mut queued,
+                None,
+                machine,
+                &mut free_disk(),
+            );
             assert!(ticket.is_none());
             admission.unwrap()
         };

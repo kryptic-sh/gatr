@@ -14,6 +14,8 @@ Plans are listed in [docs/plan/README.md](docs/plan/README.md), open work in
   message, an exit status or an environment variable.
 - [docs/sizes-and-priority.md](docs/sizes-and-priority.md): read before changing
   `src/size.rs`, `share.rs`, `budget.rs`, `rank.rs` or `turns.rs`.
+- [docs/busy-disk.md](docs/busy-disk.md): read before changing `src/disk.rs`,
+  `src/hold.rs` or who waits for the disk.
 - [docs/gpu-lock.md](docs/gpu-lock.md): read before changing `src/gpu.rs` or who
   waits for a card.
 - [docs/low-compute-mode.md](docs/low-compute-mode.md): read before changing
@@ -485,9 +487,9 @@ RUSTFLAGS=-Zsanitizer=address RUSTDOCFLAGS=-Zsanitizer=address cargo +nightly te
   the lock protocol), `queue.rs` and `budget.rs` the locking, `rank.rs` and
   `turns.rs` the order of the waiters; `mode.rs` and `limit.rs` low compute and
   CPU limits; `share.rs` how the CPUs are divided between the desktop and the
-  job sizes; `disk.rs` the load and free space of a disk; `src/sys/` the per-OS
-  code and the only `unsafe` allowed in `src/`. `tests/protocol.rs` drives the
-  built binary.
+  job sizes; `disk.rs` the load and free space of a disk, and `hold.rs` who
+  waits while it is busy; `src/sys/` the per-OS code and the only `unsafe`
+  allowed in `src/`. `tests/protocol.rs` drives the built binary.
 - A Linux run does not compile `src/sys/windows.rs`, `src/sys/macos.rs`,
   `tests/windows_spawn.rs` or the Windows and macOS `cfg` arms elsewhere: only
   CI checks them.

@@ -5,6 +5,10 @@
 //!
 //! What a job would wait for is decided by [`look`], as its admission is, and
 //! what one started here would be part of by [`Enclosing`], as `gatr job` does.
+//! Whether its disk holds it back is decided by [`may_hold`], as there: for a new
+//! job by the disk as it is now, and for a waiting one, which goes by its own
+//! looks, by whether it has said that it is held (`held_until` on its
+//! ticket).
 //!
 //! It takes no lock, so what it reads can change meanwhile. The queue is read
 //! first: who leaves it is found in what is read after it.
@@ -12,7 +16,6 @@
 mod text;
 
 use std::io::{self, Write};
-use std::path::Path;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -21,10 +24,11 @@ use serde::Serialize;
 use super::enclosing::{Enclosing, Outer};
 use super::{Status, paths};
 use crate::budget::{self, Look, Machine, Waiting, look, read_limit_quietly};
-use crate::disk::{self, Reading};
+use crate::disk::{Directory, Reading, Watch};
 use crate::exit;
 use crate::gate::{JobState, JobView, gate_held, holder, refused_in, scan_jobs_quietly};
 use crate::gpu::{CardName, Gpu};
+use crate::hold::{DiskLimit, may_hold};
 use crate::identity;
 use crate::limit::cpu_count_outside;
 use crate::log::log;
@@ -149,6 +153,8 @@ enum WaitsFor {
     CardHeld,
     /// A graphics card that waiting jobs go before it for.
     CardAwaited,
+    /// Its disk, which is busy.
+    Disk,
 }
 
 struct Wait {
@@ -284,6 +290,9 @@ struct QueueEntry {
     effective_priority: Option<Priority>,
     /// When it started waiting (Unix seconds).
     since: Option<u64>,
+    /// Until when its disk holds it back at most (Unix seconds); `None` unless
+    /// it waits for that.
+    held_until: Option<u64>,
     record: Option<Owner>,
 }
 
@@ -297,15 +306,29 @@ struct DiskView {
     requests_in_flight: Option<f64>,
     /// `None` when not known.
     free_bytes: Option<u64>,
+    /// The directory whose disk is busy for a new job, which can be another than
+    /// that of the figures; `None` when none is.
+    busy: Option<Directory>,
+    /// Whether a busy disk holds jobs back.
+    limit: DiskLimit,
+    /// As for [`LaneView::damaged`].
+    damaged: bool,
 }
 
-impl From<Reading> for DiskView {
-    fn from(Reading { load, free_bytes }: Reading) -> Self {
-        Self {
-            latency_ms: load.and_then(|load| load.latency_ms),
-            requests_in_flight: load.map(|load| load.requests_in_flight),
-            free_bytes,
-        }
+/// The disk as it was just `read`, and the directory whose disk is `busy` for a
+/// new job. A damaged limit file is logged.
+fn disk_view(paths: &Paths, read: Reading, busy: Option<Directory>) -> DiskView {
+    let (limit, warning) = DiskLimit::read_quietly(paths);
+    if let Some(warning) = &warning {
+        log!("{warning}");
+    }
+    DiskView {
+        latency_ms: read.load.and_then(|load| load.latency_ms),
+        requests_in_flight: read.load.map(|load| load.requests_in_flight),
+        free_bytes: read.free_bytes,
+        busy,
+        limit,
+        damaged: warning.is_some(),
     }
 }
 
@@ -350,7 +373,9 @@ fn fail(what: &str, err: io::Error) -> Status {
 fn report(paths: &Paths) -> Result<Report, Status> {
     // Before the rest, which is then as fresh as it can be: it takes far less
     // time than passes between the two looks at the disk.
-    let disk = DiskView::from(disk::read(Path::new(".")));
+    let mut watch = Watch::new();
+    let busy = watch.look().map(|busy| busy.directory);
+    let disk = disk_view(paths, watch.here(), busy);
     let mode = read_mode(paths);
     let machine = Machine::with_cpus(cpu_count_outside(paths));
     // In this order: see the module doc.
@@ -387,11 +412,15 @@ fn report(paths: &Paths) -> Result<Report, Status> {
     let newcomer = identity::owner(String::new(), String::new(), None, &[]);
     let caller = newcomer.fairness_key();
     let enclosing = Enclosing::find(paths);
-    let standing = Standing::new(&turns, &lanes, &perf, mode);
+    let disks = Disks {
+        limit: disk.limit,
+        busy: busy.is_some(),
+    };
+    let standing = Standing::new(&turns, &lanes, &perf, mode, disks);
     let queue = queue_entries(&standing, wall, &caller);
     // A new job has watched nobody: on its first look, nobody has stalled.
     turns.judge_by(None);
-    let standing = Standing::new(&turns, &lanes, &perf, mode);
+    let standing = Standing::new(&turns, &lanes, &perf, mode, disks);
     let new_job = new_jobs(&standing, &enclosing, &newcomer);
     let gpu = card_views(&standing, &enclosing, &queue, &newcomer);
     let mut jobs: Vec<_> = turns
@@ -529,15 +558,31 @@ struct Standing<'a> {
     lanes: &'a Lanes,
     perf: &'a PerfView,
     mode: Mode,
+    disks: Disks,
+}
+
+/// What can hold a job back by its disk.
+#[derive(Clone, Copy)]
+struct Disks {
+    limit: DiskLimit,
+    /// Whether one that a new job started here works on is busy now.
+    busy: bool,
 }
 
 impl<'a> Standing<'a> {
-    fn new(turns: &'a Turns, lanes: &'a Lanes, perf: &'a PerfView, mode: Mode) -> Self {
+    fn new(
+        turns: &'a Turns,
+        lanes: &'a Lanes,
+        perf: &'a PerfView,
+        mode: Mode,
+        disks: Disks,
+    ) -> Self {
         Self {
             turns,
             lanes,
             perf,
             mode,
+            disks,
         }
     }
 
@@ -546,8 +591,9 @@ impl<'a> Standing<'a> {
         self.perf.record.as_ref().map(|r| r.owner.id.clone())
     }
 
-    /// What keeps job `me`, which `owner` describes, from starting.
-    fn job_wait(&self, owner: &Owner, me: Waiter<'_>) -> Option<Wait> {
+    /// What keeps job `me`, which `owner` describes, from starting, where
+    /// `disk_busy` says whether its disk does if it may.
+    fn job_wait(&self, owner: &Owner, me: Waiter<'_>, disk_busy: bool) -> Option<Wait> {
         // Jobs go past a measurement that has lapsed.
         if !matches!(self.perf.state, PerfState::Free | PerfState::Lapsed) {
             return Some(Wait {
@@ -558,7 +604,13 @@ impl<'a> Standing<'a> {
         }
         let limit = |lane| self.lanes.of(lane).limit;
         let Look::Wait(why) = look(owner, me, self.turns, limit) else {
-            return None;
+            let held =
+                disk_busy && self.disks.limit == DiskLimit::On && may_hold(owner, me, self.turns);
+            return held.then_some(Wait {
+                waits_for: WaitsFor::Disk,
+                on: None,
+                jobs_ahead: 0,
+            });
         };
         let jobs_ahead = why.ahead();
         let (waits_for, on) = match why {
@@ -566,6 +618,8 @@ impl<'a> Standing<'a> {
             Waiting::CardHeld { id, .. } => (WaitsFor::CardHeld, Some(id)),
             Waiting::CardAwaited { id, .. } => (WaitsFor::CardAwaited, Some(id)),
             Waiting::Full { .. } => (WaitsFor::Place, None),
+            // `look` leaves the disk to its caller.
+            Waiting::DiskBusy { .. } => (WaitsFor::Disk, None),
         };
         Some(Wait {
             waits_for,
@@ -597,12 +651,12 @@ impl<'a> Standing<'a> {
                 nested_in: Some(parent.id.clone()),
                 ..owner.clone()
             };
-            return self.job_wait(&nested, self.turns.myself(&nested, None));
+            return self.job_wait(&nested, self.turns.myself(&nested, None), self.disks.busy);
         }
         if owner.gpu.is_some() && refused_in(self.mode) {
             return refused(WaitsFor::NormalMode, None);
         }
-        self.job_wait(owner, self.turns.myself(owner, None))
+        self.job_wait(owner, self.turns.myself(owner, None), self.disks.busy)
     }
 
     /// What keeps waiting measurement `me` from taking the lock.
@@ -653,20 +707,22 @@ fn queue_entries(
     let entry = |(position, t): (usize, &TicketView)| {
         let owner = t.record.as_ref().map(|r| &r.owner);
         let is_job = t.kind == WaiterKind::Job;
+        let held_until = t.record.as_ref().and_then(|r| r.held_until);
         let wait = t.waiter().zip(owner).and_then(|(me, owner)| {
             if is_job {
-                standing.job_wait(owner, me)
+                standing.job_wait(owner, me, held_until.is_some())
             } else {
                 standing.measurement_wait(me)
             }
         });
+        let waits_for = wait.as_ref().map(|w| w.waits_for);
         QueueEntry {
             id: t.id.clone(),
             position,
             kind: t.kind,
             yours: is_of(owner, caller),
             stalled: t.stalled(wall),
-            waits_for: wait.as_ref().map(|w| w.waits_for),
+            waits_for,
             jobs_ahead: wait.as_ref().map_or(0, |w| w.jobs_ahead),
             waiting_on: match wait {
                 Some(wait) => wait.on,
@@ -684,6 +740,7 @@ fn queue_entries(
             }),
             effective_priority: standing.turns.effective_priority(t),
             since: t.record.as_ref().map(|r| r.since),
+            held_until: held_until.filter(|_| waits_for == Some(WaitsFor::Disk)),
             record: owner.cloned(),
         }
     };

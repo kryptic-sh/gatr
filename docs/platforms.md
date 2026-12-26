@@ -38,7 +38,8 @@ Windows nor the macOS arms: only CI checks them.
 
 ### The disk
 
-`gatr status` shows the load of the disk it runs on, from `/proc/diskstats`
+`gatr status` shows the load of the disk it runs on, and
+[jobs wait](busy-disk.md) for a busy one. It is read from `/proc/diskstats`
 (`sys::linux::Disk`). Which fields it reads is said at `parse_diskstats`.
 
 - For a filesystem on a partition, the figures are those of the whole disk, as
@@ -67,6 +68,12 @@ Windows nor the macOS arms: only CI checks them.
   flight, and 65 where 236 were.
 - The looks are a tenth of a second apart (`LOOKS_APART` in `src/disk.rs`). On
   the same disk, latencies over a second were spread about as widely.
+- Whether a disk spins is its `queue/rotational` in sysfs. Where that cannot be
+  read, as for a partition judged by itself, it is taken to, as the higher
+  threshold holds fewer jobs back.
+- The pressure is `some avg10` of `/proc/pressure/io`, which covers the whole
+  system, not one disk. A kernel without it gives none, and the load alone
+  decides.
 
 ## Linux and macOS
 

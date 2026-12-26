@@ -1,5 +1,6 @@
 //! `gatr limit`: show or set the machine-wide limits on jobs.
 
+use std::fmt::Display;
 use std::io::{self, Write};
 
 use super::{Status, paths};
@@ -7,6 +8,7 @@ use crate::budget::{Machine, read_limit, running, write_limit};
 use crate::cli::{LimitArg, LimitCommand};
 use crate::exit;
 use crate::gate::scan_jobs;
+use crate::hold::DiskLimit;
 use crate::limit::cpu_count_outside;
 use crate::log::log;
 use crate::mode::read_mode;
@@ -17,7 +19,27 @@ pub fn limit(limit: LimitCommand) -> Result<Status, Status> {
     match limit {
         LimitCommand::Medium(opts) => lane_limit(Lane::Medium, opts.limit),
         LimitCommand::Large(opts) => lane_limit(Lane::Large, opts.limit),
+        LimitCommand::Disk { limit } => disk_limit(limit),
     }
+}
+
+/// Show whether a busy disk holds jobs back, or set it.
+fn disk_limit(want: Option<DiskLimit>) -> Result<Status, Status> {
+    let paths = paths()?;
+    let set = match want {
+        None => DiskLimit::read(&paths),
+        Some(want) => {
+            want.write(&paths).map_err(|err| {
+                log!(
+                    "cannot set the disk limit: {}: {err}",
+                    paths.disk_limit.display()
+                );
+                Status::from(exit::USAGE)
+            })?;
+            want
+        }
+    };
+    print(set)
 }
 
 /// Show the limit set on `lane`, or set it. Running jobs keep running
@@ -42,7 +64,10 @@ fn lane_limit(lane: Lane, want: Option<LimitArg>) -> Result<Status, Status> {
         }
     };
     say_if_over(&paths, lane, set);
-    print(set)
+    match set {
+        Some(jobs) => print(jobs),
+        None => print("off"),
+    }
 }
 
 /// Say when more jobs of `lane` run than it allows with `set` as its limit:
@@ -64,11 +89,10 @@ fn say_if_over(paths: &Paths, lane: Lane, set: Option<u32>) {
     }
 }
 
-/// Print a limit: its number of jobs, or `off`.
-fn print(limit: Option<u32>) -> Result<Status, Status> {
-    let text = limit.map_or_else(|| "off".to_owned(), |n| n.to_string());
+/// Print a limit as it is set.
+fn print(limit: impl Display) -> Result<Status, Status> {
     let mut out = io::stdout().lock();
-    writeln!(out, "{text}")
+    writeln!(out, "{limit}")
         .and_then(|()| out.flush())
         .map_err(|err| {
             log!("cannot write the limit: {err}");

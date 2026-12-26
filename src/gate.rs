@@ -6,7 +6,9 @@
 //! - **Job:** take `gate` shared (queued while a measurement holds it) →
 //!   take the `budget.lock` mutex → look whether the job may start (see
 //!   `budget.rs`); when it may not, release the mutex and `gate`, and wait
-//!   (queued) holding neither, then start again → register an entry
+//!   (queued) holding neither, then start again; when only its disk can keep it
+//!   waiting, release both to look at that, and start again at once (see
+//!   `hold.rs`) → register an entry
 //!   (`jobs/<id>.lock`, locked exclusive before it becomes visible, then
 //!   `jobs/<id>.json`) → release the mutex, then `gate` → run the command,
 //!   which keeps the entry alive → remove the entry once nothing of the job
@@ -26,9 +28,9 @@
 //!
 //! **The queue.** Waiters take turns through tickets in `queue/` (see
 //! `queue.rs`), not by whoever looks first once `gate` is let go. A job takes
-//! one when it first has to wait, and gives it back once registered; a
-//! measurement takes one before it first tries `gate`, and gives it back once
-//! it holds `gate` or gives up.
+//! one when it first has to wait or to look at its disk, and gives it back once
+//! registered; a measurement takes one before it first tries `gate`, and gives
+//! it back once it holds `gate` or gives up.
 //!
 //! A ticket holds others back only while it counts: its waiter is alive and
 //! still looking ([`TicketView::counts`]). One whose waiter stopped looking (a
@@ -56,12 +58,14 @@
 //! 3. Neither starves the other, as both rise to high as they wait: a queued
 //!    job waits for the measurements that go before it, for the jobs of its
 //!    lane that do and for a place in the lane (see `budget.rs`), for a
-//!    graphics card if it takes one (see `turns.rs`), and a measurement for the
-//!    measurements and jobs that go before it. From then on it holds `gate`,
-//!    and no job starts. A stopped waiter of either kind stops counting once it
-//!    is stalled. A measurement's `--drain` bounds only its wait for the running
-//!    jobs, from when no queued job goes before it any more: its wait in the
-//!    queue stops no job, as they keep starting until it takes `gate`.
+//!    graphics card if it takes one (see `turns.rs`), and for a limited time
+//!    while its disk is busy (see `hold.rs`); and a measurement for the
+//!    measurements and jobs that go before it, none of which its disk holds
+//!    back. From then on it holds `gate`, and no job starts. A stopped waiter of
+//!    either kind stops counting once it is stalled. A measurement's `--drain`
+//!    bounds only its wait for the running jobs, from when no queued job goes
+//!    before it any more: its wait in the queue stops no job, as they keep
+//!    starting until it takes `gate`.
 //! 4. Jobs still go past a lapsed measurement, and give their ticket back
 //!    once registered.
 //! 5. `perf-extend` refuses to move a hold's expiry later while a job ticket
@@ -98,6 +102,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::budget::{Admission, Admitted, Machine, Waiting, admit};
 use crate::exit;
 use crate::gpu::Gpu;
+use crate::hold::Holding;
 use crate::limit::cpu_count;
 use crate::log::log;
 use crate::mode::{Mode, read_mode, read_mode_quietly};
@@ -826,6 +831,8 @@ impl WaitLog {
             // It may be next for the card, and says when that changes.
             Waiting::CardHeld { id, .. } => format!("held {id} {}", ahead == 0),
             Waiting::CardAwaited { .. } => "awaited".to_owned(),
+            // The figures differ on every look.
+            Waiting::DiskBusy { .. } => "disk".to_owned(),
         };
         if self.last.as_ref() == Some(&key) {
             return;
@@ -846,6 +853,13 @@ impl WaitLog {
             Waiting::CardAwaited { gpu, describe, .. } => {
                 log!("waiting: queued for the GPU ({gpu}) behind job {describe}{ahead}");
             }
+            Waiting::DiskBusy { busy, left } => log!(
+                "waiting: the disk of {} is busy ({}); \
+                 this job waits for it for {} at most{ahead}",
+                busy.directory,
+                busy.load,
+                time::at_most(time::whole_secs(*left))
+            ),
         }
         self.last = Some(key);
     }
@@ -925,16 +939,28 @@ fn wait_for_admission(
     // Judges stalled jobs that go before this one by what this job itself
     // watched (see `queue.rs`).
     let mut watcher = Watcher::default();
+    let mut holding = Holding::default();
     loop {
         gave_way()?;
         if let Some(ticket) = &mut ticket {
             ticket.look();
         }
         let watched = watcher.look(SystemTime::now(), Instant::now());
+        // Taken on every look, whether or not it gets to ask: what it saw of the
+        // disk before a measurement went ahead of it says nothing afterwards.
+        let mut disk = holding.asking();
         match gate.try_lock_shared() {
             Ok(()) => {
-                let (admitted, said) =
-                    admit(paths, owner, &mut ticket, &mut queued, watched, machine);
+                let (admitted, said) = admit(
+                    paths,
+                    owner,
+                    &mut ticket,
+                    &mut queued,
+                    watched,
+                    machine,
+                    &mut disk,
+                );
+                holding.note(disk);
                 match admitted {
                     Ok(Admission::Admitted(admitted)) => {
                         // Before `gate` is let go: a measurement that takes
@@ -948,9 +974,13 @@ fn wait_for_admission(
                     Ok(Admission::Waiting(why)) => {
                         gate.unlock().map_err(fail)?;
                         said_once.log(said);
-                        waiting.admission(&why);
-                        waiting.hint(owner, ticket.as_ref());
-                        sleep();
+                        wait_a_look(&why, owner, ticket.as_ref(), &mut waiting, &holding);
+                        continue;
+                    }
+                    Ok(Admission::ReadDisk) => {
+                        gate.unlock().map_err(fail)?;
+                        said_once.log(said);
+                        holding.read_disk();
                         continue;
                     }
                     Err(err) => {
@@ -969,14 +999,25 @@ fn wait_for_admission(
         }
         let held = holder(paths);
         if held.lapsed(time::now()) {
-            let (admitted, said) = admit(paths, owner, &mut ticket, &mut queued, watched, machine);
+            let (admitted, said) = admit(
+                paths,
+                owner,
+                &mut ticket,
+                &mut queued,
+                watched,
+                machine,
+                &mut disk,
+            );
+            holding.note(disk);
             said_once.log(said);
             let admitted = match admitted.map_err(fail)? {
                 Admission::Admitted(admitted) => admitted,
                 Admission::Waiting(why) => {
-                    waiting.admission(&why);
-                    waiting.hint(owner, ticket.as_ref());
-                    sleep();
+                    wait_a_look(&why, owner, ticket.as_ref(), &mut waiting, &holding);
+                    continue;
+                }
+                Admission::ReadDisk => {
+                    holding.read_disk();
                     continue;
                 }
             };
@@ -1016,6 +1057,24 @@ fn wait_for_admission(
         waiting.hint(owner, ticket.as_ref());
         sleep();
     }
+}
+
+/// Say why the job `owner` describes waits, if it is news, and wait until its
+/// next look.
+fn wait_a_look(
+    why: &Waiting,
+    owner: &Owner,
+    ticket: Option<&Ticket>,
+    waiting: &mut WaitLog,
+    holding: &Holding,
+) {
+    if let Some(pause) = holding.pause() {
+        thread::sleep(pause);
+        return;
+    }
+    waiting.admission(why);
+    waiting.hint(owner, ticket);
+    sleep();
 }
 
 /// What a waiter has said, so that a warning it meets on every look (a

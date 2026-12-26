@@ -21,11 +21,12 @@
 //! alone, a suspend of the machine or a clock step would make every ticket
 //! look stalled at once on resume, before any waiter had a chance to look.
 //!
-//! A record is written again in two cases, both under the `budget.lock` mutex
-//! ([`rewrite_record`]): `gatr priority` changes its priority, and a waiter
-//! that finds its own arrival ahead of the clock, which was set back, sets it
-//! to now ([`Ticket::look`]). So a waiter goes by its record, not by what it
-//! first wrote.
+//! A record is written again in these cases, all under the `budget.lock` mutex
+//! ([`rewrite_record`]): `gatr priority` changes its priority, a waiter that
+//! finds its own arrival ahead of the clock, which was set back, sets it to now
+//! ([`Ticket::look`]), and a job that its disk holds back says until when, for
+//! `gatr status` (`budget::admit`). So a waiter goes by its record, not by what
+//! it first wrote.
 //!
 //! Looks probe a ticket's lock shared, for an instant: only its owner ever
 //! holds it exclusive, so any number of processes may look at once, and only
@@ -186,7 +187,7 @@ fn split_name(stem: &str) -> Option<(String, WaiterKind)> {
     Some((id.to_owned(), WaiterKind::from_name(kind)?))
 }
 
-const NANOS_PER_SEC: u64 = 1_000_000_000;
+pub const NANOS_PER_SEC: u64 = 1_000_000_000;
 
 /// Nanoseconds since the Unix epoch (0 if the clock reads before it, the
 /// largest `u64` past 2554).
@@ -208,6 +209,11 @@ pub struct TicketRecord {
     /// Milliseconds its deadline is stamped ahead of each look
     /// ([`stall_allowance`]).
     pub stall_ms: u64,
+    /// Unix seconds until when a busy disk may hold the job back; `None` until
+    /// one first does (`hold.rs`). For `gatr status`, which cannot know what the
+    /// job saw of its disk: the job itself goes by its own clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_until: Option<u64>,
 }
 
 impl TicketRecord {
@@ -288,6 +294,7 @@ impl Ticket {
             since: arrived / NANOS_PER_SEC,
             arrived,
             stall_ms: u64::try_from(stall_allowance().as_millis()).unwrap_or(u64::MAX),
+            held_until: None,
         };
         match write_json(&json_path(paths, &owner.id, kind), &record) {
             Ok(()) => Ok(ticket),

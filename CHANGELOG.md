@@ -15,6 +15,13 @@ and this project adheres to
   flight (`requests_in_flight`) and the free space (`free_bytes`). It watches
   the disk for a tenth of a second, so it takes that much longer. The first two
   are measured on Linux only so far; macOS and Windows show the free space.
+- Jobs wait for a busy disk (Linux only so far). A medium or large job that
+  could start waits while its disk is busy and another medium or large job runs,
+  for 5 minutes and 30 seconds at most. It says so, and so does `gatr status`;
+  in `--json` its `waits_for` is `disk`, with `held_until`, and `disk` says
+  which directory's disk is `busy`. `gatr limit disk off` turns this off for the
+  machine. How it decides is in
+  [Waiting for a busy disk](https://github.com/kryptic-sh/gatr/blob/main/docs/busy-disk.md).
 
 ## [0.3.1] - 2026-12-27
 

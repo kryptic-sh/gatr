@@ -55,8 +55,21 @@ impl Disk {
         (!off).then_some(counted)
     }
 
+    /// Whether it is, or may be, a disk with spinning platters, whose requests
+    /// take longer: also where the kernel does not say.
+    pub fn is_spinning(&self) -> bool {
+        self.spins(Path::new(SYS_DEV_BLOCK))
+    }
+
+    /// [`is_spinning`](Self::is_spinning) by the device's directory in
+    /// `sys_dev_block`.
+    fn spins(&self, sys_dev_block: &Path) -> bool {
+        let queue = sys_dev_block.join(format!("{}:{}/queue", self.major, self.minor));
+        fs::read_to_string(queue.join("rotational")).map_or(true, |spins| spins.trim() != "0")
+    }
+
     /// The device that a `dev` file of sysfs names: `MAJOR:MINOR`.
-    fn numbered(dev: &str) -> Option<Self> {
+    pub fn numbered(dev: &str) -> Option<Self> {
         let (major, minor) = dev.trim().split_once(':')?;
         Some(Self {
             major: major.parse().ok()?,
@@ -102,6 +115,25 @@ impl Disk {
     pub fn counters(&self) -> Option<DiskCounters> {
         parse_diskstats(&fs::read_to_string("/proc/diskstats").ok()?, *self)
     }
+}
+
+/// The share of the last 10 seconds, in percent, in which some task waited for a
+/// disk; `None` where the kernel does not tell it.
+pub fn io_pressure_percent() -> Option<f64> {
+    parse_pressure(&fs::read_to_string("/proc/pressure/io").ok()?)
+}
+
+/// The `avg10` of the `some` line of a `/proc/pressure/io` text (the kernel's
+/// Documentation/accounting/psi.rst): `some avg10=1.23 avg60=...`.
+fn parse_pressure(pressure: &str) -> Option<f64> {
+    let some = pressure
+        .lines()
+        .find_map(|line| line.strip_prefix("some "))?;
+    let mut averages = some.split_whitespace();
+    averages
+        .find_map(|average| average.strip_prefix("avg10="))?
+        .parse()
+        .ok()
 }
 
 /// The counters of `disk` in a `/proc/diskstats` text, whose lines are its
@@ -247,6 +279,33 @@ mod tests {
         assert_eq!(NVME0N1.counted(&links), None);
         assert_eq!(NVME0N1P2.counted(&links), None);
         assert_eq!(DM_0.counted(&links), Some(DM_0));
+    }
+
+    #[test]
+    fn a_disk_spins_unless_the_kernel_says_that_it_does_not() {
+        let (_root, links) = sysfs();
+        assert!(NVME0N1.spins(&links), "without a word on it");
+        for (rotational, spins) in [("0\n", false), ("1\n", true), ("", true)] {
+            fs::write(links.join("259:4/queue/rotational"), rotational).unwrap();
+            assert_eq!(NVME0N1.spins(&links), spins, "{rotational:?}");
+        }
+    }
+
+    #[test]
+    fn the_pressure_is_the_ten_second_average_of_some() {
+        // Linux 7.3.
+        let pressure = "some avg10=18.93 avg60=21.46 avg300=27.88 total=37949519676\n\
+            full avg10=15.46 avg60=18.49 avg300=24.21 total=34498104362\n";
+        assert_eq!(parse_pressure(pressure), Some(18.93));
+        for odd in [
+            "",
+            "some",
+            "some avg60=1.00",
+            "full avg10=1.00",
+            "some avg10=x",
+        ] {
+            assert_eq!(parse_pressure(odd), None, "{odd:?}");
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ use super::ProcInfo;
 
 mod disk;
 
-pub use disk::Disk;
+pub use disk::{Disk, io_pressure_percent};
 
 // ioprio_set(2) (include/uapi/linux/ioprio.h), fixed by the kernel ABI.
 const IOPRIO_WHO_PROCESS: libc::c_int = 1;

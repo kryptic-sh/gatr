@@ -81,6 +81,9 @@ WSL, virtual machines and containers with a home of their own have
 - **The queue is fair.** Urgent work goes first, and otherwise the sessions take
   turns, so one agent's ten jobs do not hold up another's first one
   ([order](https://github.com/kryptic-sh/gatr/blob/main/docs/sizes-and-priority.md#whose-turn-it-is)).
+- **A busy disk gets no more work.** On Linux, a medium or large job waits for a
+  few minutes at most while the disk cannot keep up with the jobs that run
+  ([busy disk](https://github.com/kryptic-sh/gatr/blob/main/docs/busy-disk.md)).
 - **The desktop stays usable.** On Linux and Windows with 9 CPUs or more, jobs
   leave some of them free
   ([CPUs](https://github.com/kryptic-sh/gatr/blob/main/docs/sizes-and-priority.md#cpus-and-priority)).
@@ -163,6 +166,7 @@ offers:
 | ------------------------------------------------------------- | ----- | ----- | ------- |
 | Keeps jobs to some of the CPUs                                | yes   | no    | yes     |
 | Runs jobs at a lower priority                                 | yes   | yes   | yes     |
+| Holds jobs back while the disk is busy                        | yes   | no    | no      |
 | Gives running jobs their priority back after low compute mode | no    | no    | yes     |
 
 - macOS has no way to keep a program to some of the CPUs.
@@ -199,6 +203,7 @@ have the details.
   every command, the environment variables and the exit statuses
 - [Sizes and priority](https://github.com/kryptic-sh/gatr/blob/main/docs/sizes-and-priority.md):
   limits, CPUs, and whose turn it is
+- [Waiting for a busy disk](https://github.com/kryptic-sh/gatr/blob/main/docs/busy-disk.md)
 - [GPU lock](https://github.com/kryptic-sh/gatr/blob/main/docs/gpu-lock.md)
 - [Low compute mode](https://github.com/kryptic-sh/gatr/blob/main/docs/low-compute-mode.md)
 - [Locking](https://github.com/kryptic-sh/gatr/blob/main/docs/locking.md): how

@@ -1,7 +1,7 @@
 //! Wall-clock time as Unix seconds, shown as UTC ISO 8601 so no time zone
 //! database is needed.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Seconds in a minute, for the `--expires` and `--drain` options.
 pub const MINUTE: u64 = 60;
@@ -59,6 +59,22 @@ pub fn compact(secs: u64) -> String {
     format!("{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}Z")
 }
 
+/// `duration` in whole seconds, rounded up.
+pub fn whole_secs(duration: Duration) -> u64 {
+    let more = u64::from(duration.subsec_nanos() > 0);
+    duration.as_secs().saturating_add(more)
+}
+
+/// `secs` as the most that something can last, exact to the second: `45s`, `5m`,
+/// `4m58s`.
+pub fn at_most(secs: u64) -> String {
+    match (secs / MINUTE, secs % MINUTE) {
+        (0, secs) => format!("{secs}s"),
+        (minutes, 0) => format!("{minutes}m"),
+        (minutes, secs) => format!("{minutes}m{secs:02}s"),
+    }
+}
+
 /// `secs` as a short duration of its two largest units, for a table: `45s`,
 /// `12m`, `3h05m`, `2d04h`.
 pub fn short_duration(secs: u64) -> String {
@@ -88,6 +104,24 @@ mod tests {
             (187_200, "2d04h"),
         ] {
             assert_eq!(short_duration(secs), short);
+        }
+    }
+
+    #[test]
+    fn a_bound_is_never_rounded_down() {
+        for (secs, said) in [
+            (0, "0s"),
+            (59, "59s"),
+            (60, "1m"),
+            (61, "1m01s"),
+            (298, "4m58s"),
+            (330, "5m30s"),
+            (3600, "60m"),
+        ] {
+            assert_eq!(at_most(secs), said);
+        }
+        for (millis, secs) in [(0, 0), (1, 1), (1000, 1), (1001, 2)] {
+            assert_eq!(whole_secs(Duration::from_millis(millis)), secs);
         }
     }
 

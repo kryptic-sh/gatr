@@ -43,6 +43,9 @@ If a limit's file is damaged, the limit is 1 until you set it again, and
 `gatr status` says so. A running job whose record is damaged fills both limits.
 So damage never lets more jobs run than before.
 
+A medium or large job that has its place can still wait for a while if
+[its disk is busy](busy-disk.md).
+
 ## CPUs and priority
 
 A job's size also decides where it runs and how the system ranks it against

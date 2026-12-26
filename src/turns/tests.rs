@@ -32,6 +32,7 @@ fn ticket(
             since: 0,
             arrived,
             stall_ms: 0,
+            held_until: None,
         }),
     }
 }

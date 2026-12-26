@@ -13,12 +13,9 @@ SSD was 100% busy at about 30 MB/s, every job crawled, and more were let in.
 
 Research of 2026-12-27, with two one-minute samples of a saturated NVMe disk:
 
-- **Pressure (`/proc/pressure/io`) is a poor alarm.** One blocked task on an
-  idle machine can dominate it (a stray `find /` kept it near 60%), and it swung
-  from 11% to 85% while the throughput stayed flat. Low pressure does show that
-  the disk is free.
-- **Utilisation is no better:** it counts any request in flight, so it stands at
-  100% on a parallel disk with room to spare.
+- **Pressure (`/proc/pressure/io`) and utilisation are poor alarms**
+  ([why](../design.md#a-busy-disk)). Low pressure does show that the disk is
+  free.
 - **Latency and queue depth** say most: the mean time of the requests that
   finished between two looks at the disk's counters, and how many are in flight,
   as the mean of the two looks. The depth cannot be worked out from the times
@@ -56,12 +53,17 @@ few declarations of our own in `src/sys/macos.rs`.
   2 on a spinning disk (`queue/rotational`).
 - **Low pressure lets it start:** where the system tells `io some avg10` and it
   is under 10%, hardly anybody waits for the disk, whatever its latency.
-- **For how long:** 5 minutes at most in all for one job, whatever the disk
-  does, so that a load from outside `gatr` blocks nobody. A job that a queued
-  measurement lets go first is not held at all, or several of them would delay
-  it one after the other.
-- **One at a time:** on a busy disk, a job also waits until the last medium or
-  large job let in has run for 10 s, so that its load shows first.
+- **For how long:** 5 minutes at most, whatever the disk does, so that a load
+  from outside `gatr` blocks nobody. The time that a job is queued behind a held
+  one, in its lane or for its card, counts towards its own 5 minutes, so that
+  they do not add up along a lane.
+- **Then apart:** a job whose 5 minutes are used up waits on a busy disk only
+  until the last medium or large job let in that still runs has done so for 10
+  s, so that its load shows first, and for that 30 s at most. Short jobs thus
+  follow each other faster.
+- **Measurements:** a job that a queued measurement lets go first is not held,
+  nor is one that wants the same lane as such a job, or a card too, or several
+  of them would delay the measurement one after the other.
 - **The order stands:** a held job keeps its place in its lane and its claim on
   a card, and later ones do not pass it.
 - **A missing look** (a counter that wrapped, a disk that vanished) counts for
@@ -78,9 +80,8 @@ few declarations of our own in `src/sys/macos.rs`.
    whole disk, as swap on another partition slows a job too. The other systems
    show only the free space
    ([what the reading leaves out](../platforms.md#the-disk)).
-2. **Hold, Linux.** The rules above: the verdict, the wait at admission, its
-   reason in the log, `status` and `--json`, and the switch. The thresholds
-   stand in one place, for the real run below to settle.
+2. **Hold, Linux:** done, on by default until the real run below has decided
+   ([how it works](../busy-disk.md), [why](../design.md#a-busy-disk)).
 3. **Free space, every system.** A medium or large job that starts below a
    minimum warns, and `status` says so. It holds nobody: space may never come
    back by itself.

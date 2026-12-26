@@ -18,6 +18,8 @@
 //! - `medium-limit`, `large-limit`: how many jobs of that size may run at
 //!   once, on one line, each present while it is set; `budget.lock`: the mutex
 //!   every job's admission and every change of a limit take (see `budget.rs`).
+//! - `disk-limit`: `on` or `off`, whether jobs wait while their disk is busy,
+//!   present once that is set (see `hold.rs`), changed under `budget.lock` too.
 //! - `budget`: the job budget of gatr 0.2.0 and older, ignored; `clean`
 //!   removes it.
 //! - `last-served.json`: when each session was last served a job of each size
@@ -72,6 +74,8 @@ pub struct Paths {
     /// The job budget gatr 0.2.0 and older kept: only `clean` looks at it.
     pub old_budget: PathBuf,
     pub budget_mutex: PathBuf,
+    /// Whether a busy disk holds jobs back (see `hold.rs`).
+    pub disk_limit: PathBuf,
     /// When each session was last served (see `turns.rs`).
     pub last_served: PathBuf,
 }
@@ -121,6 +125,7 @@ impl Paths {
             mode: dir.join("mode"),
             old_budget: dir.join("budget"),
             budget_mutex: dir.join("budget.lock"),
+            disk_limit: dir.join("disk-limit"),
             last_served: dir.join("last-served.json"),
             dir,
         }

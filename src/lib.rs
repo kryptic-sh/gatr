@@ -10,6 +10,7 @@ mod disk;
 pub mod exit;
 mod gate;
 mod gpu;
+mod hold;
 mod identity;
 mod limit;
 mod log;

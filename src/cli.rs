@@ -10,6 +10,7 @@ use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 
 use crate::gpu::CardName;
+use crate::hold::DiskLimit;
 use crate::rank::Priority;
 use crate::size::Size;
 
@@ -134,7 +135,8 @@ pub enum Command {
         #[arg(value_enum)]
         mode: Option<ModeArg>,
     },
-    /// Show or set how many medium or large jobs may run at once.
+    /// Show or set how many medium or large jobs may run at once, and whether
+    /// they wait while the disk is busy.
     Limit {
         #[command(subcommand)]
         limit: LimitCommand,
@@ -180,6 +182,13 @@ pub enum LimitCommand {
     Medium(LimitOpts),
     /// Show or set how many large jobs may run at once.
     Large(LimitOpts),
+    /// Show or set whether a medium or large job waits, for a limited time,
+    /// while its disk is busy and another one runs.
+    Disk {
+        /// Omit it to show what is set.
+        #[arg(value_enum)]
+        limit: Option<DiskLimit>,
+    },
 }
 
 /// What `gatr limit medium` and `gatr limit large` take.
@@ -660,6 +669,22 @@ mod tests {
             assert!(parse(&["limit", lane, "2", "3"]).is_err());
         }
         assert!(parse(&["limit"]).is_err());
+    }
+
+    #[test]
+    fn the_disk_limit_is_turned_on_or_off() {
+        let limit_of = |args: &[&str]| match parse(args).unwrap() {
+            Command::Limit {
+                limit: LimitCommand::Disk { limit },
+            } => limit,
+            other => panic!("expected limit disk, got {other:?}"),
+        };
+        assert_eq!(limit_of(&["limit", "disk"]), None);
+        assert_eq!(limit_of(&["limit", "disk", "on"]), Some(DiskLimit::On));
+        assert_eq!(limit_of(&["limit", "disk", "off"]), Some(DiskLimit::Off));
+        for bad in ["", "Off", "0", "2"] {
+            assert!(parse(&["limit", "disk", bad]).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

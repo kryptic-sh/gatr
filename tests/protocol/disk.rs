@@ -1,6 +1,9 @@
-//! The disk that `gatr status` shows: that of the directory it is asked in.
+//! The disk that `gatr status` shows, that of the directory it is asked in, and
+//! the jobs that wait while theirs is busy. The load comes from a file `disk` in
+//! the directory a job runs in, so that no test depends on the disk here.
 
 use super::*;
+use sizes::finish;
 
 impl Env {
     /// The `disk` line of `gatr status` and the `disk` of its `--json`, with the
@@ -61,10 +64,15 @@ fn status_shows_the_load_and_the_free_space_of_the_disk_and_what_is_not_measured
             cmd.env(DISK, &set);
         });
         assert_eq!(text, line);
+        // The third finishes nothing in the time between the looks.
+        let busy = in_flight.is_some_and(|in_flight| in_flight > 2.0);
         let expected = serde_json::json!({
             "latency_ms": latency_ms,
             "requests_in_flight": in_flight,
             "free_bytes": free_bytes,
+            "busy": busy.then_some("working-directory"),
+            "limit": "on",
+            "damaged": false,
         });
         assert_eq!(json, expected);
     }
@@ -99,14 +107,491 @@ fn the_disk_here_is_read_and_a_damaged_test_variable_changes_nothing() {
 fn where_there_is_no_disk_status_says_so_and_does_not_fail() {
     let e = Env::new();
     let (line, json, said) = e.disk(|cmd| {
-        cmd.env_remove(DISK).current_dir("/proc");
+        cmd.env_remove(DISK)
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("TMPDIR")
+            .current_dir("/proc");
     });
     assert_eq!(line, "disk: load not measured, free space not known");
     let unknown = serde_json::json!({
         "latency_ms": null,
         "requests_in_flight": null,
         "free_bytes": null,
+        "busy": null,
+        "limit": "on",
+        "damaged": false,
     });
     assert_eq!(json, unknown);
     assert_eq!(said, "");
+}
+
+/// The longest a job is held and how far apart jobs start on a busy disk, for
+/// `gatr`, in seconds.
+const HOLD_TIMES: &str = "GATR_TEST_DISK_HOLD";
+
+const BUSY: &str = "20 8 -";
+const FREE: &str = "0.1 0 -";
+
+/// What a job says that is held.
+const HELD: &str = "waiting: the disk of ";
+
+impl Env {
+    /// Give `directory` a disk with `load`, or with one that is not measured.
+    fn set_disk(&self, directory: &Path, load: Option<&str>) {
+        fs::create_dir_all(directory).unwrap();
+        let file = directory.join("disk");
+        let Some(load) = load else {
+            fs::remove_file(file).unwrap();
+            return;
+        };
+        let tmp = directory.join("disk.tmp");
+        fs::write(&tmp, load).unwrap();
+        fs::rename(tmp, file).unwrap();
+    }
+
+    /// The directory whose disk the jobs here work on.
+    fn work(&self) -> PathBuf {
+        self.home.join("work")
+    }
+
+    /// `cmd` as run in [`work`](Self::work), with the disk that has there.
+    fn at_work(&self, mut cmd: Command) -> Command {
+        cmd.current_dir(self.work())
+            .env(DISK, "@disk")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("TMPDIR");
+        cmd
+    }
+
+    /// `gatr ARGS -- <gate NAME>` at work, in the background.
+    fn bg_at_work(&self, args: &[&str], name: &str) -> usize {
+        let args = [args, &["--what", name, "--"]].concat();
+        self.spawn(name, self.at_work(self.gatr_helper(&args, "gate", name)))
+    }
+
+    /// Start a large job, whatever the disk is like, that others run beside.
+    fn running_at_work(&self) -> usize {
+        self.set_disk(&self.work(), Some(BUSY));
+        assert_eq!(self.limit("medium", &["4"]), "4");
+        assert_eq!(self.limit("large", &["4"]), "4");
+        let running = self.bg_at_work(&["job", "--size", "large"], "running");
+        self.wait_until("a job alone starts at once", || self.started("running"));
+        assert!(!self.logged("running", "waiting: "));
+        running
+    }
+
+    /// Start a job of `size` that is held.
+    fn held_at_work(&self, size: &str, name: &str) -> usize {
+        let idx = self.bg_at_work(&["job", "--size", size], name);
+        self.wait_until("the job is held", || self.logged(name, HELD));
+        idx
+    }
+
+    /// `gatr status ARGS` at work.
+    fn status_at_work(&self, args: &[&str]) -> String {
+        let mut cmd = self.at_work(self.gatr());
+        let out = cmd.arg("status").args(args).output().unwrap();
+        assert_eq!(code(out.status), 0, "{args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn json_at_work(&self) -> Value {
+        serde_json::from_str(&self.status_at_work(&["--json"])).unwrap()
+    }
+}
+
+#[test]
+fn a_large_job_waits_while_the_disk_is_busy_and_starts_once_it_is_free() {
+    let e = Env::new();
+    let running = e.running_at_work();
+    let held = e.held_at_work("large", "held");
+    e.stays_false("a job started on a busy disk", || e.started("held"));
+    let log = e.log("held");
+    assert_eq!(
+        log.matches("waiting: ").count(),
+        1,
+        "it says so once: {log}"
+    );
+    let says = "waiting: the disk of the working directory is busy (20.00 ms a request, 8.0 in \
+                flight); this job waits for it for 5m30s at most; no waiting job goes before \
+                this one\n";
+    assert!(log.contains(says), "{log}");
+    e.set_disk(&e.work(), Some(FREE));
+    e.wait_until("it starts once the disk is free", || e.started("held"));
+    finish(&e, held, "held");
+    finish(&e, running, "running");
+}
+
+#[test]
+fn what_is_small_nested_or_in_a_measurement_never_waits_for_the_disk() {
+    let e = Env::new();
+    let running = e.running_at_work();
+    let id = e.status_json()["jobs"][0]["id"].clone();
+    for (name, args, variable) in [
+        ("small", &["job", "--size", "small", "--"][..], None),
+        // A process that has left its job.
+        (
+            "nested",
+            &["job", "--size", "large", "--"],
+            Some("GATR_JOB_ID"),
+        ),
+    ] {
+        let mut cmd = e.at_work(e.gatr_helper(args, "count", name));
+        if let Some(variable) = variable {
+            cmd.env(variable, id.as_str().unwrap());
+        }
+        assert_eq!(e.run(name, cmd), 0, "{}", e.log(name));
+        assert!(!e.logged(name, "waiting: "), "{}", e.log(name));
+    }
+    finish(&e, running, "running");
+    let inside = ["perf", "--", env!("CARGO_BIN_EXE_gatr"), "job", "--"];
+    let cmd = e.at_work(e.gatr_helper(&inside, "count", "inside"));
+    assert_eq!(e.run("inside", cmd), 0, "{}", e.log("inside"));
+    assert!(!e.logged("inside", "waiting: "), "{}", e.log("inside"));
+}
+
+#[test]
+fn a_hold_ends_by_time_on_a_disk_that_stays_busy() {
+    let e = Env::new();
+    let running = e.running_at_work();
+    let args = ["job", "--size", "large", "--what", "held", "--"];
+    let mut cmd = e.at_work(e.gatr_helper(&args, "gate", "held"));
+    cmd.env(HOLD_TIMES, "3 1");
+    let start = Instant::now();
+    let held = e.spawn("held", cmd);
+    e.wait_until("the job is held", || e.logged("held", HELD));
+    e.wait_until("it starts all the same", || e.started("held"));
+    let took = start.elapsed();
+    assert!(took >= Duration::from_secs(3), "held for only {took:?}");
+    finish(&e, held, "held");
+    finish(&e, running, "running");
+}
+
+#[test]
+fn only_one_of_two_held_jobs_starts_when_the_running_one_ends() {
+    let e = Env::new();
+    let running = e.running_at_work();
+    let medium = e.held_at_work("medium", "medium");
+    let large = e.held_at_work("large", "large");
+    finish(&e, running, "running");
+    let started = || ["medium", "large"].map(|name| e.started(name));
+    e.wait_until("one of them starts", || started().contains(&true));
+    e.stays_false("both started on a busy disk", || started() == [true, true]);
+    e.release("medium");
+    e.release("large");
+    assert_eq!([medium, large].map(|idx| e.wait(idx)), [0, 0]);
+}
+
+#[test]
+fn a_measurement_behind_a_held_job_goes_on() {
+    let e = Env::new();
+    let running = e.running_at_work();
+    let held = e.held_at_work("medium", "held");
+    // Queued after both, the measurement lets them go first. A session's second
+    // job would count from the start of its first, so this is of another.
+    let args = ["job", "--size", "medium", "--"];
+    let mut cmd = e.at_work(e.gatr_helper(&args, "gate", "next"));
+    cmd.env("GATR_SESSION", "another");
+    let next = e.spawn("next", cmd);
+    e.wait_until("the next one waits behind it", || {
+        e.logged("next", "waiting: queued behind job ")
+    });
+    let measurement = e.bg_gate(&["perf", "--"], "measurement");
+    e.wait_until("both start for the measurement", || {
+        e.started("held") && e.started("next")
+    });
+    for (idx, name) in [(held, "held"), (next, "next"), (running, "running")] {
+        finish(&e, idx, name);
+    }
+    e.wait_until("the measurement runs", || e.started("measurement"));
+    finish(&e, measurement, "measurement");
+}
+
+#[test]
+fn no_job_waits_for_a_disk_with_the_limit_off() {
+    let e = Env::new();
+    assert_eq!(e.limit("disk", &[]), "on");
+    let running = e.running_at_work();
+    let held = e.held_at_work("large", "held");
+    assert_eq!(e.limit("disk", &["off"]), "off");
+    e.wait_until("the held job starts", || e.started("held"));
+    let status = e.status_at_work(&[]);
+    let line = "disk: 20.00 ms a request, 8.0 in flight, free space not known \
+                (limit off: it holds no job back)\n";
+    assert!(status.contains(line), "{status}");
+    let json = e.json_at_work();
+    assert_eq!(json["disk"]["limit"], "off", "{json:#}");
+    assert_eq!(json["new_job"]["large"]["starts_now"], true, "{json:#}");
+    let next = e.bg_at_work(&["job", "--size", "large"], "next");
+    e.wait_until("the next one starts", || e.started("next"));
+    assert!(!e.logged("next", "waiting: "), "{}", e.log("next"));
+    assert_eq!(e.limit("disk", &["on"]), "on");
+    assert_eq!(e.limit("disk", &[]), "on");
+    e.held_at_work("large", "last");
+    for (idx, name) in [(next, "next"), (held, "held"), (running, "running")] {
+        finish(&e, idx, name);
+    }
+}
+
+#[test]
+fn a_damaged_disk_limit_reads_as_on_and_says_so() {
+    let e = Env::new();
+    e.running_at_work();
+    fs::write(e.state.join("disk-limit"), "maybe\n").unwrap();
+    assert_eq!(e.limit("disk", &[]), "on");
+    let held = e.bg_at_work(&["job", "--size", "large"], "held");
+    e.wait_until("the job is held", || e.logged("held", HELD));
+    let warning = "unexpected limit file ";
+    e.wait_until("the job looks again", || {
+        e.json_at_work()["queue"][0]["waits_for"] == "disk"
+    });
+    assert_eq!(
+        e.log("held").matches(warning).count(),
+        1,
+        "{}",
+        e.log("held")
+    );
+    let status = e.status_at_work(&[]);
+    assert!(status.contains(" [DAMAGED: its limit file "), "{status}");
+    assert_eq!(e.json_at_work()["disk"]["damaged"], true);
+    assert_eq!(e.limit("disk", &["off"]), "off");
+    e.wait_until("it starts", || e.started("held"));
+    finish(&e, held, "held");
+}
+
+#[test]
+fn a_busy_disk_holds_a_job_in_low_compute_mode_too() {
+    let e = Env::new();
+    let running = e.running_at_work();
+    assert_eq!(e.mode(&["low-compute"]), "low-compute");
+    let held = e.held_at_work("medium", "held");
+    e.set_disk(&e.work(), Some(FREE));
+    e.wait_until("it starts", || e.started("held"));
+    finish(&e, held, "held");
+    finish(&e, running, "running");
+}
+
+#[test]
+fn low_pressure_starts_a_job_whatever_the_load_of_the_disk() {
+    let e = Env::new();
+    e.running_at_work();
+    e.set_disk(&e.work(), Some("20 8 - some=50"));
+    let held = e.held_at_work("large", "held");
+    e.set_disk(&e.work(), Some("20 8 - some=3"));
+    e.wait_until("it starts", || e.started("held"));
+    finish(&e, held, "held");
+}
+
+/// Its earlier looks still count, until they are too old.
+#[test]
+fn a_held_job_whose_disk_vanishes_starts_once_its_last_looks_are_old() {
+    let e = Env::new();
+    e.running_at_work();
+    let held = e.held_at_work("large", "held");
+    e.set_disk(&e.work(), None);
+    e.stays_false("it forgot its looks", || e.started("held"));
+    e.wait_until("it starts", || e.started("held"));
+    finish(&e, held, "held");
+    let next = e.bg_at_work(&["job", "--size", "large"], "next");
+    e.wait_until("one without any look starts", || e.started("next"));
+    assert!(!e.logged("next", "waiting: "), "{}", e.log("next"));
+    finish(&e, next, "next");
+}
+
+#[test]
+fn a_job_waits_for_the_disks_of_the_directories_it_builds_in_too() {
+    let e = Env::new();
+    e.running_at_work();
+    e.set_disk(&e.work(), Some(FREE));
+    let elsewhere = e.home.join("elsewhere");
+    for variable in ["CARGO_TARGET_DIR", "TMPDIR"] {
+        e.set_disk(&elsewhere, Some(BUSY));
+        let args = ["job", "--size", "large", "--"];
+        let mut cmd = e.at_work(e.gatr_helper(&args, "gate", variable));
+        // Not made yet, so its disk is that of what is above it.
+        cmd.env(variable, elsewhere.join("not/made"));
+        let held = e.spawn(variable, cmd);
+        e.wait_until("the job is held", || e.logged(variable, HELD));
+        assert!(!e.started(variable));
+        let named = format!("waiting: the disk of {variable} is busy (");
+        assert!(e.logged(variable, &named), "{}", e.log(variable));
+        let mut cmd = e.at_work(e.gatr());
+        cmd.arg("status").env(variable, &elsewhere);
+        let status = String::from_utf8(cmd.output().unwrap().stdout).unwrap();
+        // Its own disk is idle, and the answer says which one is not.
+        assert!(status.contains("\ndisk: 0.10 ms a request, "), "{status}");
+        let answer = format!("medium: no, the disk of {variable} is busy: ");
+        assert!(status.contains(&answer), "{status}");
+        e.set_disk(&elsewhere, Some(FREE));
+        e.wait_until("it starts", || e.started(variable));
+        finish(&e, held, variable);
+    }
+}
+
+#[test]
+fn status_says_who_waits_for_the_disk_and_what_a_new_job_would_do() {
+    let e = Env::new();
+    e.set_disk(&e.work(), Some(BUSY));
+    // The same disk, with nobody beside.
+    let alone = e.json_at_work()["new_job"].clone();
+    assert_eq!(alone["large"]["starts_now"], true, "{alone:#}");
+    let running = e.running_at_work();
+    let json = e.json_at_work();
+    for (kind, waits_for) in [
+        ("small", Value::Null),
+        ("medium", "disk".into()),
+        ("large", "disk".into()),
+        ("gpu", Value::Null),
+    ] {
+        let new_job = &json["new_job"][kind];
+        assert_eq!(new_job["starts_now"], waits_for.is_null(), "{json:#}");
+        assert_eq!(new_job["waits_for"], waits_for, "{json:#}");
+        assert_eq!(new_job["waiting_on"], Value::Null, "{json:#}");
+        assert_eq!(new_job["jobs_ahead"], 0, "{json:#}");
+    }
+    let text = e.status_at_work(&[]);
+    let answer = "\n  large:  no, the disk of the working directory is busy: it waits for that for \
+                  5m30s at most\n";
+    assert!(text.contains(answer), "{text}");
+
+    // As a new job does.
+    let held = e.held_at_work("large", "held");
+    let since = now();
+    let (json, text) = (e.json_at_work(), e.status_at_work(&[]));
+    let waiter = &json["queue"][0];
+    assert_eq!(waiter["waits_for"], "disk", "{json:#}");
+    let until = waiter["held_until"].as_u64().unwrap();
+    assert!(
+        (since + 230..=since + 331).contains(&until),
+        "{until}, {since}"
+    );
+    let waits_for = queue_row(&text, "held").waits_for.to_owned();
+    assert!(waits_for.starts_with("its disk, 5m"), "{text}");
+    assert!(waits_for.ends_with("s at most"), "{text}");
+    // It goes by what the job said, not by the disk that `status` is asked on.
+    let idle = e.home.join("idle");
+    e.set_disk(&idle, Some(FREE));
+    let mut cmd = e.at_work(e.gatr());
+    let out = cmd.args(["status", "--json"]).current_dir(&idle).output();
+    let elsewhere: Value = serde_json::from_slice(&out.unwrap().stdout).unwrap();
+    assert_eq!(elsewhere["disk"]["busy"], Value::Null, "{elsewhere:#}");
+    assert_eq!(elsewhere["queue"][0]["waits_for"], "disk", "{elsewhere:#}");
+    assert_eq!(elsewhere["new_job"]["medium"]["starts_now"], true);
+    // The next of its lane waits behind it, and says so.
+    assert_eq!(json["new_job"]["large"]["waits_for"], "jobs", "{json:#}");
+    assert_eq!(json["new_job"]["large"]["jobs_ahead"], 1, "{json:#}");
+    assert_eq!(json["new_job"]["medium"]["waits_for"], "disk", "{json:#}");
+
+    // A place that is gone counts before the disk.
+    assert_eq!(e.limit("large", &["1"]), "1");
+    let waiter = &e.json_at_work()["queue"][0];
+    assert_eq!(waiter["waits_for"], "place", "{waiter:#}");
+    assert_eq!(waiter["held_until"], Value::Null, "{waiter:#}");
+    finish(&e, running, "running");
+    e.wait_until("it starts with nobody beside", || e.started("held"));
+    finish(&e, held, "held");
+}
+
+#[test]
+fn a_job_waits_for_a_disk_that_finishes_nothing() {
+    let e = Env::new();
+    e.running_at_work();
+    e.set_disk(&e.work(), Some("- 50 -"));
+    let held = e.held_at_work("medium", "held");
+    let says = " is busy (at least 100.00 ms a request, 50.0 in flight); ";
+    assert!(e.logged("held", says), "{}", e.log("held"));
+    e.set_disk(&e.work(), Some(FREE));
+    e.wait_until("it starts", || e.started("held"));
+    finish(&e, held, "held");
+}
+
+/// The time that the second and the third wait behind the first is theirs too.
+#[test]
+fn a_lane_stands_for_one_hold_and_then_starts_its_jobs_apart() {
+    const LONGEST: u64 = 10;
+    const APART: u64 = 2;
+    let e = Env::new();
+    e.running_at_work();
+    let names = ["first", "second", "third"];
+    for name in names {
+        let args = ["job", "--size", "medium", "--what", name, "--"];
+        let mut cmd = e.at_work(e.gatr_helper(&args, "gate", name));
+        cmd.env(HOLD_TIMES, format!("{LONGEST} {APART}"));
+        e.spawn(name, cmd);
+        e.wait_until("it waits", || e.logged(name, "waiting: "));
+    }
+    e.wait_until("all of them start", || {
+        names.iter().all(|name| e.started(name))
+    });
+    let [first, second, third] = names.map(|name| {
+        let entry = fs::read_to_string(e.job_json(name)).unwrap();
+        let entry: Value = serde_json::from_str(&entry).unwrap();
+        let at = |field: &str| entry[field].as_u64().unwrap();
+        (at("started"), at("admitted"))
+    });
+    let held = first.1 - first.0;
+    assert!(held >= LONGEST - 1, "the first was held for only {held} s");
+    let apart = [second.1 - first.1, third.1 - second.1];
+    assert!(apart.iter().all(|secs| *secs >= APART), "{apart:?} s apart");
+    let lane = third.1 - first.1;
+    assert!(lane < LONGEST, "the third started {lane} s after the first");
+}
+
+/// The measurement lets `first` go before it. `later` came after it, but goes
+/// before `first`, whose session was served lately.
+#[test]
+fn a_job_ahead_of_one_that_a_measurement_waits_for_does_not_wait_for_the_disk() {
+    let e = Env::new();
+    let running = e.running_at_work();
+    assert_eq!(e.limit("medium", &["1"]), "1");
+    e.set_disk(&e.work(), Some(FREE));
+    let of = |session: &str, name: &str| {
+        let args = ["job", "--size", "medium", "--what", name, "--"];
+        let mut cmd = e.at_work(e.gatr_helper(&args, "gate", name));
+        cmd.env("GATR_SESSION", session);
+        e.spawn(name, cmd)
+    };
+    let place = of("served", "place");
+    e.wait_until("the lane is full", || e.started("place"));
+    e.set_disk(&e.work(), Some(BUSY));
+    let first = of("served", "first");
+    e.wait_until("the first waits", || e.logged("first", "waiting: "));
+    let measurement = e.bg_gate(&["perf", "--"], "measurement");
+    e.wait_until("the measurement lets it go first", || {
+        e.logged("measurement", "waiting: 1 queued job(s) go first")
+    });
+    let later = of("other", "later");
+    e.wait_until("the later one waits", || e.logged("later", "waiting: "));
+    finish(&e, place, "place");
+    e.wait_until("the later one starts", || e.started("later"));
+    assert!(!e.logged("later", HELD), "{}", e.log("later"));
+    finish(&e, later, "later");
+    e.wait_until("the first one starts", || e.started("first"));
+    assert!(!e.logged("first", HELD), "{}", e.log("first"));
+    finish(&e, first, "first");
+    finish(&e, running, "running");
+    e.wait_until("the measurement runs", || e.started("measurement"));
+    finish(&e, measurement, "measurement");
+}
+
+/// Each looks at its disk in turn, long before its next poll.
+#[test]
+fn jobs_that_arrive_together_on_a_free_disk_do_not_wait_a_poll_for_each_other() {
+    let e = Env::new();
+    e.running_at_work();
+    e.set_disk(&e.work(), Some(FREE));
+    let names = ["a", "b", "c", "d"];
+    for name in names {
+        let args = ["job", "--size", "medium", "--what", name, "--"];
+        let mut cmd = e.at_work(e.gatr_helper(&args, "gate", name));
+        // Far longer than their looks take together.
+        cmd.env("GATR_POLL", "20");
+        e.spawn(name, cmd);
+    }
+    e.wait_until("all of them start", || {
+        names.iter().all(|name| e.started(name))
+    });
+    for name in names {
+        assert!(!e.logged(name, "waiting: "), "{}", e.log(name));
+    }
 }

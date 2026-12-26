@@ -8,7 +8,9 @@ use super::{
     CardView, DiskView, EntryState, Inside, JobEntry, LaneView, NewJob, PerfState, QueueEntry,
     Report, WaitsFor,
 };
+use crate::disk::MeanLoad;
 use crate::gpu::Gpu;
+use crate::hold::{DiskLimit, HoldTimes};
 use crate::mode::Mode;
 use crate::queue::WaiterKind;
 use crate::size::{Lane, Size};
@@ -154,6 +156,14 @@ fn new_job_said(job: &NewJob, lane: Option<(Lane, &LaneView)>, report: &Report) 
             }
             None => "its lane is full".to_owned(),
         },
+        WaitsFor::Disk => format!(
+            "the disk of {} is busy: it waits for that for {} at most",
+            report
+                .disk
+                .busy
+                .map_or_else(|| UNKNOWN.to_owned(), |d| d.to_string()),
+            time::at_most(HoldTimes::in_force().in_all().as_secs())
+        ),
         // The jobs that go before it say it all.
         WaitsFor::Jobs | WaitsFor::CardAwaited | WaitsFor::Measurement => String::new(),
     };
@@ -257,7 +267,8 @@ fn card_line(view: &CardView, report: &Report) -> String {
             | WaitsFor::Jobs
             | WaitsFor::Place
             | WaitsFor::CardHeld
-            | WaitsFor::CardAwaited,
+            | WaitsFor::CardAwaited
+            | WaitsFor::Disk,
         ) => "a job would wait",
     };
     let list = |what: &str, items: Vec<String>| {
@@ -287,11 +298,16 @@ fn card_line(view: &CardView, report: &Report) -> String {
 }
 
 /// `disk: 12.34 ms a request, 4.1 in flight, 219.4 GiB free`, or what of it is
-/// not measured.
+/// not measured, and what is wrong with its limit or that it is off.
 fn disk_line(disk: &DiskView) -> String {
     let load = match (disk.latency_ms, disk.requests_in_flight) {
         (_, None) => "load not measured".to_owned(),
-        (Some(ms), Some(in_flight)) => format!("{ms:.2} ms a request, {in_flight:.1} in flight"),
+        (Some(latency_ms), Some(requests_in_flight)) => MeanLoad {
+            latency_ms,
+            at_least: false,
+            requests_in_flight,
+        }
+        .to_string(),
         (None, Some(0.0)) => "no requests".to_owned(),
         (None, Some(in_flight)) => format!("no request finished, {in_flight:.1} in flight"),
     };
@@ -299,7 +315,14 @@ fn disk_line(disk: &DiskView) -> String {
         || "free space not known".to_owned(),
         |bytes| format!("{:.1} GiB free", bytes as f64 / GIB),
     );
-    format!("disk: {load}, {free}\n")
+    let limit = match (disk.limit, disk.damaged) {
+        (limit, true) => {
+            format!(" [DAMAGED: its limit file is neither on nor off; read as {limit}]")
+        }
+        (DiskLimit::Off, false) => " (limit off: it holds no job back)".to_owned(),
+        (DiskLimit::On, false) => String::new(),
+    };
+    format!("disk: {load}, {free}{limit}\n")
 }
 
 fn job_row(job: &JobEntry, now: u64) -> [String; 10] {
@@ -384,6 +407,11 @@ fn waits_for_said(waiter: &QueueEntry, owner: &Owner, report: &Report) -> String
         Some(WaitsFor::Place) => format!("a {} place", size_said(waiter.size)),
         Some(WaitsFor::CardHeld) => format!("{}, in use", card()),
         Some(WaitsFor::CardAwaited) => format!("{}, after {}", card(), place()),
+        Some(WaitsFor::Disk) => {
+            let until = waiter.held_until.unwrap_or(report.now);
+            let left = until.saturating_sub(report.now);
+            format!("its disk, {} at most", time::at_most(left))
+        }
     }
 }
 
