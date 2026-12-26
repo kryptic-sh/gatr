@@ -24,7 +24,7 @@ deletes its file and its line.
 - [Confirm the harness markers gatr reads](agent-harness-markers.md)
 - [A process stopped inside a mutex blocks every job](budget-mutex-stall.md)
 - [Two ways a nested job goes wrong](nested-jobs.md)
-- [Three requests from the sessions](session-requests.md)
+- [Requests from the sessions](session-requests.md)
 
 ## CPU limits and low compute mode
 
