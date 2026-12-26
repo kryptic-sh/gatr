@@ -46,7 +46,8 @@ gatr job --size large  --what "cargo test" -- cargo test
 ```
 
 The command runs as usual and `gatr` exits with its status. When too much runs
-already, it waits for its turn first and says what it waits for.
+already, it waits for its turn first and says what it waits for and how many
+waiting jobs go before it.
 
 ```sh
 # Needed soon: goes before waiting jobs of a lower priority
@@ -58,7 +59,7 @@ gatr job --size medium --gpu --what "model tests" -- ./gpu-tests.sh
 # A benchmark: waits until no job runs, then runs alone
 gatr perf --what "bench A vs B" -- ./bench.sh
 
-# What runs, and who waits for what
+# Would a job start now, what runs, and who waits for what
 gatr status
 
 # You want the machine for yourself, and later give it back

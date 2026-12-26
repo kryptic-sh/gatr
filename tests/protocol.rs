@@ -99,7 +99,8 @@
 //! Job sizes and lanes: `protocol/sizes.rs`. Priorities, the turns of the
 //! sessions and what a measurement waits for: `protocol/priority.rs`. The
 //! CPUs, priority and parallelism of a job: `protocol/cpus.rs`. GPU jobs:
-//! `protocol/gpu.rs`. Switches of mode that overlap or are cut short:
+//! `protocol/gpu.rs`. What `status` and a waiting job tell an agent:
+//! `protocol/status.rs`. Switches of mode that overlap or are cut short:
 //! `protocol/switch.rs`.
 
 use std::cell::RefCell;
@@ -113,6 +114,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gatr::exit;
 use serde_json::Value;
+use status::queue_row;
 
 // Not in `tests/` itself, where cargo would build each as a test of its own.
 #[path = "protocol/cpus.rs"]
@@ -123,6 +125,8 @@ mod gpu;
 mod priority;
 #[path = "protocol/sizes.rs"]
 mod sizes;
+#[path = "protocol/status.rs"]
+mod status;
 #[path = "protocol/switch.rs"]
 mod switch;
 
@@ -2057,7 +2061,7 @@ fn damaged_job_records_never_panic() {
     for bytes in damaged {
         fs::write(&path, bytes).unwrap();
         let status = e.status();
-        assert!(status.contains("(registering)"), "{status}");
+        assert!(status.contains("(its entry cannot be read)"), "{status}");
         assert!(e.status_json()["jobs"][0]["record"].is_null());
         assert_eq!(e.run_gatr("clean", &["clean"]), 0, "{}", e.log("clean"));
         assert!(path.exists(), "clean removed a running job's description");
@@ -2109,11 +2113,11 @@ fn status_sanitises_what_it_prints() {
         assert!(!status.contains(c), "status printed {c:?}: {status:?}");
     }
     assert!(
-        status.contains("agent[2J (") && status.contains("session session ) in"),
+        status.contains("  agent[2J  session ") && !status.contains("session\u{2066}"),
         "{status:?}"
     );
     assert!(
-        status.contains(": bench]52;c;ZXZpbA==31mgnirts fake: line\n"),
+        status.contains("  bench]52;c;ZXZpbA==31mgnirts fake: line\n"),
         "{status:?}"
     );
     let json = e.status_json();
@@ -2225,8 +2229,7 @@ fn status_reads_well() {
         "mode: normal",
         "perf: free",
         "jobs: 1 running",
-        ": build the thing",
-        "helper --exact",
+        "  build the thing\n",
     ] {
         assert!(
             status.contains(want),
@@ -3112,23 +3115,17 @@ fn status_lists_the_queue() {
     }
     assert_eq!(json["jobs"].as_array().unwrap().len(), 0);
     let status = e.status();
-    for want in [
-        "jobs: 0 running".to_owned(),
-        "queue: 3 waiting".to_owned(),
-        "  - job: ".to_owned(),
-        ": queued build\n".to_owned(),
-        "  - measurement: ".to_owned(),
-        format!(", waiting on {id}, pid "),
-        format!(", waiting on {a_id}, pid "),
-    ] {
+    for want in ["jobs: 0 running".to_owned(), "queue: 3 waiting".to_owned()] {
         assert!(status.contains(&want), "status lacks {want:?}: {status}");
     }
-    let since = status
-        .lines()
-        .filter(|l| l.contains(", waiting on "))
-        .find_map(|l| l.trim().strip_prefix("since "))
-        .unwrap_or_else(|| panic!("no since line for a waiter: {status}"));
-    assert!(is_iso_utc(&since[..20]), "since {since:?}");
+    for (what, size, waits_for) in [
+        ("queued build", "medium", "the perf lock"),
+        ("first bench", "measurement", "the perf lock"),
+        ("second bench", "measurement", "#2"),
+    ] {
+        let row = queue_row(&status, what);
+        assert_eq!((row.size, row.waits_for), (size, waits_for), "{status}");
+    }
 
     assert_eq!(
         e.run_gatr("release", &["perf-release", &id]),
@@ -3373,11 +3370,9 @@ fn over_the_limit_the_next_job_queues_and_starts_when_one_ends() {
     let status = e.status();
     for want in [
         "jobs: 2 running",
-        "\nmedium: 2 of 2 running\n",
-        ", medium, normal priority\n",
+        "\nmedium: 2 of 2 running, 1 waiting\n",
         "queue: 1 waiting",
-        "  - job: ",
-        "waiting for a place in the medium lane",
+        "  a medium place  ",
     ] {
         assert!(status.contains(want), "status lacks {want:?}: {status}");
     }
@@ -3444,7 +3439,9 @@ fn limit_off_restores_the_default() {
     assert_eq!(json["lanes"]["medium"]["limit"], default_limit, "{json:#}");
     let status = e.status();
     assert!(
-        status.contains(&format!("medium: 0 of {default_limit} running (default)\n")),
+        status.contains(&format!(
+            "medium: 0 of {default_limit} running (default), 0 waiting\n"
+        )),
         "{status}"
     );
 

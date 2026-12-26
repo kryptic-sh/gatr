@@ -8,7 +8,8 @@ gatr mode gaming    # or: gatr mode low-compute
 gatr mode normal
 ```
 
-`gatr mode` alone prints the mode, and so does the first line of `gatr status`.
+`gatr mode` alone prints the mode, and so does the `mode:` line of
+`gatr status`.
 
 ## While it is on
 

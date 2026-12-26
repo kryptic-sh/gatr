@@ -44,6 +44,7 @@
 //! (`gatr job` refuses it otherwise). If the parent ended while it waited for a
 //! measurement, it waits for its cards like another job, before all of them.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 
@@ -52,7 +53,7 @@ use serde::{Deserialize, Serialize};
 use crate::gate::{JobState, JobView, scan_jobs_quietly};
 use crate::gpu::Gpu;
 use crate::queue::{TicketView, WaiterKind, Watched, now_nanos, queued_jobs, scan_queue_quietly};
-use crate::rank::{LastServed, Waiter, WaitingJob};
+use crate::rank::{LastServed, Priority, Waiter, WaitingJob};
 use crate::size::{Lane, Size};
 use crate::state::{Owner, Paths, read_json, write_json};
 
@@ -118,6 +119,8 @@ struct HeldBack<'a> {
     /// Each lane with the last job that keeps it to itself.
     lanes: Vec<(Lane, &'a TicketView)>,
     cards: Vec<(&'a Gpu, &'a TicketView)>,
+    /// Every job taken in.
+    taken_in: Vec<(&'a Owner, &'a TicketView)>,
 }
 
 impl<'a> HeldBack<'a> {
@@ -156,6 +159,31 @@ impl<'a> HeldBack<'a> {
         {
             self.cards.push((gpu, t));
         }
+        self.taken_in.push((owner, t));
+    }
+
+    /// How many of those taken in go before the next job, which `owner`
+    /// describes: those that keep its lane or its cards from it, and those that
+    /// want both as it does, and so get them first even where they keep neither
+    /// yet, being behind others themselves.
+    fn before(&self, owner: &Owner) -> usize {
+        let same_lane = |lane: Option<Lane>| lane.is_some() && lane == owner.lane();
+        let same_card = |gpu: Option<&Gpu>| {
+            let both = gpu.zip(owner.gpu.as_ref());
+            both.is_some_and(|(gpu, wanted)| gpu.conflicts_with(wanted))
+        };
+        let lanes = self.lanes.iter().filter(|(lane, _)| same_lane(Some(*lane)));
+        let cards = self.cards.iter().filter(|(gpu, _)| same_card(Some(*gpu)));
+        let alike = self
+            .taken_in
+            .iter()
+            .filter(|(other, _)| same_lane(other.lane()) && same_card(other.gpu.as_ref()));
+        let ids: BTreeSet<_> = lanes
+            .map(|(_, t)| &t.id)
+            .chain(cards.map(|(_, t)| &t.id))
+            .chain(alike.map(|(_, t)| &t.id))
+            .collect();
+        ids.len()
     }
 }
 
@@ -210,6 +238,11 @@ impl Turns {
             now_nanos: now_nanos(),
         };
         (turns, warning)
+    }
+
+    /// Judge from now on who has stalled by what the reader has `watched`.
+    pub fn judge_by(&mut self, watched: Option<Watched>) {
+        self.watched = watched;
     }
 
     /// The ticket of waiter `id`, if it has one.
@@ -295,6 +328,25 @@ impl Turns {
         if self.parent_runs(owner) {
             return None;
         }
+        let held_back = self.held_back_before(owner, me);
+        held_back
+            .lane_obstacle(owner)
+            .or_else(|| held_back.card_obstacle(owner))
+    }
+
+    /// How many waiting jobs go before `me`, which `owner` describes, for its
+    /// lane or its cards. At least one when [`obstacle`](Self::obstacle) names
+    /// a waiting job, and none when it names nothing.
+    pub fn jobs_ahead(&self, owner: &Owner, me: Waiter<'_>) -> usize {
+        if self.parent_runs(owner) {
+            return 0;
+        }
+        self.held_back_before(owner, me).before(owner)
+    }
+
+    /// What the waiting jobs that go before `me`, which `owner` describes, hold
+    /// back.
+    fn held_back_before(&self, owner: &Owner, me: Waiter<'_>) -> HeldBack<'_> {
         let mine = self.job(owner, me);
         // A nested job goes before every other, and among each other they go by
         // arrival.
@@ -315,6 +367,7 @@ impl Turns {
             turns: self,
             lanes: Vec::new(),
             cards: Vec::new(),
+            taken_in: Vec::new(),
         };
         for t in ahead {
             if let Some(record) = &t.record {
@@ -322,8 +375,16 @@ impl Turns {
             }
         }
         held_back
-            .lane_obstacle(owner)
-            .or_else(|| held_back.card_obstacle(owner))
+    }
+
+    /// The priority that the waiter of ticket `t` has by now, after ageing.
+    /// `None` for a nested job, which has none, or without a readable record.
+    pub fn effective_priority(&self, t: &TicketView) -> Option<Priority> {
+        let effective = match t.kind {
+            WaiterKind::Job => self.job_of(t)?.rank(self.now_nanos).effective,
+            WaiterKind::Measurement => t.waiter()?.measurement_rank(self.now_nanos).effective,
+        };
+        Some(effective.0)
     }
 
     /// The measurement that measurement `me` waits behind: of those that go

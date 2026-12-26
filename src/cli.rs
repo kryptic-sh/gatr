@@ -119,8 +119,8 @@ pub enum Command {
         #[arg(value_enum, value_name = "LEVEL")]
         level: Priority,
     },
-    /// Show the compute mode, who holds the measurement lock, and which jobs
-    /// are running.
+    /// Show whether a new job would start now, the compute mode, who holds the
+    /// measurement lock, which jobs are running and who waits.
     Status {
         /// Print one JSON object instead of text.
         #[arg(long)]

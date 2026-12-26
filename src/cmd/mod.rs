@@ -3,6 +3,7 @@
 
 mod acquire;
 mod clean;
+mod enclosing;
 mod job;
 mod limit;
 mod mode;

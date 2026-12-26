@@ -541,6 +541,21 @@ pub fn sanitize(text: &str) -> Cow<'_, str> {
     )
 }
 
+/// `json`, a whole JSON text, with every [`is_disallowed_control`] character in
+/// its strings escaped: it parses to the same value. serde has escaped those
+/// below a space, so the ones left there are the line breaks of the layout.
+pub fn escape_json(json: &str) -> String {
+    let mut escaped = String::with_capacity(json.len());
+    for c in json.chars() {
+        if c > ' ' && is_disallowed_control(c) {
+            escaped.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
+}
+
 /// `word` as a POSIX shell would need it written: bare when it holds only
 /// characters no shell treats specially, else in single quotes.
 pub fn shell_quote(word: &str) -> String {

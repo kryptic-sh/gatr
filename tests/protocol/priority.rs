@@ -86,7 +86,7 @@ impl Env {
 
     /// Change the ticket of the waiter doing `what` with `change`, under the
     /// mutex that `gatr` takes for it.
-    fn change_ticket(&self, what: &str, change: impl FnOnce(&mut Value)) {
+    pub fn change_ticket(&self, what: &str, change: impl FnOnce(&mut Value)) {
         let mutex = lock_file(&self.state.join("budget.lock"));
         mutex.lock().unwrap();
         let (path, mut record) = self.ticket(what);
@@ -143,7 +143,7 @@ fn a_lane_is_served_by_priority() {
     let high = e.queued_job("s3", "high", "high");
     assert_eq!(order(&e), ["high", "normal", "low"]);
     assert_eq!(e.waiter("low")["priority"], "low");
-    assert!(e.status().contains(", large, high priority\n"));
+    assert_eq!(queue_row(&e.status(), "high").priority, "high");
     e.next_is((first, "first"), &["high", "normal", "low"]);
     assert_eq!(e.status_json()["jobs"][0]["priority"], "high");
     e.run_in_order(&[(high, "high"), (normal, "normal"), (low, "low")]);
@@ -272,7 +272,10 @@ fn gatr_priority_moves_a_waiting_job() {
     let c_now = e.waiter("c");
     assert_eq!(c_now["priority"], "high", "{c_now:#}");
     assert_eq!(c_now["record"]["priority_set_by"]["session"], "lead");
-    assert!(e.status().contains(", high priority (set by "));
+    let status = e.status();
+    assert_eq!(queue_row(&status, "c").priority, "high", "{status}");
+    assert!(status.contains("  [priority set by "), "{status}");
+    assert!(status.contains(", session lead, in "), "{status}");
     assert_eq!(order(&e), ["c", "b"]);
     e.set_priority("s1", "c", "high");
     assert!(e.logged("priority", "is high already"));

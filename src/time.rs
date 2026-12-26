@@ -59,9 +59,37 @@ pub fn compact(secs: u64) -> String {
     format!("{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}Z")
 }
 
+/// `secs` as a short duration of its two largest units, for a table: `45s`,
+/// `12m`, `3h05m`, `2d04h`.
+pub fn short_duration(secs: u64) -> String {
+    const HOUR: u64 = 60 * MINUTE;
+    match secs {
+        0..MINUTE => format!("{secs}s"),
+        MINUTE..HOUR => format!("{}m", secs / MINUTE),
+        HOUR..DAY => format!("{}h{:02}m", secs / HOUR, secs % HOUR / MINUTE),
+        _ => format!("{}d{:02}h", secs / DAY, secs % DAY / HOUR),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_duration_drops_what_is_below_its_units() {
+        for (secs, short) in [
+            (0, "0s"),
+            (59, "59s"),
+            (60, "1m"),
+            (3599, "59m"),
+            (3600, "1h00m"),
+            (86_399, "23h59m"),
+            (86_400, "1d00h"),
+            (187_200, "2d04h"),
+        ] {
+            assert_eq!(short_duration(secs), short);
+        }
+    }
 
     // Known values: `date -u -d @SECS` on GNU coreutils.
     #[test]

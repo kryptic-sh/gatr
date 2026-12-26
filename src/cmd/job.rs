@@ -3,10 +3,11 @@
 use std::ffi::OsString;
 use std::process::Command;
 
+use super::enclosing::Enclosing;
 use super::{Status, setup};
 use crate::budget::{Admitted, Place};
 use crate::exit;
-use crate::gate::{self, Job, JobView, inside_job, inside_perf, named_job_running};
+use crate::gate::{self, Job, JobView};
 use crate::gpu::Gpu;
 use crate::identity;
 use crate::limit;
@@ -26,20 +27,12 @@ pub fn job(
     command: &[OsString],
 ) -> Result<Status, Status> {
     let paths = setup()?;
-    let outer = named_job_running(&paths);
-    // Not asked of a measurement: it runs alone, so it has every card.
-    if let (Some(gpu), Some(outer)) = (&gpu, &outer) {
-        refuse_uncovered(gpu, outer)?;
+    let enclosing = Enclosing::find(&paths);
+    if let Some(gpu) = &gpu
+        && let Some(outer) = enclosing.without_gpu(gpu)
+    {
+        return Err(refuse_uncovered(gpu, outer));
     }
-    // Already covered (a build script wrapping its own steps, or a job run by
-    // a measurement): registering again would deadlock against a measurement
-    // waiting on the outer entry. Only a process that is part of the job is
-    // covered; one that left it (closed `GATR_JOB_FD`) registers, and if the
-    // outer job waits for it while a measurement drains, both wait until the
-    // measurement's `--drain` gives up.
-    let covered = inside_job(&paths)
-        .map(|id| format!("job {id}"))
-        .or_else(|| inside_perf(&paths).map(|id| format!("measurement {id}")));
     // What a job that is part of another gives for nothing.
     let ignored = [
         size.map(|size| format!("--size {size}")),
@@ -49,7 +42,13 @@ pub fn job(
     .flatten()
     .collect::<Vec<_>>()
     .join(" ");
-    if let Some(outer) = covered {
+    // Already covered (a build script wrapping its own steps, or a job run by
+    // a measurement): registering again would deadlock against a measurement
+    // waiting on the outer entry. Only a process that is part of the job is
+    // covered; one that left it (closed `GATR_JOB_FD`) registers, and if the
+    // outer job waits for it while a measurement drains, both wait until the
+    // measurement's `--drain` gives up.
+    if let Some(outer) = enclosing.part_of {
         if !ignored.is_empty() {
             log!("ignoring {ignored}: this is part of {outer}");
         }
@@ -57,7 +56,7 @@ pub fn job(
     }
     // Started from inside a job this process is no longer part of: it
     // registers, but its parent holds the place (see `Owner::nested_in`).
-    let parent = outer;
+    let parent = enclosing.job;
     let priority = match &parent {
         Some(_) => Priority::default(),
         None => priority.unwrap_or_default(),
@@ -107,17 +106,12 @@ pub fn job(
     Ok(status)
 }
 
-/// Refuse a job that takes `gpu`, started from inside job `outer`, unless that
-/// one is known to hold it already. Run anyway, it would use a card somebody
-/// else may hold; waiting for it, it could wait for a job that waits for `outer`
-/// in the same way.
-fn refuse_uncovered(gpu: &Gpu, outer: &JobView) -> Result<(), Status> {
-    // Not `JobView::gpu`: an entry that cannot be read keeps others from the
-    // cards, but is no leave to use one that another job may hold.
+/// Say why a job that takes `gpu` is refused inside job `outer`, which is not
+/// known to hold it ([`Enclosing::without_gpu`]), and give the status. Run
+/// anyway, it would use a card somebody else may hold; waiting for it, it could
+/// wait for a job that waits for `outer` in the same way.
+fn refuse_uncovered(gpu: &Gpu, outer: &JobView) -> Status {
     let held = outer.owner.as_ref().and_then(|owner| owner.gpu.as_ref());
-    if held.is_some_and(|held| held.covers(gpu)) {
-        return Ok(());
-    }
     // One that holds another card needs both.
     let flag = if held.is_some() { &Gpu::Every } else { gpu }.flag();
     let why = if outer.owner.is_some() {
@@ -130,7 +124,7 @@ fn refuse_uncovered(gpu: &Gpu, outer: &JobView) -> Result<(), Status> {
          start that job with `{flag}` instead",
         outer.id
     );
-    Err(exit::USAGE.into())
+    exit::USAGE.into()
 }
 
 /// Limit the job before its command starts, as [`limit::job_start`] does, and

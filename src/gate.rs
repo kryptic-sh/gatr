@@ -723,14 +723,27 @@ pub fn inside_perf(paths: &Paths) -> Option<String> {
     measurement_live(paths, &id).ok()?.then_some(id)
 }
 
-/// Says once per measurement who a waiter is waiting for.
+/// Says what a waiter is waiting for, again only when it is something else.
 #[derive(Default)]
 pub struct WaitLog {
     last: Option<String>,
+    /// [`hint`](Self::hint) was said.
+    hinted: bool,
+}
+
+/// `; 2 waiting job(s) go before this one`, the end of a waiting job's message.
+fn ahead_said(ahead: usize) -> String {
+    match ahead {
+        0 => "; no waiting job goes before this one".to_owned(),
+        n => format!("; {n} waiting job(s) go before this one"),
+    }
 }
 
 impl WaitLog {
-    pub fn holder(&mut self, holder: &Holder) {
+    /// Waiting for the measurement that is `holder`. `ahead` counts the waiting
+    /// jobs that go before a job, if that is known: asked once for each
+    /// measurement, so that nobody reads the queue on every look beside it.
+    pub fn holder(&mut self, holder: &Holder, ahead: impl FnOnce() -> Option<usize>) {
         let key = holder
             .record
             .as_ref()
@@ -738,18 +751,19 @@ impl WaitLog {
         if self.last.as_ref() == Some(&key) {
             return;
         }
+        let ahead = ahead().map(ahead_said).unwrap_or_default();
         match &holder.record {
             Some(r) => log!(
-                "waiting: perf lock held by {} {}",
+                "waiting: perf lock held by {} {}{ahead}",
                 r.owner.describe(),
                 r.held_until()
             ),
             None if holder.unreadable.is_some() => log!(
-                "waiting: perf lock held, owner unknown (its record cannot be read; jobs go ahead after {})",
+                "waiting: perf lock held, owner unknown (its record cannot be read; jobs go ahead after {}){ahead}",
                 time::iso8601(holder.deadline)
             ),
             None => log!(
-                "waiting: perf lock is being taken (jobs go ahead after {})",
+                "waiting: perf lock is being taken (jobs go ahead after {}){ahead}",
                 time::iso8601(holder.deadline)
             ),
         }
@@ -767,33 +781,56 @@ impl WaitLog {
     }
 
     /// A job waiting to be admitted, while no measurement holds the lock.
+    /// Behind other waiters it says so once, whoever they are by then: a long
+    /// queue moves all the time, and `gatr status` shows how it stands.
     pub fn admission(&mut self, why: &Waiting) {
+        let ahead = why.ahead();
         let key = match why {
-            Waiting::Behind { id, .. } => format!("behind {id}"),
+            Waiting::Behind { .. } => "behind".to_owned(),
             Waiting::Full { running, limit, .. } => format!("full {running} {limit}"),
-            Waiting::CardHeld { id, .. } => format!("held {id}"),
-            Waiting::CardAwaited { id, .. } => format!("awaited {id}"),
+            // It may be next for the card, and says when that changes.
+            Waiting::CardHeld { id, .. } => format!("held {id} {}", ahead == 0),
+            Waiting::CardAwaited { .. } => "awaited".to_owned(),
         };
         if self.last.as_ref() == Some(&key) {
             return;
         }
+        let ahead = ahead_said(ahead);
         match why {
             Waiting::Behind { describe, .. } => {
-                log!("waiting: queued behind job {describe}");
+                log!("waiting: queued behind job {describe}{ahead}");
             }
             Waiting::Full {
                 lane,
                 running,
                 limit,
-            } => log!("waiting: {running} of {limit} {lane} job(s) running"),
+            } => log!("waiting: {running} of {limit} {lane} job(s) running{ahead}"),
             Waiting::CardHeld { gpu, describe, .. } => {
-                log!("waiting: the GPU ({gpu}) is held by job {describe}");
+                log!("waiting: the GPU ({gpu}) is held by job {describe}{ahead}");
             }
             Waiting::CardAwaited { gpu, describe, .. } => {
-                log!("waiting: queued for the GPU ({gpu}) behind job {describe}");
+                log!("waiting: queued for the GPU ({gpu}) behind job {describe}{ahead}");
             }
         }
         self.last = Some(key);
+    }
+
+    /// Say, once, how the job `owner` describes can see the queue, and move in
+    /// it if it has a `ticket` and a priority of its own.
+    pub fn hint(&mut self, owner: &Owner, ticket: Option<&Ticket>) {
+        if self.hinted {
+            return;
+        }
+        if ticket.is_some() && owner.job_size().is_some() {
+            log!(
+                "`gatr status` shows the queue; `gatr priority {} LEVEL` \
+                 (high, normal or low) changes this job's priority",
+                owner.id
+            );
+        } else {
+            log!("`gatr status` shows the queue");
+        }
+        self.hinted = true;
     }
 
     /// A measurement letting the queued `jobs` go first.
@@ -877,6 +914,7 @@ fn wait_for_admission(
                         gate.unlock().map_err(fail)?;
                         said_once.log(said);
                         waiting.admission(&why);
+                        waiting.hint(owner, ticket.as_ref());
                         sleep();
                         continue;
                     }
@@ -902,6 +940,7 @@ fn wait_for_admission(
                 Admission::Admitted(admitted) => admitted,
                 Admission::Waiting(why) => {
                     waiting.admission(&why);
+                    waiting.hint(owner, ticket.as_ref());
                     sleep();
                     continue;
                 }
@@ -933,7 +972,13 @@ fn wait_for_admission(
             sleep();
             continue;
         }
-        waiting.holder(&held);
+        waiting.holder(&held, || {
+            // A queue that cannot be read is reported once the job can start.
+            let read = with_budget_mutex(paths, || Turns::read(paths, watched, false));
+            let (turns, _) = read.ok()?;
+            Some(turns.jobs_ahead(owner, turns.myself(owner, queued)))
+        });
+        waiting.hint(owner, ticket.as_ref());
         sleep();
     }
 }
@@ -986,9 +1031,14 @@ pub struct Measurement {
     pub id: String,
 }
 
+/// Whether `mode` refuses measurements and GPU jobs.
+pub fn refused_in(mode: Mode) -> bool {
+    mode == Mode::LowCompute
+}
+
 /// [`exit::LOW_COMPUTE`] with `why` said, if low compute mode is on.
 fn low_compute(paths: &Paths, why: &str) -> Result<(), Refusal> {
-    if read_mode(paths) == Mode::LowCompute {
+    if refused_in(read_mode(paths)) {
         log!("{why}");
         return Err(exit::LOW_COMPUTE.into());
     }
@@ -1092,7 +1142,7 @@ impl Measurement {
                                 .map_err(|e| fail("cannot unlock the gate", e))?;
                             said_once.log([REGISTERING.to_owned()]);
                         } else {
-                            waiting.holder(&holder(paths));
+                            waiting.holder(&holder(paths), || None);
                         }
                     }
                     Err(TryLockError::Error(err)) => {

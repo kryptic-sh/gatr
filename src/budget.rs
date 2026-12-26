@@ -235,21 +235,29 @@ fn share_weight(owner: Option<&Owner>) -> usize {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Waiting {
     /// Behind a job of its lane that goes before it and still waits: its
-    /// ticket's id and description.
-    Behind { id: String, describe: String },
+    /// ticket's id and description. `ahead` waiting jobs, that one included,
+    /// go before it ([`Turns::jobs_ahead`]).
+    Behind {
+        id: String,
+        describe: String,
+        ahead: usize,
+    },
     /// For a graphics card, `gpu`, that running job `id` holds.
     CardHeld {
         gpu: Gpu,
         id: String,
         describe: String,
+        ahead: usize,
     },
     /// Behind waiting job `id`, which goes before it for a graphics card, `gpu`.
     CardAwaited {
         gpu: Gpu,
         id: String,
         describe: String,
+        ahead: usize,
     },
-    /// For a place in its lane: `running` jobs hold those `limit` allows.
+    /// For a place in its lane, the next of which is its own: `running` jobs
+    /// hold those `limit` allows.
     Full {
         lane: Lane,
         running: u64,
@@ -258,26 +266,40 @@ pub enum Waiting {
 }
 
 impl Waiting {
-    /// What the job `owner` describes says of `obstacle`.
-    fn behind(obstacle: Obstacle<'_>, owner: &Owner) -> Self {
+    /// What the job `owner` describes says of `obstacle`, with `ahead` jobs
+    /// going before it.
+    fn behind(obstacle: Obstacle<'_>, owner: &Owner, ahead: usize) -> Self {
         let id = obstacle.id().to_owned();
         // Only a job that wants a card meets one that is taken.
         let gpu = || owner.gpu.clone().unwrap_or(Gpu::Every);
         match obstacle {
-            Obstacle::Lane(ahead) => Self::Behind {
+            Obstacle::Lane(last) => Self::Behind {
                 id,
-                describe: ahead.describe(),
+                describe: last.describe(),
+                ahead,
             },
             Obstacle::CardHeld(holder) => Self::CardHeld {
                 gpu: gpu(),
                 id,
                 describe: holder.describe(),
+                ahead,
             },
-            Obstacle::CardAwaited(ahead) => Self::CardAwaited {
+            Obstacle::CardAwaited(last) => Self::CardAwaited {
                 gpu: gpu(),
                 id,
-                describe: ahead.describe(),
+                describe: last.describe(),
+                ahead,
             },
+        }
+    }
+
+    /// How many waiting jobs go before it.
+    pub fn ahead(&self) -> usize {
+        match self {
+            Self::Behind { ahead, .. }
+            | Self::CardHeld { ahead, .. }
+            | Self::CardAwaited { ahead, .. } => *ahead,
+            Self::Full { .. } => 0,
         }
     }
 }
@@ -313,10 +335,44 @@ pub enum Admission {
 }
 
 /// What a job has to wait for, or that it may start.
-enum Look {
+pub enum Look {
     /// It may start, in its place if it has one.
     Start(Option<Place>),
     Wait(Waiting),
+}
+
+/// Look whether `owner`'s job, `me` in the queue, may start as the `turns` are,
+/// where `limit` says the limit in force on its lane. An admission decides by
+/// it, and `status` says by it what would start.
+pub fn look(owner: &Owner, me: Waiter<'_>, turns: &Turns, limit: impl FnOnce(Lane) -> u32) -> Look {
+    if let Some(obstacle) = turns.obstacle(owner, me) {
+        let ahead = turns.jobs_ahead(owner, me);
+        return Look::Wait(Waiting::behind(obstacle, owner, ahead));
+    }
+    let Some(lane) = owner.lane() else {
+        return Look::Start(None);
+    };
+    let limit = limit(lane);
+    let running = running(&turns.jobs, lane, limit);
+    if running >= u64::from(limit) {
+        return Look::Wait(Waiting::Full {
+            lane,
+            running,
+            limit,
+        });
+    }
+    let others: usize = turns
+        .jobs
+        .iter()
+        .filter(|j| j.state != JobState::Ended)
+        .map(|j| share_weight(j.owner.as_ref()))
+        .sum();
+    Look::Start(Some(Place {
+        lane,
+        running: running + 1,
+        limit,
+        total_weight: others + weight(lane),
+    }))
 }
 
 /// What [`admit`] made under the mutex that may only be dropped, or said,
@@ -345,47 +401,13 @@ impl Deferred {
             })
     }
 
-    /// Look whether `owner`'s job, `me` in the queue, may start as the `turns`
-    /// are, on `machine`, keeping what the look says.
-    fn look(
-        &mut self,
-        paths: &Paths,
-        owner: &Owner,
-        me: Waiter<'_>,
-        turns: &Turns,
-        machine: Machine,
-    ) -> Look {
-        if let Some(obstacle) = turns.obstacle(owner, me) {
-            return Look::Wait(Waiting::behind(obstacle, owner));
-        }
-        let Some(lane) = owner.lane() else {
-            return Look::Start(None);
-        };
+    /// The limit in force on `lane` of `machine`, keeping what reading it says.
+    fn limit(&mut self, paths: &Paths, lane: Lane, machine: Machine) -> u32 {
         let (set, warning) = read_limit_quietly(paths, lane);
         self.said.extend(warning);
         let (mode, warning) = read_mode_quietly(paths);
         self.said.extend(warning);
-        let limit = machine.limit(lane, set, mode);
-        let running = running(&turns.jobs, lane, limit);
-        if running >= u64::from(limit) {
-            return Look::Wait(Waiting::Full {
-                lane,
-                running,
-                limit,
-            });
-        }
-        let others: usize = turns
-            .jobs
-            .iter()
-            .filter(|j| j.state != JobState::Ended)
-            .map(|j| share_weight(j.owner.as_ref()))
-            .sum();
-        Look::Start(Some(Place {
-            lane,
-            running: running + 1,
-            limit,
-            total_weight: others + weight(lane),
-        }))
+        machine.limit(lane, set, mode)
     }
 }
 
@@ -424,7 +446,9 @@ pub fn admit(
         let (turns, looks) = Turns::read(paths, watched, false)?;
         deferred.said.extend(looks);
         let me = turns.myself(owner, ticket.as_ref().map(Ticket::arrived).or(*queued));
-        let waiting = match deferred.look(paths, owner, me, &turns, machine) {
+        let waiting = match look(owner, me, &turns, |lane| {
+            deferred.limit(paths, lane, machine)
+        }) {
             Look::Start(place) => {
                 let job = deferred.register(paths, &turns.with_own_priority(owner))?;
                 deferred.said.extend(turns.serve(paths, owner));
