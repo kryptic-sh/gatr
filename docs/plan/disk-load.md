@@ -1,0 +1,98 @@
+# Watch the disk
+
+2026-12-27. The owner made this high priority: it goes before the refactor and
+the other planned features, in v0.4.0.
+
+## Why
+
+`gatr` limits jobs by number and CPU, but builds also share a disk. On
+2026-12-26 five debug builds linked at once under v0.3.0, inside its limits: the
+SSD was 100% busy at about 30 MB/s, every job crawled, and more were let in.
+
+## What was found
+
+Research of 2026-12-27, with two one-minute samples of a saturated NVMe disk:
+
+- **Pressure (`/proc/pressure/io`) is a poor alarm.** One blocked task on an
+  idle machine can dominate it (a stray `find /` kept it near 60%), and it swung
+  from 11% to 85% while the throughput stayed flat. Low pressure does show that
+  the disk is free.
+- **Utilisation is no better:** it counts any request in flight, so it stands at
+  100% on a parallel disk with room to spare.
+- **Latency and queue depth** say most: the mean time of a request, and how many
+  are in flight on average, from two looks at the disk's counters.
+- **I/O priority is no way out:** an NVMe disk usually has the scheduler `none`,
+  which ignores it, and `io.max` needs a controller that systemd did not
+  delegate to the user on the Arch machine checked (2026-12-24).
+- **A disk stays busy after its jobs:** 7.4 GB waited to be written at 35 MB/s.
+
+| System  | Source                                    | Open                                                             |
+| ------- | ----------------------------------------- | ---------------------------------------------------------------- |
+| Linux   | `/proc/diskstats`, by the path's device   | btrfs and stacked devices; none on tmpfs or a network filesystem |
+| Windows | `IOCTL_DISK_PERFORMANCE`                  | whether a standard user may; units; the counters can be off      |
+| macOS   | IOKit, `IOBlockStorageDriver` total times | whether Apple Silicon's own SSD fills them in; needs `extern`s   |
+
+No new dependency: Windows needs two more features of `windows-sys`, and macOS a
+few declarations of our own in `src/sys/macos.rs`.
+
+## Rules
+
+- **Never hold on a guess.** Without a reading, `gatr` says "not measured" and
+  holds nobody.
+- **The disk is that of the job:** of its working directory, and of
+  `CARGO_TARGET_DIR` and `TMPDIR` where they are set, each by its nearest
+  existing parent.
+- **Who is held:** a medium or large job that would start now, while another
+  medium or large job runs. Small jobs, nested jobs and work inside a
+  measurement never are. With no medium or large job running, the next one
+  always starts.
+- **When:** the disk is busy while the latency and the depth are both over their
+  thresholds, for a whole window. It is free again below lower ones, or at once
+  when the pressure is low. The first values, from one saturated disk only: 5 ms
+  and 2 requests over 10 s on an SSD, 75 ms on a spinning disk; free below 2.5
+  ms or 1 request for 5 s. Slice 2 sets them from slice 1's readings.
+- **For how long:** a hold ends after 5 minutes at the latest, whatever the disk
+  does, so that a load from outside `gatr` blocks nobody, and a measurement
+  queued behind a held job is delayed by no more. After a job was let in on a
+  busy disk, the next waits a while, so that its load shows first.
+- **The order stands:** a held job keeps its place, and later ones do not pass
+  it in its lane.
+- **A switch:** `gatr limit disk off` and `on`, beside the other limits.
+- **No daemon:** a waiter keeps its own readings between looks. A new job needs
+  two looks a second apart only if the pressure is not low and another medium or
+  large job runs. No reading is taken while `budget.lock` is held.
+
+## Slices
+
+1. **Read and show, Linux.** `src/disk.rs` with the reading, its device and its
+   verdict; the per-OS part in `src/sys/`. `gatr status` and `--json` show the
+   latency, the depth and the free space of the disk it is asked on. The others
+   say "not measured".
+2. **Hold, Linux.** The wait at admission, its reason in the log, `status` and
+   `--json`, the switch, and the thresholds.
+3. **Free space, every system.** A medium or large job that starts below a
+   minimum warns, and `status` says so. It holds nobody: space may never come
+   back by itself.
+4. **Measurements** note the disk's load at their start and end, and `gatr perf`
+   says so if it was busy.
+5. **Windows**, then **macOS**, each checked on a real machine before it may
+   hold a job.
+
+## Tests
+
+- The verdict is a pure function of readings and time: both thresholds, the
+  window, the release, the end of a hold, a counter that wraps or goes back, a
+  disk that vanishes.
+- The binary reads its figures from a test variable (`GATR_TEST_…`), so that a
+  case can make the disk busy and free: a large job is held and then starts, a
+  small one is not, the only job is not, a hold ends by time, a measurement
+  behind a held job goes on.
+- Unknown sources: every one of them ends in "not measured" and no hold.
+- A real run on this kind of incident: parallel links with and without the hold,
+  under `gatr perf`, comparing the time to finish them all.
+
+## Weakest point
+
+That a fixed latency separates "saturated" from "busy but fine". On a slow disk
+the hold could let builds run nearly one at a time. So the readings come first,
+the real run decides, and if it shows no gain the hold stays off by default.

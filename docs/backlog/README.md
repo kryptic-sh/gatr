@@ -6,7 +6,6 @@ deletes its file and its line.
 
 ## Waiting on the owner
 
-- [Hold jobs back while the disk is busy](desktop-session-room.md)
 - [The lock does not reach every process on a machine](lock-reach.md)
 - [Settle where the publish secrets live](publish-secrets-home.md)
 - [Answer the refactor plan's questions](refactor-plan-decisions.md)
