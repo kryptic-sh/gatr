@@ -11,7 +11,8 @@ pub const LOST: u8 = 3;
 /// measured nothing.
 pub const DRAIN: u8 = 4;
 
-/// `perf` or `perf-acquire` refused or gave up because low compute mode is on.
+/// `perf`, `perf-acquire` or `job --gpu` refused or gave up because low compute
+/// mode is on.
 pub const LOW_COMPUTE: u8 = 5;
 
 /// `perf-extend` refused to move the expiry later while jobs are queued

@@ -49,6 +49,16 @@ fn first_job(priority: Priority, arrived_nanos: u64, id: &str) -> WaitingJob<'_>
     job(waiter(priority, arrived_nanos, id), 0, None)
 }
 
+/// A kind of job, as far as [`LastServed`] knows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Kind {
+    size: String,
+}
+
+fn kind(size: &str) -> Kind {
+    Kind { size: size.into() }
+}
+
 fn session(name: &str) -> FairnessKey {
     FairnessKey::new(name, "o/r")
 }
@@ -386,16 +396,16 @@ fn raising_a_waiter_never_puts_another_before_it() {
 }
 
 #[test]
-fn the_last_service_is_kept_for_each_size_and_session() {
+fn the_last_service_is_kept_for_each_kind_of_job_and_session() {
     let mut served = LastServed::default();
-    served.record("medium", session("a"), 1);
-    served.record("large", session("a"), 2);
-    served.record("medium", session("b"), 3);
-    served.record("medium", session("a"), 4);
-    assert_eq!(served.time(&"medium", &session("a"), 9), Some(4));
-    assert_eq!(served.time(&"large", &session("a"), 9), Some(2));
-    assert_eq!(served.time(&"medium", &session("b"), 9), Some(3));
-    assert_eq!(served.time(&"large", &session("b"), 9), None);
+    served.record(kind("medium"), session("a"), 1);
+    served.record(kind("large"), session("a"), 2);
+    served.record(kind("medium"), session("b"), 3);
+    served.record(kind("medium"), session("a"), 4);
+    assert_eq!(served.time(&kind("medium"), &session("a"), 9), Some(4));
+    assert_eq!(served.time(&kind("large"), &session("a"), 9), Some(2));
+    assert_eq!(served.time(&kind("medium"), &session("b"), 9), Some(3));
+    assert_eq!(served.time(&kind("large"), &session("b"), 9), None);
     // One line for each, however often it is served.
     assert_eq!(served.0.len(), 3);
 }
@@ -403,12 +413,12 @@ fn the_last_service_is_kept_for_each_size_and_session() {
 #[test]
 fn the_last_service_reads_back_from_its_json() {
     let mut served = LastServed::default();
-    served.record("medium".to_owned(), FairnessKey::new("same", "o/r"), 1);
-    served.record("medium".to_owned(), FairnessKey::new("-", "same"), 2);
+    served.record(kind("medium"), FairnessKey::new("same", "o/r"), 1);
+    served.record(kind("medium"), FairnessKey::new("-", "same"), 2);
     let json = r#"[{"size":"medium","session":"same","served_nanos":1},{"size":"medium","repository":"same","served_nanos":2}]"#;
     assert_eq!(serde_json::to_string(&served).unwrap(), json);
     assert_eq!(
-        serde_json::from_str::<LastServed<String>>(json).unwrap(),
+        serde_json::from_str::<LastServed<Kind>>(json).unwrap(),
         served
     );
 }
@@ -416,28 +426,34 @@ fn the_last_service_reads_back_from_its_json() {
 #[test]
 fn a_service_is_forgotten_and_dropped_once_it_is_too_old() {
     let mut served = LastServed::default();
-    served.record("medium", session("a"), MINUTE);
+    served.record(kind("medium"), session("a"), MINUTE);
     let end = MINUTE + kept();
-    assert_eq!(served.time(&"medium", &session("a"), end - 1), Some(MINUTE));
-    assert_eq!(served.time(&"medium", &session("a"), end), None);
-    served.record("medium", session("b"), end - 1);
+    assert_eq!(
+        served.time(&kind("medium"), &session("a"), end - 1),
+        Some(MINUTE)
+    );
+    assert_eq!(served.time(&kind("medium"), &session("a"), end), None);
+    served.record(kind("medium"), session("b"), end - 1);
     assert_eq!(served.0.len(), 2);
-    served.record("medium", session("b"), end);
+    served.record(kind("medium"), session("b"), end);
     assert_eq!(served.0.len(), 1);
 }
 
 #[test]
 fn a_recorded_time_ahead_of_the_clock_is_set_back_by_the_next_record() {
     let mut served = LastServed::default();
-    served.record("medium", session("a"), 9 * age());
-    assert_eq!(served.time(&"medium", &session("a"), age()), Some(age()));
+    served.record(kind("medium"), session("a"), 9 * age());
     assert_eq!(
-        served.time(&"medium", &session("a"), 2 * age()),
+        served.time(&kind("medium"), &session("a"), age()),
+        Some(age())
+    );
+    assert_eq!(
+        served.time(&kind("medium"), &session("a"), 2 * age()),
         Some(2 * age())
     );
-    served.record("medium", session("b"), 2 * age());
+    served.record(kind("medium"), session("b"), 2 * age());
     assert_eq!(
-        served.time(&"medium", &session("a"), 3 * age()),
+        served.time(&kind("medium"), &session("a"), 3 * age()),
         Some(2 * age())
     );
 }
@@ -546,7 +562,7 @@ fn simulate(slots: usize, jobs: &[LaneJob], measurements: &[LaneJob], id: &str) 
                         .iter()
                         .filter(|(_, r)| r.session == j.session)
                         .count(),
-                    served_nanos: last_served.time(&"size", &session(&j.session), now),
+                    served_nanos: last_served.time(&kind("size"), &session(&j.session), now),
                     session_arrived_nanos: first_arrivals[j.session.as_str()] * MINUTE,
                 })
                 .collect();
@@ -577,7 +593,7 @@ fn simulate(slots: usize, jobs: &[LaneJob], measurements: &[LaneJob], id: &str) 
             if started.id == id {
                 return Some(minute);
             }
-            last_served.record("size", session(&started.session), now);
+            last_served.record(kind("size"), session(&started.session), now);
             running.push((minute + started.runs, started));
         }
     }

@@ -7,6 +7,7 @@ use super::{Status, setup};
 use crate::budget::{Admitted, Place};
 use crate::exit;
 use crate::gate::{self, Job, JobView, inside_job, inside_perf, named_job_running};
+use crate::gpu::Gpu;
 use crate::identity;
 use crate::limit;
 use crate::log::log;
@@ -21,9 +22,15 @@ pub fn job(
     what: Option<String>,
     size: Option<Size>,
     priority: Option<Priority>,
+    gpu: Option<Gpu>,
     command: &[OsString],
 ) -> Result<Status, Status> {
     let paths = setup()?;
+    let outer = named_job_running(&paths);
+    // Not asked of a measurement: it runs alone, so it has every card.
+    if let (Some(gpu), Some(outer)) = (&gpu, &outer) {
+        refuse_uncovered(gpu, outer)?;
+    }
     // Already covered (a build script wrapping its own steps, or a job run by
     // a measurement): registering again would deadlock against a measurement
     // waiting on the outer entry. Only a process that is part of the job is
@@ -50,7 +57,7 @@ pub fn job(
     }
     // Started from inside a job this process is no longer part of: it
     // registers, but its parent holds the place (see `Owner::nested_in`).
-    let parent = named_job_running(&paths);
+    let parent = outer;
     let priority = match &parent {
         Some(_) => Priority::default(),
         None => priority.unwrap_or_default(),
@@ -84,13 +91,11 @@ pub fn job(
         job_cpus,
         size,
         priority: Some(priority),
+        gpu,
         nested_in: parent.map(|p| p.id),
         ..identity::owner(id.clone(), host, what, command)
     };
-    let Admitted { job: entry, place } = gate::enter_job(&paths, &owner).map_err(|err| {
-        log!("cannot register the job: {err}");
-        Status::from(exit::USAGE)
-    })?;
+    let Admitted { job: entry, place } = gate::enter_job(&paths, &owner)?;
     // The command keeps the entry alive too, so that it outlives this
     // process if it is killed, for as long as the command runs.
     let status = run::run(command, |cmd| {
@@ -100,6 +105,32 @@ pub fn job(
     });
     drop(entry);
     Ok(status)
+}
+
+/// Refuse a job that takes `gpu`, started from inside job `outer`, unless that
+/// one is known to hold it already. Run anyway, it would use a card somebody
+/// else may hold; waiting for it, it could wait for a job that waits for `outer`
+/// in the same way.
+fn refuse_uncovered(gpu: &Gpu, outer: &JobView) -> Result<(), Status> {
+    // Not `JobView::gpu`: an entry that cannot be read keeps others from the
+    // cards, but is no leave to use one that another job may hold.
+    let held = outer.owner.as_ref().and_then(|owner| owner.gpu.as_ref());
+    if held.is_some_and(|held| held.covers(gpu)) {
+        return Ok(());
+    }
+    // One that holds another card needs both.
+    let flag = if held.is_some() { &Gpu::Every } else { gpu }.flag();
+    let why = if outer.owner.is_some() {
+        "does not hold"
+    } else {
+        "has an unreadable entry, so may not hold"
+    };
+    log!(
+        "this runs inside job {}, which {why} the GPU ({gpu}): \
+         start that job with `{flag}` instead",
+        outer.id
+    );
+    Err(exit::USAGE.into())
 }
 
 /// Limit the job before its command starts, as [`limit::job_start`] does, and

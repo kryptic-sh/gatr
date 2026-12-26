@@ -3,10 +3,10 @@
 use super::*;
 
 /// The size a [`crowd`] helper runs as.
-const SIZE: &str = "GATR_TEST_SIZE";
+pub const SIZE: &str = "GATR_TEST_SIZE";
 
 /// The limit of a [`crowd`] helper's lane.
-const LIMIT: &str = "GATR_TEST_LIMIT";
+pub const LIMIT: &str = "GATR_TEST_LIMIT";
 
 /// How long a [`crowd`] helper runs at least, watching who runs beside it: long
 /// against [`POLL`], so that jobs admitted together are seen together.
@@ -44,7 +44,7 @@ pub fn crowd(m: &Path, name: &str) {
 }
 
 /// Let gate `name`, `gatr` process `idx`, end, which must succeed.
-fn finish(e: &Env, idx: usize, name: &str) {
+pub fn finish(e: &Env, idx: usize, name: &str) {
     e.release(name);
     assert_eq!(e.wait(idx), 0, "{}", e.log(name));
 }
@@ -55,7 +55,15 @@ pub fn as_0_2_0_wrote_it(path: &Path, slots: u32) {
     let mut record: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     let fields = record.as_object_mut().unwrap();
     // The first is in every record since.
-    let removed = ["priority", "size", "nested_in", "job_cpus"].map(|key| fields.remove(key));
+    let removed = [
+        "priority",
+        "size",
+        "nested_in",
+        "job_cpus",
+        "admitted",
+        "gpu",
+    ]
+    .map(|key| fields.remove(key));
     assert!(removed[0].is_some(), "already as 0.2.0 wrote it");
     fields.insert("slots".to_owned(), slots.into());
     let tmp = path.with_extension("rewritten");

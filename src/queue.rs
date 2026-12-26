@@ -147,7 +147,8 @@ impl Watcher {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WaiterKind {
-    /// `gatr job`, waiting for a measurement or for a place in its lane.
+    /// `gatr job`, waiting for a measurement, for a place in its lane or for a
+    /// graphics card.
     Job,
     /// `gatr perf` or `perf-acquire`, waiting to take `gate`.
     Measurement,
@@ -632,6 +633,7 @@ mod tests {
             command: vec!["true".into()],
             pid: 1,
             started: 0,
+            admitted: None,
             job_object: None,
             cpus: None,
             job_cpus: None,
@@ -639,6 +641,7 @@ mod tests {
             priority: Some(Priority::default()),
             priority_set_by: None,
             nested_in: None,
+            gpu: None,
             slots: None,
         }
     }

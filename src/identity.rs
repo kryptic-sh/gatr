@@ -228,6 +228,7 @@ pub fn owner(id: String, host: String, what: Option<String>, command: &[OsString
             .collect(),
         pid: std::process::id(),
         started: time::now(),
+        admitted: None,
         job_object: None,
         cpus: None,
         job_cpus: None,
@@ -235,6 +236,7 @@ pub fn owner(id: String, host: String, what: Option<String>, command: &[OsString
         priority: Some(Priority::default()),
         priority_set_by: None,
         nested_in: None,
+        gpu: None,
         slots: None,
     }
 }

@@ -3,7 +3,8 @@
 Why the locks, the dependencies and CI are the way they are, what no test
 reaches, and what was declined. The lock protocol itself is the module doc of
 `src/gate.rs`, the lanes' and their limits' that of `src/budget.rs`, the queue's
-that of `src/queue.rs` and the order of the waiters' that of `src/rank.rs`.
+that of `src/queue.rs`, the order of the waiters' that of `src/rank.rs`, and who
+waits for a graphics card that of `src/turns.rs`.
 
 ## Replacing agent-lock
 
@@ -74,6 +75,41 @@ and `serde_json` for the records; `rustix` on Unix; `windows-sys` on Windows;
   appears, and whoever can take its lock may remove it. This also lets jobs that
   go past a lapsed measurement register safely without `gate`. Renaming an open
   file on Windows needs `FILE_SHARE_DELETE`, which std passes by default.
+
+## Graphics cards
+
+- **No lock file of its own.** A lock taken apart from the lane's place would
+  let a job hold one while it waits for the other. The card is in the job's
+  entry, so one step under `budget.lock` gives both or neither, and the entry's
+  own lock frees the card, however the job ends.
+- **Who holds a card back while it waits** is every waiting GPU job but one that
+  is behind another in its lane. "Behind another" leaves out those whose card is
+  taken, as the next place of the lane goes past them: were the job after them
+  to hold nothing while the lane is full, jobs that go after it could take the
+  place and the card in turns for good
+  (`two_streams_cannot_keep_a_job_from_its_place_and_its_card`). The price is a
+  card that stands idle while the next job of a full lane waits for its place.
+- **A GPU job inside a job without the card is refused.** Run anyway, it would
+  share a card; waiting, two such jobs could wait for each other's outer job.
+  Only the job it is directly part of is asked, not the parents of that one: a
+  job that has left its parent can outlive it, and the card with it. For the
+  same reason a nested GPU job records its card too.
+- **A session's jobs are counted by size and card,** not by size alone: its
+  other jobs of the size go past the one that waits for a card, and each would
+  cost it its turn, for good if they keep coming
+  (`a_session_does_not_lose_its_turn_for_a_card_by_its_other_jobs`). In return a
+  session gets a turn for each card it names, and for its jobs without one.
+- **A card's name is short plain ASCII, kept in lower case.** With any text
+  allowed, names that look alike would not keep each other out: a trailing
+  space, a control character, a composed accent. `a,b` is refused too, rather
+  than read as a third card.
+- **A lapsed measurement keeps no GPU job out,** as it keeps out no other job,
+  and `--gpu` inside it still counts as covered. So GPU work of both can run at
+  once; the measurement is `LOST` anyway.
+- **Low compute mode is looked at again once the entry is in place,** and the
+  switch looks at the entries after it wrote the mode, so no GPU job starts
+  unnoticed. Declined: writing the mode under `budget.lock`, as one stopped
+  admission would then keep the user from switching.
 
 ## CPUs and priority
 

@@ -21,7 +21,7 @@
 //! - `budget`: the job budget of gatr 0.2.0 and older, ignored; `clean`
 //!   removes it.
 //! - `last-served.json`: when each session was last served a job of each size
-//!   (`rank.rs`), written under `budget.lock` too.
+//!   and graphics card (`rank.rs`), written under `budget.lock` too.
 //! - `.NAME.tmp`: a record being written, renamed over `NAME` when complete.
 
 use std::borrow::Cow;
@@ -37,6 +37,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::gpu::Gpu;
 use crate::rank::{FairnessKey, Priority};
 use crate::size::{Lane, Size};
 use crate::time;
@@ -408,6 +409,11 @@ pub struct Owner {
     pub pid: u32,
     /// Unix seconds.
     pub started: u64,
+    /// Unix seconds when a job was registered to run, which is later than
+    /// [`started`](Self::started) if it had to wait. Only in a job's entry, and
+    /// not in one of gatr 0.2.0 or older.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admitted: Option<u64>,
     /// A job's job object (Windows), when it runs in one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_object: Option<String>,
@@ -444,6 +450,10 @@ pub struct Owner {
     /// long as that job runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nested_in: Option<String>,
+    /// The graphics cards a job takes (`gatr job --gpu`). `None` for none, and
+    /// for a job recorded by gatr 0.2.0 or older.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<Gpu>,
     /// The job slots gatr 0.2.0 recorded in place of a size, read and never
     /// written: 0 for a nested job, which it marked in no other way.
     #[serde(default, skip_serializing)]
@@ -631,6 +641,7 @@ mod tests {
                 command: vec!["true".into()],
                 pid: 1,
                 started: 0,
+                admitted: None,
                 job_object: None,
                 cpus: None,
                 job_cpus: None,
@@ -638,6 +649,7 @@ mod tests {
                 priority: Some(Priority::default()),
                 priority_set_by: None,
                 nested_in: None,
+                gpu: None,
                 slots: None,
             },
             kind: PerfKind::Perf,

@@ -8,7 +8,8 @@
 //! or damaged file reads as nobody served, and the next admission replaces it.
 //! A write that fails leaves the last one, and is logged by every job it
 //! happens to: the job starts all the same, but these services are what bounds
-//! the wait of a measurement, so somebody has to see to it.
+//! the wait of a measurement, so somebody has to see to it. Services, and the
+//! running and waiting jobs of a session, are counted for each [`Kind`] of job.
 //!
 //! A ticket holds others back, and counts for its session, only while it
 //! counts itself ([`TicketView::counts`]). A nested job has no size: it takes
@@ -19,15 +20,62 @@
 //! priorities. So it holds back no other of its kind here: ranked among them,
 //! it could wait for one that waits for it, itself or through a third. It is
 //! still let go first by a measurement, as a job waits for no queued one.
+//!
+//! **Graphics cards** (`gatr job --gpu`, `gpu.rs`) are held by the entries of
+//! the running jobs that took them, and the jobs that wait for one go by the
+//! same order, across the lanes and the small jobs, which have none. A job
+//! starts with its place in its lane and its cards, or with neither
+//! ([`Turns::obstacle`]):
+//!
+//! - One whose card is taken holds up nobody in its lane: a later job of the
+//!   lane goes past it.
+//! - One that is behind another in its lane holds up no card. Every other one
+//!   does, also while its lane is full: a job that goes after it and wants that
+//!   card waits. Without this, two streams of jobs could take the lane and the
+//!   card in turns, and it would never find both free. So it holds its card back
+//!   too when only jobs whose card is taken go before it in the lane, as the
+//!   next place there is its own.
+//!
+//! Every job thus waits only for running jobs and for waiters that go before
+//! it, so the first of them all waits for no other waiter, and no two can wait
+//! for each other.
+//!
+//! A nested GPU job starts at once while its parent runs, which holds its cards
+//! (`gatr job` refuses it otherwise). If the parent ended while it waited for a
+//! measurement, it waits for its cards like another job, before all of them.
 
 use std::io;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use crate::gate::{JobState, JobView, scan_jobs_quietly};
+use crate::gpu::Gpu;
 use crate::queue::{TicketView, WaiterKind, Watched, now_nanos, queued_jobs, scan_queue_quietly};
 use crate::rank::{LastServed, Waiter, WaitingJob};
-use crate::size::Size;
+use crate::size::{Lane, Size};
 use crate::state::{Owner, Paths, read_json, write_json};
+
+/// What the jobs of a session have to share to be counted together (see
+/// `rank.rs`): their size, and the graphics cards they take. By the size alone,
+/// the jobs that go past one whose card is taken would each cost it its turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kind {
+    size: Size,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gpu: Option<Gpu>,
+}
+
+impl Kind {
+    /// The kind of the job `owner` describes; `None` for a nested one, which
+    /// takes no turn.
+    pub fn of(owner: &Owner) -> Option<Self> {
+        Some(Self {
+            size: owner.job_size()?,
+            gpu: owner.gpu.clone(),
+        })
+    }
+}
 
 /// The waiters, and what their order follows from.
 pub struct Turns {
@@ -35,10 +83,80 @@ pub struct Turns {
     pub queue: Vec<TicketView>,
     /// Every entry under `jobs/`.
     pub jobs: Vec<JobView>,
-    served: LastServed<Size>,
+    served: LastServed<Kind>,
     /// What the reader watched, which decides who has stalled.
     watched: Option<Watched>,
     now_nanos: u64,
+}
+
+/// What keeps a waiting job from starting, besides a measurement and a full
+/// lane.
+#[derive(Debug, Clone, Copy)]
+pub enum Obstacle<'a> {
+    /// A job of its lane goes before it and still waits: the last of them.
+    Lane(&'a TicketView),
+    /// A running job holds a card it wants.
+    CardHeld(&'a JobView),
+    /// A waiting job goes before it for a card it wants: the last of them.
+    CardAwaited(&'a TicketView),
+}
+
+impl<'a> Obstacle<'a> {
+    /// The id of the job in the way.
+    pub fn id(&self) -> &'a str {
+        match self {
+            Self::Lane(t) | Self::CardAwaited(t) => &t.id,
+            Self::CardHeld(j) => &j.id,
+        }
+    }
+}
+
+/// What the waiting jobs before some place in the order hold back, taken in
+/// one by one from the first.
+struct HeldBack<'a> {
+    turns: &'a Turns,
+    /// Each lane with the last job that keeps it to itself.
+    lanes: Vec<(Lane, &'a TicketView)>,
+    cards: Vec<(&'a Gpu, &'a TicketView)>,
+}
+
+impl<'a> HeldBack<'a> {
+    /// What keeps the next job, which `owner` describes, from its lane.
+    fn lane_obstacle(&self, owner: &Owner) -> Option<Obstacle<'a>> {
+        let lane = owner.lane()?;
+        let (_, t) = self.lanes.iter().rfind(|(held, _)| *held == lane)?;
+        Some(Obstacle::Lane(t))
+    }
+
+    /// What keeps the next job, which `owner` describes, from its cards.
+    fn card_obstacle(&self, owner: &Owner) -> Option<Obstacle<'a>> {
+        let gpu = owner.gpu.as_ref()?;
+        let awaited = || {
+            let mut cards = self.cards.iter();
+            cards.rfind(|(held, _)| held.conflicts_with(gpu))
+        };
+        self.turns
+            .holding(gpu)
+            .next()
+            .map(Obstacle::CardHeld)
+            .or_else(|| awaited().map(|(_, t)| Obstacle::CardAwaited(t)))
+    }
+
+    /// Take in the next job, that of ticket `t`, which `owner` describes.
+    fn add(&mut self, t: &'a TicketView, owner: &'a Owner) {
+        let card_taken = self.card_obstacle(owner).is_some();
+        let behind_in_lane = self.lane_obstacle(owner).is_some();
+        if let Some(lane) = owner.lane()
+            && !card_taken
+        {
+            self.lanes.push((lane, t));
+        }
+        if let Some(gpu) = &owner.gpu
+            && !behind_in_lane
+        {
+            self.cards.push((gpu, t));
+        }
+    }
 }
 
 impl Turns {
@@ -126,9 +244,10 @@ impl Turns {
     /// `waiter`, a waiting job that `owner` describes, with what is known of
     /// its session. `None` for a nested job, which takes no turn.
     fn job<'a>(&self, owner: &Owner, waiter: Waiter<'a>) -> Option<WaitingJob<'a>> {
-        let size = owner.job_size()?;
+        let kind = Kind::of(owner)?;
         let key = owner.fairness_key();
-        let alike = |other: &Owner| other.job_size() == Some(size) && other.fairness_key() == key;
+        let alike =
+            |other: &Owner| Kind::of(other).as_ref() == Some(&kind) && other.fairness_key() == key;
         Some(WaitingJob {
             waiter,
             running: self
@@ -136,7 +255,7 @@ impl Turns {
                 .iter()
                 .filter(|j| j.state != JobState::Ended && j.owner.as_ref().is_some_and(alike))
                 .count(),
-            served_nanos: self.served.time(&size, &key, self.now_nanos),
+            served_nanos: self.served.time(&kind, &key, self.now_nanos),
             session_arrived_nanos: queued_jobs(&self.queue, self.watched)
                 .into_iter()
                 .filter_map(|t| t.record.as_ref())
@@ -152,24 +271,59 @@ impl Turns {
         self.job(&t.record.as_ref()?.owner, t.waiter()?)
     }
 
-    /// The job that waiting job `me`, which `owner` describes, waits behind:
-    /// of those of its lane that go before it, the last. Never one that goes by
-    /// arrival (see the module doc).
-    pub fn job_ahead(&self, owner: &Owner, me: Waiter<'_>) -> Option<&TicketView> {
-        let lane = owner.lane()?;
-        let mine = self.job(owner, me)?;
-        queued_jobs(&self.queue, self.watched)
+    /// The running jobs that keep one that wants `gpu` from starting. An entry
+    /// that cannot be read holds every card ([`JobView::gpu`]).
+    pub fn holding(&self, gpu: &Gpu) -> impl Iterator<Item = &JobView> {
+        self.jobs.iter().filter(move |j| {
+            j.state != JobState::Ended && j.gpu().is_some_and(|held| held.conflicts_with(gpu))
+        })
+    }
+
+    /// Whether `owner` describes a nested job whose parent still runs, which
+    /// holds the cards it wants.
+    fn parent_runs(&self, owner: &Owner) -> bool {
+        self.jobs
+            .iter()
+            .any(|j| j.state != JobState::Ended && Some(&j.id) == owner.nested_in.as_ref())
+    }
+
+    /// What keeps waiting job `me`, which `owner` describes, from starting: see
+    /// the module doc. `None` for one that needs only a place in its lane, if
+    /// that. A waiter that goes by arrival is never in the way (see the module
+    /// doc).
+    pub fn obstacle(&self, owner: &Owner, me: Waiter<'_>) -> Option<Obstacle<'_>> {
+        if self.parent_runs(owner) {
+            return None;
+        }
+        let mine = self.job(owner, me);
+        // A nested job goes before every other, and among each other they go by
+        // arrival.
+        let goes_before_me = |t: &TicketView, waiter: Waiter<'_>| match (self.job_of(t), &mine) {
+            (Some(other), Some(mine)) => mine.waits_behind(&other, self.now_nanos),
+            (None, Some(_)) => true,
+            (Some(_), None) => false,
+            (None, None) => (waiter.arrived_nanos, waiter.id) < (me.arrived_nanos, me.id),
+        };
+        let mut ahead: Vec<_> = queued_jobs(&self.queue, self.watched)
             .into_iter()
             .filter(|t| t.id != me.id && !t.goes_by_arrival())
-            .filter(|t| {
-                t.record
-                    .as_ref()
-                    .is_some_and(|r| r.owner.lane() == Some(lane))
-            })
-            .filter_map(|t| Some((self.job_of(t)?, t)))
-            .filter(|(other, _)| mine.waits_behind(other, self.now_nanos))
-            .max_by_key(|(other, _)| other.rank(self.now_nanos))
-            .map(|(_, t)| t)
+            .filter(|t| t.waiter().is_some_and(|waiter| goes_before_me(t, waiter)))
+            .collect();
+        // Stable, and the queue is in the order they arrived.
+        ahead.sort_by_cached_key(|t| self.job_of(t).map(|job| job.rank(self.now_nanos)));
+        let mut held_back = HeldBack {
+            turns: self,
+            lanes: Vec::new(),
+            cards: Vec::new(),
+        };
+        for t in ahead {
+            if let Some(record) = &t.record {
+                held_back.add(t, &record.owner);
+            }
+        }
+        held_back
+            .lane_obstacle(owner)
+            .or_else(|| held_back.card_obstacle(owner))
     }
 
     /// The measurement that measurement `me` waits behind: of those that go
@@ -253,9 +407,9 @@ impl Turns {
     /// wrong to log. The caller holds the `budget.lock` mutex since
     /// [`read`](Self::read).
     pub fn serve(mut self, paths: &Paths, owner: &Owner) -> Option<String> {
-        let size = owner.job_size()?;
+        let kind = Kind::of(owner)?;
         self.served
-            .record(size, owner.fairness_key(), self.now_nanos);
+            .record(kind, owner.fairness_key(), self.now_nanos);
         write_json(&paths.last_served, &self.served)
             .err()
             .map(|err| {

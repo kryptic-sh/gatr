@@ -15,6 +15,7 @@ use std::path::Path;
 use crate::cli::Command;
 use crate::exit;
 use crate::gate::{JobView, named_job_running};
+use crate::gpu::Gpu;
 use crate::log::log;
 use crate::state::Paths;
 use crate::sys;
@@ -29,8 +30,9 @@ pub fn run(cmd: Command) -> Status {
             what,
             size,
             priority,
+            gpu,
             command,
-        } => job::job(what, size, priority, &command),
+        } => job::job(what, size, priority, gpu.map(Gpu::from), &command),
         Command::Perf { opts, command } => perf::perf(opts, &command),
         Command::PerfAcquire { opts } => acquire::perf_acquire(opts),
         Command::Hold { opts } => acquire::hold(opts),

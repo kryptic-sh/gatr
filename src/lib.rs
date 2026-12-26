@@ -8,6 +8,7 @@ pub mod cli;
 mod cmd;
 pub mod exit;
 mod gate;
+mod gpu;
 mod identity;
 mod limit;
 mod log;

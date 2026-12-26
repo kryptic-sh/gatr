@@ -38,11 +38,24 @@
 //! also waits for each measurement that ranks before it, so for every earlier
 //! one that has risen to high.
 //!
-//! Services, running and waiting jobs are counted for each job size, not for
-//! each lane: small jobs have no lane, but one that needs a graphics card is
-//! ranked among the jobs of every size that want it. So what is said of a
-//! session here holds for its jobs of one size: its urgent small job can still
-//! wait for that card behind its own aged large ones.
+//! Services, running and waiting jobs are counted for each kind of job: its size
+//! and the graphics cards it takes, if any. Not for each lane: small jobs have no
+//! lane, but one that needs a card is ranked among the jobs of every size that
+//! want it. And not for each size alone: while a job waits for its card, others
+//! of its session and size go past it, and each would count as a service that
+//! puts it behind the other sessions again, for good if they keep coming.
+//!
+//! So what is said of a session here holds for its jobs of one kind, each kind
+//! being like a session of its own:
+//!
+//! - Its urgent job can wait behind its own aged ones of another kind.
+//! - In a lane, a session that queues jobs with and without a card, or for
+//!   several cards, gets a turn for each.
+//! - A measurement that has risen to high waits for one more job, at most, of
+//!   each kind of each such session.
+//!
+//! The names of cards are on trust, as priorities are: a session that made up a
+//! name for each job would never wait for its turn behind another's.
 //!
 //! A job never waits for a measurement that is itself still waiting. Jobs wait
 //! only for jobs, in one order, so the first of them waits for no other waiter
@@ -139,57 +152,59 @@ impl FairnessKey {
     }
 }
 
-/// When each session was last served a job of each size, as it is stored: one
-/// line for each. `S` names a size.
+/// When each session was last served a job of each kind, as it is stored: one
+/// line for each. `K` is a kind of job (see the module doc), whose fields are
+/// part of the line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct LastServed<S>(Vec<ServedLine<S>>);
+pub struct LastServed<K>(Vec<ServedLine<K>>);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct ServedLine<S> {
-    size: S,
+struct ServedLine<K> {
+    #[serde(flatten)]
+    kind: K,
     #[serde(flatten)]
     key: FairnessKey,
     served_nanos: u64,
 }
 
-impl<S> Default for LastServed<S> {
+impl<K> Default for LastServed<K> {
     /// Nobody was served.
     fn default() -> Self {
         Self(Vec::new())
     }
 }
 
-impl<S: PartialEq> LastServed<S> {
-    /// When `key` was last served with a job of `size`, no later than
+impl<K: PartialEq> LastServed<K> {
+    /// When `key` was last served with a job of `kind`, no later than
     /// `now_nanos`. `None` for never, or when that is [`SERVED_KEPT`] ago.
-    pub fn time(&self, size: &S, key: &FairnessKey, now_nanos: u64) -> Option<u64> {
+    pub fn time(&self, kind: &K, key: &FairnessKey, now_nanos: u64) -> Option<u64> {
         self.0
             .iter()
-            .find(|line| line.size == *size && line.key == *key)
+            .find(|line| line.kind == *kind && line.key == *key)
             .filter(|line| line.is_kept(now_nanos))
             .map(|line| line.served_nanos.min(now_nanos))
     }
 
-    /// Note that `key` is served with a job of `size` at `now_nanos`, and drop
+    /// Note that `key` is served with a job of `kind` at `now_nanos`, and drop
     /// the lines that no longer count. A time ahead of the clock is set to now:
     /// left as it is, it would count as now, and hold its session back, until
     /// the clock got there.
-    pub fn record(&mut self, size: S, key: FairnessKey, now_nanos: u64) {
+    pub fn record(&mut self, kind: K, key: FairnessKey, now_nanos: u64) {
         self.0
-            .retain(|line| line.is_kept(now_nanos) && !(line.size == size && line.key == key));
+            .retain(|line| line.is_kept(now_nanos) && !(line.kind == kind && line.key == key));
         for line in &mut self.0 {
             line.served_nanos = line.served_nanos.min(now_nanos);
         }
         self.0.push(ServedLine {
-            size,
+            kind,
             key,
             served_nanos: now_nanos,
         });
     }
 }
 
-impl<S> ServedLine<S> {
+impl<K> ServedLine<K> {
     fn is_kept(&self, now_nanos: u64) -> bool {
         u128::from(now_nanos.saturating_sub(self.served_nanos)) < SERVED_KEPT.as_nanos()
     }
@@ -230,7 +245,7 @@ pub struct MeasurementRank<'a> {
 }
 
 /// A waiting job, with what is known of its session: its [`FairnessKey`], as
-/// far as jobs of the same size go.
+/// far as jobs of the same kind go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WaitingJob<'a> {
     pub waiter: Waiter<'a>,
@@ -288,8 +303,8 @@ impl<'a> WaitingJob<'a> {
         as_measurement < measurement.measurement_rank(now_nanos)
     }
 
-    /// Whether this job has to wait for `other`, a waiting job that wants the
-    /// same slot, at `now_nanos`.
+    /// Whether this job goes after `other`, a waiting job that wants the same
+    /// slot or graphics card, at `now_nanos`.
     pub fn waits_behind(&self, other: &WaitingJob<'_>, now_nanos: u64) -> bool {
         other.rank(now_nanos) < self.rank(now_nanos)
     }

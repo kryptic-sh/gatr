@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use super::{Status, paths};
 use crate::cli::ModeArg;
 use crate::exit;
-use crate::gate::{gate_held_quietly, read_perf};
+use crate::gate::{JobState, gate_held_quietly, read_perf, scan_jobs_quietly};
 use crate::limit;
 use crate::log::log;
 use crate::mode::{Mode, read_mode, read_mode_quietly, write_mode};
@@ -37,6 +37,9 @@ pub fn mode(want: Option<ModeArg>) -> Result<Status, Status> {
             // its way may have left jobs behind.
             let (jobs, followed) = limit::follow_mode(&paths, mode == Mode::LowCompute);
             said.extend(followed);
+            if mode == Mode::LowCompute {
+                name_gpu_jobs(&paths, &mut said);
+            }
             Ok((old, measurement, jobs))
         })
     });
@@ -83,6 +86,20 @@ fn write(paths: &Paths, mode: Mode, said: &mut Vec<String>) -> io::Result<(Mode,
         }
     };
     write_mode(paths, mode).map(|()| (old, measurement))
+}
+
+/// Say of each running GPU job that it goes on: no other starts from now on.
+fn name_gpu_jobs(paths: &Paths, said: &mut Vec<String>) {
+    // `limit::follow_mode` has just looked too, and said what goes wrong.
+    let jobs = scan_jobs_quietly(paths, false).map_or_else(|_| Vec::new(), |(jobs, _)| jobs);
+    for job in jobs.iter().filter(|j| j.state != JobState::Ended) {
+        if let Some(gpu) = job.owner.as_ref().and_then(|owner| owner.gpu.as_ref()) {
+            said.push(format!(
+                "a running job keeps the GPU ({gpu}) until it ends: {}",
+                job.describe()
+            ));
+        }
+    }
 }
 
 fn print(mode: Mode) -> Result<Status, Status> {

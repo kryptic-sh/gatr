@@ -39,6 +39,9 @@ gatr job --size large --what "cargo test" -- cargo test
 gatr job --size medium --what "clippy" -- cargo clippy
 gatr job --size small --what "prettier" -- npx prettier --check .
 
+# Run GPU work, which never shares a graphics card with another GPU job
+gatr job --size small --gpu --what "model run" -- ./infer.sh
+
 # Take an exclusive lock to run a benchmark on a quiet machine
 gatr perf --what "bench A vs B" --expires 30 -- ./bench.sh
 
@@ -72,14 +75,17 @@ agent instructions (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`, or equivalent):
   `gatr job --size <size> --what "<short description>" -- <cmd>`: `small` for a
   formatter or a docs change, `medium` for a linter or one package's build,
   `large` for a full test suite or a workspace build.
+- Add `--gpu` to every command that uses the GPU, whatever its size. Add a name,
+  `--gpu=<card>`, only for a command that uses that one card, and only if every
+  session on the machine calls it the same; leave it out when unsure.
 - Run lightweight commands (file reads/edits, `git`, formatters on a few files)
   directly without `gatr`.
 - Run benchmarks and profiles under
   `gatr perf --what "<short description>" -- <cmd>`, or bracket multi-command
   runs with `gatr perf-acquire` / `gatr perf-release` and `GATR_PERF_ID=<id>`.
 - Check `gatr mode` before starting heavy work. When `low-compute` is on: do not
-  run GPU work, do not run `gatr perf`, and avoid heavy local full suites; never
-  switch `low-compute` mode off yourself.
+  run GPU work (`--gpu` is refused), do not run `gatr perf`, and avoid heavy
+  local full suites; never switch `low-compute` mode off yourself.
 - Inspect active or queued work with `gatr status` (or `gatr status --json`)
   rather than polling process names.
 ```
@@ -117,7 +123,7 @@ front:
 ## Usage
 
 ```
-gatr job  [--size small|medium|large] [--priority LEVEL] [--what TEXT] [--] COMMAND...
+gatr job  [--size small|medium|large] [--priority LEVEL] [--gpu[=CARD]] [--what TEXT] [--] COMMAND...
 gatr perf [--priority LEVEL] [--what TEXT] [--expires MIN] [--drain MIN] [--] COMMAND...
 gatr perf-acquire [--priority LEVEL] [--what TEXT] [--expires MIN] [--drain MIN]   (prints the id)
 gatr perf-extend ID [--expires MIN]
@@ -140,7 +146,8 @@ Options stop at `--` or at the first word that is not an option, so
   under a limit of their own, and any number of small ones run (see
   [Job sizes](#job-sizes)). A job of any size waits while a measurement holds
   the lock, and then runs. `--priority` says how soon it is needed, `normal`
-  without it (see [Whose turn it is](#whose-turn-it-is)).
+  without it (see [Whose turn it is](#whose-turn-it-is)). `--gpu` marks GPU
+  work, which shares no graphics card (see [GPU jobs](#gpu-jobs)).
 - **`perf`** runs a measurement: it takes the lock (new jobs wait), waits for
   the running jobs to finish, runs the command alone, and releases the lock.
   `--drain` minutes (30 by default) bound the wait for the running jobs, counted
@@ -166,10 +173,11 @@ Options stop at `--` or at the first word that is not an option, so
   waits under, one that has started already, a job that is part of another and a
   waiter of gatr 0.2.0, which goes by arrival, are refused with 2.
 - **`status`** shows the mode, who holds the measurement lock, the running jobs,
-  how many medium and large jobs run of how many may, and the queue: each
-  waiting job and measurement in the order they stand in now (each start can
-  change it), with its size, priority, what it waits on and since when. `--json`
-  prints the same as one JSON object.
+  how many medium and large jobs run of how many may, who holds each graphics
+  card and who waits for it, and the queue: each waiting job and measurement in
+  the order they stand in now (each start can change it), with its size,
+  priority, what it waits on and since when. `--json` prints the same as one
+  JSON object.
 - **`clean`** removes what processes that ended left behind. Nothing else ever
   needs it: the kernel frees a dead process's locks at once, and the next
   measurement removes what it finds ended.
@@ -272,7 +280,8 @@ existing directory.
   that were, the session with the fewest running, then the one served longest
   ago. So the first job of a session does not wait behind ten of another. A
   session is what `GATR_SESSION` or the harness names; without one, the jobs of
-  a repository count together.
+  a repository count together. Jobs that take another graphics card, or none,
+  count apart.
 - **Then arrival.** Within a session, the priority a job was given decides
   before that.
 - **A measurement lets the queued jobs that go before it start first,** those of
@@ -388,16 +397,19 @@ While it is on:
   with 5 and releases what it holds. A measurement already running goes on, and
   `perf-extend` and `perf-release` still serve it.
 
-`status` shows the mode first (`mode:` in text, `"mode"` in `--json`).
+- **GPU jobs are refused:** `gatr job --gpu` exits 5, and one still waiting when
+  the mode comes on gives up with 5, having run nothing. A running one goes on;
+  `gatr mode low-compute` and `status` name it. GPU work started without `--gpu`
+  is not noticed.
 
-GPU use is not limited: low compute mode does nothing about GPU work.
+`status` shows the mode first (`mode:` in text, `"mode"` in `--json`).
 
 ## Job sizes
 
 `gatr job --size` says what a job costs the machine, and so what it waits for:
 
 - **`small`:** usually a formatter or a docs change. Any number run at once.
-  They wait only for measurements, never for other jobs.
+  They wait only for measurements, and for a graphics card if they take one.
 - **`medium`:** usually a linter or a build of one package. This is what a job
   without `--size` is; it says so on stderr, naming the choices.
 - **`large`:** usually a full test suite or a workspace build.
@@ -493,11 +505,61 @@ the limit it held. Low compute mode allows 1 of each, whatever is set.
 priority. A job waiting for its limit is
 `waiting for a place in the medium lane` (or the large one), or `waiting on` the
 job of its size that goes before it, or on the measurement holding the lock
-while one does. A measurement waits on the measurement that goes before it, else
-the one holding the lock, else the last job that goes before it. `status --json`
-has a `lanes` object with `medium` and `large`, each with its `limit`, the limit
-`set` (or null), `running`, `over` and `damaged`, and gives each job and waiter
-its `size` and `priority`.
+while one does. One that takes a graphics card is `waiting on` the running job
+that holds it, or the job that goes before it for it. A measurement waits on the
+measurement that goes before it, else the one holding the lock, else the last
+job that goes before it. `status --json` has a `lanes` object with `medium` and
+`large`, each with its `limit`, the limit `set` (or null), `running`, `over` and
+`damaged`, and gives each job and waiter its `size` and `priority`.
+
+## GPU jobs
+
+Two jobs on one graphics card can run it out of memory, or spoil each other's
+results. `gatr job --gpu` keeps them apart, whatever their sizes:
+
+- **`--gpu`** takes every card: no other GPU job runs beside it. Use it when in
+  doubt, and for a job that uses several cards.
+- **`--gpu=NAME`** takes one card. It runs beside jobs that take other names,
+  and beside none that takes the same name or every card. The value needs the
+  `=`: `gatr job --gpu cargo test` runs `cargo test` with every card.
+
+The name is up to 64 ASCII letters, digits, `.`, `_`, `-` and `:`, in upper or
+lower case alike (`status` shows it in lower case). `gatr` cannot check which
+card a command uses, nor that two names mean one card: `Vulkan0` and `card1` do
+not keep each other out. So the sessions of a machine have to agree on the
+names, and leave the name out when unsure.
+
+- **It covers only what is started through `gatr job --gpu`.** The desktop, a
+  game, or a command run without the flag still uses the card.
+- **Size and card together:** a GPU job also has a size, and waits for its place
+  like any other job of that size, a small one for none. It gets the place and
+  the card at once or neither. While it waits for a card, later jobs of its size
+  go past it.
+- **The order for a card** is that of [Whose turn it is](#whose-turn-it-is),
+  across all sizes. A job that waits for every card is not passed by later ones
+  that want one. One that is next in line for a place of its size holds its card
+  back from later jobs meanwhile, so the card can stand idle until a job of that
+  size ends; one further back does not.
+- **The card is free** once the job has ended, however it ended: when the last
+  process that keeps its entry has exited. A running job whose entry cannot be
+  read counts as holding every card.
+- **A measurement** runs alone, so it needs no flag. The exception is one held
+  30 minutes past its expiry, which jobs no longer wait for: a GPU job can then
+  run beside it, and beside a `--gpu` job started inside it.
+- **Inside another job,** `--gpu` runs directly if that job holds the card, or
+  every card, and is refused with 2 otherwise, naming the flag to start the
+  outer job with: waiting there could wait for itself. The same goes for a job
+  that has left its parent. Inside a measurement it always runs.
+- **Low compute mode** refuses GPU jobs with 5 (see
+  [Low compute mode](#low-compute-mode)).
+
+`status` has a line for every card together, and one for each card that a
+running or waiting job names:
+`gpu, card vulkan0: a job would wait; held by ID since TIME; waiting: ID`. It
+says whether a small job of normal priority for that card would start now, which
+running jobs stand in its way, and which waiting jobs want the card. `--json`
+has them as the list `gpu`, each with `card` (null for every card),
+`starts_now`, `held_by` (`id` and `since`) and `waiting`.
 
 ## Environment variables
 
@@ -513,15 +575,15 @@ its `size` and `priority`.
 
 ## Exit statuses
 
-| Status        | Meaning                                                                     |
-| ------------- | --------------------------------------------------------------------------- |
-| command's own | `job`, `perf`: the wrapped command's status (128+N for a signal on Unix)    |
-| 126, 127      | `job`, `perf`: the command could not be started (127: not found)            |
-| 2             | usage error, or a gatr failure                                              |
-| 3             | the measurement's lock lapsed before it was released, or `ID` holds no lock |
-| 4             | `perf`/`perf-acquire` gave up waiting for jobs; nothing measured            |
-| 5             | `perf`/`perf-acquire` refused or gave up: low compute mode is on            |
-| 6             | `perf-extend` refused to extend the lock: jobs are queued behind it         |
+| Status        | Meaning                                                                        |
+| ------------- | ------------------------------------------------------------------------------ |
+| command's own | `job`, `perf`: the wrapped command's status (128+N for a signal on Unix)       |
+| 126, 127      | `job`, `perf`: the command could not be started (127: not found)               |
+| 2             | usage error, or a gatr failure                                                 |
+| 3             | the measurement's lock lapsed before it was released, or `ID` holds no lock    |
+| 4             | `perf`/`perf-acquire` gave up waiting for jobs; nothing measured               |
+| 5             | `perf`, `perf-acquire`, `job --gpu` refused or gave up: low compute mode is on |
+| 6             | `perf-extend` refused to extend the lock: jobs are queued behind it            |
 
 ## Benchmarks
 

@@ -4,7 +4,8 @@
 //! **Lanes.** Medium and large jobs each run in a [`Lane`] of their own, with
 //! a limit on how many run at once. Neither lane waits for the other's places,
 //! so a queue of test suites holds up no lint. Small jobs run in no lane:
-//! nothing limits how many run, and they wait only for measurements.
+//! nothing limits how many run, and they wait only for measurements, and for a
+//! graphics card if they take one.
 //!
 //! A lane's limit is the one set (`gatr limit medium N`, a file in the state
 //! directory with the count on one line), else [`default_limit`]. Low compute
@@ -16,15 +17,17 @@
 //! Entries whose job ended count nowhere, and neither does work run inside a
 //! measurement, which registers no entry at all, nor a nested job
 //! ([`Owner::nested_in`]): its parent holds the place, and making it wait for
-//! one could wait for itself.
+//! one could wait for itself. An unreadable entry holds every card too.
 //!
 //! **Admission.** A medium or large job starts only while fewer jobs than the
 //! limit run in its lane, and no job of the lane that goes before it still
 //! waits: the lane's queue is served by priority, then in turns between the
-//! sessions, then by arrival (`rank.rs`, applied by `turns.rs`). One that has
-//! to wait takes a job ticket in the queue (`queue.rs`), and looks again on
-//! every poll. Whoever is admitted, a small job too, is noted as its session's
-//! last service.
+//! sessions, then by arrival (`rank.rs`, applied by `turns.rs`). A job of any
+//! size that takes a graphics card also waits until no running job holds it and
+//! no waiting one goes before it for it ([`Turns::obstacle`]), and gets its
+//! place and the card in one step or neither. One that has to wait takes a job
+//! ticket in the queue (`queue.rs`), and looks again on every poll. Whoever is
+//! admitted, a small job too, is noted as its session's last service.
 //!
 //! The order moves with time, so a job judges it by one reading of the clock.
 //! Two jobs that read it an instant apart can disagree, which lets one overtake
@@ -63,6 +66,7 @@ use std::fs;
 use std::io;
 
 use crate::gate::{Job, JobState, JobView, Unregistered};
+use crate::gpu::Gpu;
 use crate::log::log;
 use crate::memory_limit::{LARGE_JOB_BYTES, MEDIUM_JOB_BYTES, lower_to_memory, total_bytes};
 use crate::mode::{LOW_COMPUTE_LANE_LIMIT, Mode, read_mode_quietly};
@@ -71,7 +75,7 @@ use crate::rank::Waiter;
 use crate::share::{least_cpus, shared_cpus, weight};
 use crate::size::Lane;
 use crate::state::{Owner, Paths, remove_if_exists, with_budget_mutex, write_atomic};
-use crate::turns::Turns;
+use crate::turns::{Obstacle, Turns};
 
 /// The limit a damaged limit file reads as: a damaged file must not lift the
 /// limit it held.
@@ -233,12 +237,49 @@ pub enum Waiting {
     /// Behind a job of its lane that goes before it and still waits: its
     /// ticket's id and description.
     Behind { id: String, describe: String },
+    /// For a graphics card, `gpu`, that running job `id` holds.
+    CardHeld {
+        gpu: Gpu,
+        id: String,
+        describe: String,
+    },
+    /// Behind waiting job `id`, which goes before it for a graphics card, `gpu`.
+    CardAwaited {
+        gpu: Gpu,
+        id: String,
+        describe: String,
+    },
     /// For a place in its lane: `running` jobs hold those `limit` allows.
     Full {
         lane: Lane,
         running: u64,
         limit: u32,
     },
+}
+
+impl Waiting {
+    /// What the job `owner` describes says of `obstacle`.
+    fn behind(obstacle: Obstacle<'_>, owner: &Owner) -> Self {
+        let id = obstacle.id().to_owned();
+        // Only a job that wants a card meets one that is taken.
+        let gpu = || owner.gpu.clone().unwrap_or(Gpu::Every);
+        match obstacle {
+            Obstacle::Lane(ahead) => Self::Behind {
+                id,
+                describe: ahead.describe(),
+            },
+            Obstacle::CardHeld(holder) => Self::CardHeld {
+                gpu: gpu(),
+                id,
+                describe: holder.describe(),
+            },
+            Obstacle::CardAwaited(ahead) => Self::CardAwaited {
+                gpu: gpu(),
+                id,
+                describe: ahead.describe(),
+            },
+        }
+    }
 }
 
 /// A job's place in its lane, as it was admitted.
@@ -314,15 +355,12 @@ impl Deferred {
         turns: &Turns,
         machine: Machine,
     ) -> Look {
+        if let Some(obstacle) = turns.obstacle(owner, me) {
+            return Look::Wait(Waiting::behind(obstacle, owner));
+        }
         let Some(lane) = owner.lane() else {
             return Look::Start(None);
         };
-        if let Some(ahead) = turns.job_ahead(owner, me) {
-            return Look::Wait(Waiting::Behind {
-                id: ahead.id.clone(),
-                describe: ahead.describe(),
-            });
-        }
         let (set, warning) = read_limit_quietly(paths, lane);
         self.said.extend(warning);
         let (mode, warning) = read_mode_quietly(paths);
@@ -376,8 +414,8 @@ pub fn admit(
 ) -> (io::Result<Admission>, Vec<String>) {
     let mut deferred = Deferred::default();
     let mut decide = |deferred: &mut Deferred| -> io::Result<Admission> {
-        if owner.job_size().is_none() {
-            // Nested: it takes no place and no turn.
+        if owner.is_nested() && owner.gpu.is_none() {
+            // It takes no place and no turn.
             return Ok(Admission::Admitted(Admitted {
                 job: deferred.register(paths, owner)?,
                 place: None,
@@ -421,6 +459,7 @@ mod tests {
     use crate::rank::{LastServed, Priority};
     use crate::size::Size;
     use crate::state::{read_json, tmp_path};
+    use crate::turns::Kind;
     use std::cell::RefCell;
     use std::sync::mpsc;
     use std::thread;
@@ -439,6 +478,7 @@ mod tests {
             command: vec!["true".into()],
             pid: 1,
             started: 0,
+            admitted: None,
             job_object: None,
             cpus: None,
             job_cpus: None,
@@ -446,6 +486,7 @@ mod tests {
             priority: Some(Priority::default()),
             priority_set_by: None,
             nested_in: None,
+            gpu: None,
             slots: None,
         }
     }
@@ -945,8 +986,8 @@ mod tests {
 
     /// When the session of `owner` was last served, by the file.
     fn served(paths: &Paths, owner: &Owner) -> Option<u64> {
-        let served: LastServed<Size> = read_json(&paths.last_served).unwrap().unwrap_or_default();
-        served.time(&owner.job_size()?, &owner.fairness_key(), now_nanos())
+        let served: LastServed<Kind> = read_json(&paths.last_served).unwrap().unwrap_or_default();
+        served.time(&Kind::of(owner)?, &owner.fairness_key(), now_nanos())
     }
 
     #[test]

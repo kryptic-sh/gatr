@@ -9,6 +9,7 @@ use clap::error::{ContextKind, ContextValue};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 
+use crate::gpu::CardName;
 use crate::rank::Priority;
 use crate::size::Size;
 
@@ -54,6 +55,13 @@ pub enum Command {
         /// waiting for the same limit, the higher ones start first.
         #[arg(long, value_enum, value_name = "LEVEL")]
         priority: Option<Priority>,
+
+        /// The job uses the GPU: it takes every graphics card, or with
+        /// `=NAME` that one, and runs beside no other job that takes the same.
+        /// The name is one the jobs of this machine agree on, in upper or lower
+        /// case: ASCII letters, digits, `.`, `_`, `-` and `:`.
+        #[arg(long, value_name = "NAME", num_args = 0..=1, require_equals = true)]
+        gpu: Option<Option<CardName>>,
 
         /// The command to run, with its arguments. Options stop at `--` or at
         /// the first word that is not an option.
@@ -594,6 +602,28 @@ mod tests {
             assert_eq!(kind, ErrorKind::InvalidValue, "{args:?}");
         }
         assert!(parse(&["priority", "id"]).is_err());
+    }
+
+    #[test]
+    fn a_card_is_named_only_after_an_equals_sign() {
+        let given = |args: &[&str]| match parse(args).unwrap() {
+            Command::Job { gpu, command, .. } => (gpu, command),
+            other => panic!("expected job, got {other:?}"),
+        };
+        let card = || Some(Some("a".parse().unwrap()));
+        for (args, gpu) in [
+            (&["job", "cargo", "test"][..], None),
+            (&["job", "--gpu", "cargo", "test"], Some(None)),
+            (&["job", "--gpu", "--", "cargo", "test"], Some(None)),
+            (&["job", "--gpu=a", "cargo", "test"], card()),
+            (&["job", "--gpu=A", "--", "cargo", "test"], card()),
+        ] {
+            assert_eq!(given(args), (gpu, os(&["cargo", "test"])), "{args:?}");
+        }
+        for blank in ["--gpu=", "--gpu= "] {
+            let err = parse(&["job", blank, "true"]).unwrap_err();
+            assert_eq!(err.exit_code(), i32::from(crate::exit::USAGE), "{blank:?}");
+        }
     }
 
     #[test]

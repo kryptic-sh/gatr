@@ -98,8 +98,9 @@
 //!
 //! Job sizes and lanes: `protocol/sizes.rs`. Priorities, the turns of the
 //! sessions and what a measurement waits for: `protocol/priority.rs`. The
-//! CPUs, priority and parallelism of a job: `protocol/cpus.rs`. Switches of
-//! mode that overlap or are cut short: `protocol/switch.rs`.
+//! CPUs, priority and parallelism of a job: `protocol/cpus.rs`. GPU jobs:
+//! `protocol/gpu.rs`. Switches of mode that overlap or are cut short:
+//! `protocol/switch.rs`.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -116,6 +117,8 @@ use serde_json::Value;
 // Not in `tests/` itself, where cargo would build each as a test of its own.
 #[path = "protocol/cpus.rs"]
 mod cpus;
+#[path = "protocol/gpu.rs"]
+mod gpu;
 #[path = "protocol/priority.rs"]
 mod priority;
 #[path = "protocol/sizes.rs"]
@@ -151,7 +154,8 @@ const HELPER_ARGS: [&str; 4] = ["helper", "--exact", "--nocapture", "--quiet"];
 ///   `M` to be removed), exit with the number in `M/NAME.exit` (0 without
 ///   one).
 /// - `count`: write to `M/NAME.count` how many jobs are registered.
-/// - `nested`: `gate`, then run `gatr job -- <count NAME>`.
+/// - `nested`: `gate`, then run `gatr job -- <count NAME>`, with the option in
+///   `GATR_TEST_NESTED` if that is set.
 /// - `env`: write `GATR_JOB_ID` and `GATR_PERF_ID` to `M/NAME.env`.
 /// - `spawn`: start `gate NAME-child`, and exit without waiting for it.
 /// - `locker`: start `gate NAME-child` with `M/NAME.lock` as its standard
@@ -179,7 +183,9 @@ fn helper() {
         Some("nested") => match gate(&m, &name) {
             0 => {
                 let status = Command::new(env::var_os(BIN).unwrap())
-                    .args(["job", "--what", "inner", "--"])
+                    .args(["job", "--what", "inner"])
+                    .args(env::var_os(NESTED))
+                    .arg("--")
                     .arg(env::current_exe().unwrap())
                     .args(HELPER_ARGS)
                     .env(ROLE, "count")
@@ -246,6 +252,9 @@ fn helper() {
     };
     std::process::exit(code);
 }
+
+/// An option of the `gatr job` that the `nested` helper runs.
+const NESTED: &str = "GATR_TEST_NESTED";
 
 /// A file the `probes` helper holds open.
 const HOLD: &str = "GATR_TEST_HOLD";

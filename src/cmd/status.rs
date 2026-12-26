@@ -1,6 +1,6 @@
-//! `gatr status`: the mode, the measurement lock, the lanes, the running jobs
-//! and the queue of waiters, for people or (`--json`) for agents and
-//! scripts. It changes nothing.
+//! `gatr status`: the mode, the measurement lock, the lanes, the running jobs,
+//! the graphics cards and the queue of waiters, for people or (`--json`) for
+//! agents and scripts. It changes nothing.
 
 use std::io::{self, Write};
 use std::time::SystemTime;
@@ -11,6 +11,8 @@ use super::{Status, paths};
 use crate::budget::{self, Machine, read_limit_quietly};
 use crate::exit;
 use crate::gate::{JobState, JobView, gate_held, holder, scan_jobs};
+use crate::gpu::{CardName, Gpu};
+use crate::identity;
 use crate::limit::cpu_count_outside;
 use crate::log::log;
 use crate::mode::{Mode, read_mode};
@@ -96,6 +98,30 @@ struct Lanes {
     large: LaneView,
 }
 
+/// A running job that holds a graphics card.
+#[derive(Serialize)]
+struct CardHolder {
+    id: String,
+    /// When it took the card (Unix seconds), unless its record cannot be read.
+    since: Option<u64>,
+}
+
+/// One graphics card that a job has named, or every card.
+#[derive(Serialize)]
+struct CardView {
+    /// `None` for every card: what a job with a bare `--gpu` takes.
+    card: Option<CardName>,
+    /// Whether a job that takes it would start now, if it is small, of the
+    /// caller's session and of normal priority. One of another size may have to
+    /// wait for a place in its lane too.
+    starts_now: bool,
+    /// The running jobs it cannot run beside.
+    held_by: Vec<CardHolder>,
+    /// The ids of the waiting jobs it cannot run beside, in the order of the
+    /// queue.
+    waiting: Vec<String>,
+}
+
 /// A waiter, in the order they stand in now ([`Turns::in_order`]).
 #[derive(Serialize)]
 struct QueueEntry {
@@ -107,9 +133,11 @@ struct QueueEntry {
     /// The id of what it waits for. A measurement: the last of the
     /// measurements that go before it, else the measurement holding the lock,
     /// else the last of the jobs that go before it. A job: the measurement
-    /// holding the lock, else the last job of its lane that goes before it.
-    /// `None` when there is none of these (a medium or large job then waits
-    /// for a place in its lane), or the holder has no record.
+    /// holding the lock, else the last job of its lane that goes before it, else
+    /// the running job that holds a graphics card it takes, else the last job
+    /// that goes before it for that card. `None` when there is none of these (a
+    /// medium or large job then waits for a place in its lane), or the holder
+    /// has no record.
     waiting_on: Option<String>,
     /// A job's size; `None` for a measurement or a nested job.
     size: Option<Size>,
@@ -126,6 +154,8 @@ struct Report {
     mode: Mode,
     perf: PerfView,
     lanes: Lanes,
+    /// Every card first, then each card that a job has named.
+    gpu: Vec<CardView>,
     jobs: Vec<JobEntry>,
     queue: Vec<QueueEntry>,
 }
@@ -183,6 +213,9 @@ pub fn status(json: bool) -> Result<Status, Status> {
         log!("{warning}");
     }
     let queue = queue_entries(&turns, holder_id.as_deref(), wall);
+    let jobs_start =
+        mode == Mode::Normal && matches!(perf.state, PerfState::Free | PerfState::Lapsed);
+    let gpu = card_views(&turns, jobs_start);
     let jobs = turns
         .jobs
         .into_iter()
@@ -202,6 +235,7 @@ pub fn status(json: bool) -> Result<Status, Status> {
         mode,
         perf,
         lanes,
+        gpu,
         jobs,
         queue,
     };
@@ -253,12 +287,9 @@ fn queue_entries(turns: &Turns, holder: Option<&str>, wall: Option<Watched>) -> 
                 WaiterKind::Measurement => turns.measurement_ahead(me).map(|t| t.id.as_str()),
                 WaiterKind::Job => None,
             };
-            of_its_kind.or(holder).or_else(|| {
-                let job = match t.kind {
-                    WaiterKind::Measurement => turns.last_job_first(me),
-                    WaiterKind::Job => turns.job_ahead(&record.owner, me),
-                };
-                job.map(|t| t.id.as_str())
+            of_its_kind.or(holder).or_else(|| match t.kind {
+                WaiterKind::Measurement => turns.last_job_first(me).map(|t| t.id.as_str()),
+                WaiterKind::Job => turns.obstacle(&record.owner, me).map(|o| o.id()),
             })
         });
         let owner = t.record.as_ref().map(|r| &r.owner);
@@ -281,6 +312,61 @@ fn queue_entries(turns: &Turns, holder: Option<&str>, wall: Option<Watched>) -> 
         }
     };
     turns.in_order().into_iter().map(entry).collect()
+}
+
+/// Every card, then each one a running or waiting job names. `jobs_start` says
+/// whether GPU jobs start at all as things are.
+fn card_views(turns: &Turns, jobs_start: bool) -> Vec<CardView> {
+    let waiters: Vec<(&TicketView, &Gpu)> = turns
+        .in_order()
+        .into_iter()
+        .filter(|t| t.kind == WaiterKind::Job)
+        .filter_map(|t| Some((t, t.record.as_ref()?.owner.gpu.as_ref()?)))
+        .collect();
+    let running = turns.jobs.iter().filter(|j| j.state != JobState::Ended);
+    let mut cards: Vec<&CardName> = running
+        .filter_map(JobView::gpu)
+        .chain(waiters.iter().map(|(_, gpu)| *gpu))
+        .filter_map(|gpu| match gpu {
+            Gpu::Every => None,
+            Gpu::Card(name) => Some(name),
+        })
+        .collect();
+    cards.sort_unstable();
+    cards.dedup();
+
+    let asking = Owner {
+        size: Some(Size::Small),
+        ..identity::owner(String::new(), String::new(), None, &[])
+    };
+    let view = |card: Option<&CardName>| {
+        let gpu = Gpu::from(card.cloned());
+        let asking = Owner {
+            gpu: Some(gpu.clone()),
+            ..asking.clone()
+        };
+        let me = turns.myself(&asking, None);
+        CardView {
+            card: card.cloned(),
+            starts_now: jobs_start && turns.obstacle(&asking, me).is_none(),
+            held_by: turns
+                .holding(&gpu)
+                .map(|j| CardHolder {
+                    id: j.id.clone(),
+                    since: j.owner.as_ref().and_then(|owner| owner.admitted),
+                })
+                .collect(),
+            waiting: waiters
+                .iter()
+                .filter(|(_, wanted)| wanted.conflicts_with(&gpu))
+                .map(|(t, _)| t.id.clone())
+                .collect(),
+        }
+    };
+    std::iter::once(None)
+        .chain(cards.into_iter().map(Some))
+        .map(view)
+        .collect()
 }
 
 /// The report for people.
@@ -332,6 +418,9 @@ fn human(report: &Report) -> String {
     ] {
         s.push_str(&lane_line(lane, view, report.mode));
     }
+    for view in &report.gpu {
+        s.push_str(&card_line(view, report.mode));
+    }
     for job in &report.jobs {
         let tag = match job.state {
             EntryState::Running => "",
@@ -342,10 +431,11 @@ fn human(report: &Report) -> String {
             Some(owner) => {
                 s.push_str(&format!("  - {}{tag}\n", owner.describe()));
                 s.push_str(&format!(
-                    "    since {}, pid {}{}{}\n",
+                    "    since {}, pid {}{}{}{}\n",
                     time::iso8601(owner.started),
                     owner.pid,
                     size_said(job.size),
+                    gpu_said(owner),
                     priority_said(job.priority, owner)
                 ));
                 s.push_str(&format!("    $ {}\n", owner.command_line()));
@@ -374,10 +464,11 @@ fn human(report: &Report) -> String {
             (Some(owner), Some(since)) => {
                 s.push_str(&format!("  - {kind}: {}{tag}\n", owner.describe()));
                 s.push_str(&format!(
-                    "    since {}, {on}, pid {}{}{}\n",
+                    "    since {}, {on}, pid {}{}{}{}\n",
                     time::iso8601(since),
                     owner.pid,
                     size_said(waiter.size),
+                    gpu_said(owner),
                     priority_said(waiter.priority, owner)
                 ));
                 s.push_str(&format!("    $ {}\n", owner.command_line()));
@@ -418,6 +509,34 @@ fn lane_line(lane: Lane, view: &LaneView, mode: Mode) -> String {
     )
 }
 
+/// `gpu, every card: a job would wait; held by ID since T; waiting: ID, ID`.
+fn card_line(view: &CardView, mode: Mode) -> String {
+    let gpu = Gpu::from(view.card.clone());
+    let now = match (mode, view.starts_now) {
+        (Mode::LowCompute, _) => "refused in low compute mode",
+        (Mode::Normal, true) => "a job would start now",
+        (Mode::Normal, false) => "a job would wait",
+    };
+    let list = |what: &str, items: Vec<String>| {
+        if items.is_empty() {
+            String::new()
+        } else {
+            format!("; {what} {}", items.join(", "))
+        }
+    };
+    let holders = view.held_by.iter().map(|holder| {
+        let since = holder.since.map(time::iso8601);
+        let since = since.map_or_else(String::new, |since| format!(" since {since}"));
+        format!("{}{since}", sanitize(&holder.id))
+    });
+    let waiters = view.waiting.iter().map(|id| sanitize(id).into_owned());
+    format!(
+        "gpu, {gpu}: {now}{}{}\n",
+        list("held by", holders.collect()),
+        list("waiting:", waiters.collect())
+    )
+}
+
 /// The priority of the job `owner` describes; `None` for a nested one, which
 /// has none of its own.
 fn job_priority(owner: &Owner) -> Option<Priority> {
@@ -439,6 +558,12 @@ fn priority_said(priority: Option<Priority>, owner: &Owner) -> String {
         )
     });
     format!(", {priority} priority{}", by.unwrap_or_default())
+}
+
+/// `, gpu: card a` for a job that takes that card, else nothing.
+fn gpu_said(owner: &Owner) -> String {
+    let gpu = owner.gpu.as_ref();
+    gpu.map_or_else(String::new, |gpu| format!(", gpu: {gpu}"))
 }
 
 /// `, medium` for a job of that size, else nothing.

@@ -65,7 +65,7 @@ impl Env {
     }
 
     /// What `status --json` lists for the waiter doing `what`.
-    fn waiter(&self, what: &str) -> Value {
+    pub fn waiter(&self, what: &str) -> Value {
         let json = self.status_json();
         let queue = json["queue"].as_array().unwrap();
         let found = queue.iter().find(|w| w["record"]["what"] == what);

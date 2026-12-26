@@ -21,12 +21,13 @@ once.
   and jobs that take every card, and runs beside other names. The infr session
   runs its suites on two cards side by side most working days, so one lock for
   all of them would double hours of tests.
-- **The name is any short string**, compared without regard to case; `gatr`
-  cannot check which card a command uses. Two names for one card (`Vulkan0` and
-  `card1`) do not keep each other out, so the sessions of a machine must agree
-  on the names, and the README and the agent rules say to leave the name out
-  when unsure. The value needs the `=`, so that `--gpu cargo test` is not read
-  as a card named `cargo`. An empty name is a usage error.
+- **The name is short plain ASCII** (`CardName`), compared without regard to
+  case; `gatr` cannot check which card a command uses. Two names for one card
+  (`Vulkan0` and `card1`) do not keep each other out, so the sessions of a
+  machine must agree on the names, and the README and the agent rules say to
+  leave the name out when unsure. The value needs the `=`, so that
+  `--gpu cargo test` is not read as a card named `cargo`. An empty name is a
+  usage error.
 - **No lock file of its own.** The card is recorded in the job's entry, and
   admission, serialized under `budget.lock`, admits a GPU job only while no live
   entry conflicts with it. So the job takes its lane's slot and the GPU together

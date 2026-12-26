@@ -55,13 +55,13 @@
 //!    meanwhile.
 //! 3. Neither starves the other, as both rise to high as they wait: a queued
 //!    job waits for the measurements that go before it, for the jobs of its
-//!    lane that do and for a place in the lane (see `budget.rs`), and a
-//!    measurement for the measurements and jobs that go before it. From then on
-//!    it holds `gate`, and no job starts. A stopped waiter of either kind stops
-//!    counting once it is stalled. A measurement's `--drain` bounds only its
-//!    wait for the running jobs, from when no queued job goes before it any
-//!    more: its wait in the queue stops no job, as they keep starting until it
-//!    takes `gate`.
+//!    lane that do and for a place in the lane (see `budget.rs`), for a
+//!    graphics card if it takes one (see `turns.rs`), and a measurement for the
+//!    measurements and jobs that go before it. From then on it holds `gate`,
+//!    and no job starts. A stopped waiter of either kind stops counting once it
+//!    is stalled. A measurement's `--drain` bounds only its wait for the running
+//!    jobs, from when no queued job goes before it any more: its wait in the
+//!    queue stops no job, as they keep starting until it takes `gate`.
 //! 4. Jobs still go past a lapsed measurement, and give their ticket back
 //!    once registered.
 //! 5. `perf-extend` refuses to move a hold's expiry later while a job ticket
@@ -72,6 +72,12 @@
 //! `gate`) but stuck or forgotten, and jobs register past it without `gate`.
 //! See [`Job::register`] for why that cannot let a job overlap a measurement
 //! that still holds.
+//!
+//! **GPU jobs** (`gatr job --gpu`) do not start in low compute mode. One looks
+//! at the mode on every look while it waits, and once more after its entry is in
+//! place ([`enter_job`]). A switch of mode writes the mode before it looks at
+//! the entries, so either the job sees the new mode there and gives up, or the
+//! switch finds its entry and names it as a job that goes on.
 //!
 //! `perf.json` is the holder's only while `perf/<id>.lock` is held: a record a
 //! killed measurement left names an id whose lock is free (see [`holder`]).
@@ -91,6 +97,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::budget::{Admission, Admitted, Machine, Waiting, admit};
 use crate::exit;
+use crate::gpu::Gpu;
 use crate::limit::cpu_count;
 use crate::log::log;
 use crate::mode::{Mode, read_mode, read_mode_quietly};
@@ -367,6 +374,7 @@ impl Job {
             job_object,
         };
         let record = Owner {
+            admitted: Some(time::now()),
             #[cfg(windows)]
             job_object: job.job_object.as_ref().map(|_| job_object_name(&owner.id)),
             ..owner.clone()
@@ -524,6 +532,15 @@ impl JobView {
             Owner::describe,
         )
     }
+
+    /// The graphics cards the job holds while it runs: every one when its
+    /// description cannot be read, failing closed.
+    pub fn gpu(&self) -> Option<&Gpu> {
+        const EVERY: &Gpu = &Gpu::Every;
+        self.owner
+            .as_ref()
+            .map_or(Some(EVERY), |owner| owner.gpu.as_ref())
+    }
 }
 
 /// Look at every entry under `jobs/`. With `remove_ended`, the files of every
@@ -652,9 +669,13 @@ pub fn inside_job(paths: &Paths) -> Option<String> {
 /// The job `GATR_JOB_ID` names, if it is running, whether or not this process
 /// is part of it.
 pub fn named_job_running(paths: &Paths) -> Option<JobView> {
-    let id = env_job_id()?;
+    running_job(paths, &env_job_id()?)
+}
+
+/// Job `id`, if it is running.
+fn running_job(paths: &Paths, id: &str) -> Option<JobView> {
     let mut said = Vec::new();
-    let view = look(paths, &id, false, &mut said);
+    let view = look(paths, id, false, &mut said);
     for line in said {
         log!("{line}");
     }
@@ -750,6 +771,8 @@ impl WaitLog {
         let key = match why {
             Waiting::Behind { id, .. } => format!("behind {id}"),
             Waiting::Full { running, limit, .. } => format!("full {running} {limit}"),
+            Waiting::CardHeld { id, .. } => format!("held {id}"),
+            Waiting::CardAwaited { id, .. } => format!("awaited {id}"),
         };
         if self.last.as_ref() == Some(&key) {
             return;
@@ -763,6 +786,12 @@ impl WaitLog {
                 running,
                 limit,
             } => log!("waiting: {running} of {limit} {lane} job(s) running"),
+            Waiting::CardHeld { gpu, describe, .. } => {
+                log!("waiting: the GPU ({gpu}) is held by job {describe}");
+            }
+            Waiting::CardAwaited { gpu, describe, .. } => {
+                log!("waiting: queued for the GPU ({gpu}) behind job {describe}");
+            }
         }
         self.last = Some(key);
     }
@@ -786,8 +815,35 @@ impl WaitLog {
 /// one that lapsed, and while it may not start yet (see `budget.rs`). Queued
 /// (see the module doc) from the first look that has to wait until it has
 /// registered. Returns its registration and its place in its lane.
-pub fn enter_job(paths: &Paths, owner: &Owner) -> io::Result<Admitted> {
-    let gate = paths.open_gate()?;
+///
+/// A GPU job is refused while low compute mode is on, and gives up when it comes
+/// on before the job is registered, both with [`exit::LOW_COMPUTE`]. Once this
+/// returns it counts as running, and goes on in any mode (see the module doc).
+pub fn enter_job(paths: &Paths, owner: &Owner) -> Result<Admitted, Refusal> {
+    // Part of a GPU job that runs, a nested one goes on with it.
+    let may_start = |why| match (&owner.gpu, &owner.nested_in) {
+        (None, _) => Ok(()),
+        (Some(_), Some(parent)) if running_job(paths, parent).is_some() => Ok(()),
+        (Some(_), _) => low_compute(paths, why),
+    };
+    may_start("low compute mode is on: no GPU jobs until the user runs `gatr mode normal`")?;
+    let gave_way = || may_start("low compute mode came on: giving up; nothing was run");
+    let admitted = wait_for_admission(paths, owner, &gave_way)?;
+    gave_way()?;
+    Ok(admitted)
+}
+
+/// The waiting of [`enter_job`], which asks `gave_way` before every look.
+fn wait_for_admission(
+    paths: &Paths,
+    owner: &Owner,
+    gave_way: &dyn Fn() -> Result<(), Refusal>,
+) -> Result<Admitted, Refusal> {
+    let fail = |err: io::Error| -> Refusal {
+        log!("cannot register the job: {err}");
+        exit::USAGE.into()
+    };
+    let gate = paths.open_gate().map_err(fail)?;
     let mut waiting = WaitLog::default();
     let mut said_once = SaidOnce::default();
     // When it tried to take a ticket, which is its arrival without one.
@@ -798,6 +854,7 @@ pub fn enter_job(paths: &Paths, owner: &Owner) -> io::Result<Admitted> {
     // watched (see `queue.rs`).
     let mut watcher = Watcher::default();
     loop {
+        gave_way()?;
         if let Some(ticket) = &mut ticket {
             ticket.look();
         }
@@ -812,12 +869,12 @@ pub fn enter_job(paths: &Paths, owner: &Owner) -> io::Result<Admitted> {
                         // it next must not find the ticket of a job that has
                         // registered.
                         drop(ticket);
-                        gate.unlock()?;
+                        gate.unlock().map_err(fail)?;
                         said_once.log(said);
                         return Ok(admitted);
                     }
                     Ok(Admission::Waiting(why)) => {
-                        gate.unlock()?;
+                        gate.unlock().map_err(fail)?;
                         said_once.log(said);
                         waiting.admission(&why);
                         sleep();
@@ -826,12 +883,12 @@ pub fn enter_job(paths: &Paths, owner: &Owner) -> io::Result<Admitted> {
                     Err(err) => {
                         state::unlock(&gate, &paths.gate);
                         said_once.log(said);
-                        return Err(err);
+                        return Err(fail(err));
                     }
                 }
             }
             Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(err)) => return Err(err),
+            Err(TryLockError::Error(err)) => return Err(fail(err)),
         }
         if queued.is_none() {
             ticket = Ticket::join(paths, owner, WaiterKind::Job);
@@ -841,7 +898,7 @@ pub fn enter_job(paths: &Paths, owner: &Owner) -> io::Result<Admitted> {
         if held.lapsed(time::now()) {
             let (admitted, said) = admit(paths, owner, &mut ticket, &mut queued, watched, machine);
             said_once.log(said);
-            let admitted = match admitted? {
+            let admitted = match admitted.map_err(fail)? {
                 Admission::Admitted(admitted) => admitted,
                 Admission::Waiting(why) => {
                     waiting.admission(&why);
@@ -853,7 +910,7 @@ pub fn enter_job(paths: &Paths, owner: &Owner) -> io::Result<Admitted> {
             // it next drains after it. A plain registration, not a bypass.
             if gate.try_lock_shared().is_ok() {
                 drop(ticket);
-                gate.unlock()?;
+                gate.unlock().map_err(fail)?;
                 return Ok(admitted);
             }
             // Still held, by the same lapsed measurement: a measurement that

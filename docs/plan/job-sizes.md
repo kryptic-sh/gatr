@@ -110,13 +110,13 @@ it. `gatr priority ID LEVEL` changes that of a waiting job or measurement.
 - **An urgent job can still wait for one aged job of each other session,** jobs
   that have waited over an hour themselves. Accepted: ranking it before them
   would let a stream of urgent jobs hold them back for good.
-- **When a session was last served** is kept per size, small ones included for
-  GPU jobs, which have no lane, in one small file, written under `budget.lock`
-  as a job is admitted. Lines older than a day are dropped then, only to keep
-  the file small: they must outlive any job, or a session's backlog of long jobs
-  would age from its arrival again and go first every time. A missing or damaged
-  file means that nobody was served, and the next admission replaces it. A job
-  that cannot write it starts all the same, and says so.
+- **When a session was last served** is kept per size and graphics card, small
+  ones included for GPU jobs, which have no lane, in one small file, written
+  under `budget.lock` as a job is admitted. Lines older than a day are dropped
+  then, only to keep the file small: they must outlive any job, or a session's
+  backlog of long jobs would age from its arrival again and go first every time.
+  A missing or damaged file means that nobody was served, and the next admission
+  replaces it. A job that cannot write it starts all the same, and says so.
 - **Ageing:** a waiter's effective priority rises one level for every
   `PRIORITY_AGE`, up to high, counted from its arrival or from when its session
   was last served in the lane, whichever is later. So a session that gets

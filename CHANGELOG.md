@@ -56,6 +56,18 @@ and this project adheres to
   repository where there is no session id), so a session's first job no longer
   waits behind the whole backlog of another. When each session was last served
   is kept in `last-served.json` in the state directory.
+- `gatr job --gpu` marks GPU work: no two such jobs run at once, whatever their
+  sizes. `--gpu=NAME` takes one graphics card, and runs beside jobs that take
+  others. The names are compared without regard to case, and are for the
+  sessions of a machine to agree on. Jobs wait for a card by priority, in turns
+  and by arrival, across all sizes; one that waits for a card holds up no other
+  job of its size. Inside a job that does not hold the card, `--gpu` is a usage
+  error. Low compute mode refuses GPU jobs and makes waiting ones give up (exit
+  5), and `gatr mode low-compute` names those that go on.
+- `gatr status` has a line for every graphics card together and one for each
+  card a job names, with who holds it since when, who waits for it, and whether
+  a job for it would start now; `--json` has the list `gpu`. The record of a
+  running job has `admitted`, when it was let start, and of a GPU job `gpu`.
 - `gatr status` shows the priority of every job and measurement and lists the
   queue in the order it stands in now, not by arrival. `--json` has a `priority`
   for each entry of `jobs` and `queue`, null for a nested job, and records have
