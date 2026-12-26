@@ -106,9 +106,10 @@ it. `gatr priority ID LEVEL` changes that of a waiting job or measurement.
   as it frees. Work without a session id counts by repository. With nobody else
   waiting, a session may use everything.
 - **When a session was last served** in each lane is kept in one small file,
-  written under `budget.lock` as a job is admitted. Lines older than
-  `PRIORITY_AGE` are dropped then. A missing or damaged file means that nobody
-  was served.
+  written under `budget.lock` as a job is admitted. Lines older than a day are
+  dropped then, only to keep the file small: they must outlive any job, or a
+  session's backlog of long jobs would age from its arrival again and go first
+  every time. A missing or damaged file means that nobody was served.
 - **Ageing:** a waiter's effective priority rises one level for every
   `PRIORITY_AGE`, up to high, counted from its arrival or from when its session
   was last served in the lane, whichever is later. So a session that gets
