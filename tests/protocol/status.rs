@@ -519,7 +519,7 @@ fn a_new_job_would_wait_behind_a_stalled_one_at_first() {
     e.wait_until("the first job runs", || e.started("a"));
     let b = e.bg_job("b", "medium");
     e.wait_until("the second waits", || e.logged("b", "waiting: "));
-    e.stop(e.pid(b));
+    e.stop_outside_mutex(b);
     e.wait_until("its ticket is stalled", || {
         e.status_json()["queue"][0]["stalled"] == true
     });

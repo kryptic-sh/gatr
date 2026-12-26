@@ -799,6 +799,26 @@ impl Env {
         signal(pid, rustix::process::Signal::STOP);
     }
 
+    /// [`stop`](Self::stop) the waiter `idx` with the `budget.lock` mutex free,
+    /// for a case in which others go on. A job waiting for its place and a
+    /// waiting measurement take it on every look, and one stopped holding it
+    /// blocks them all: such a stop is undone and tried again. The signal takes
+    /// effect only some time after it is sent, hence the wait for it before the
+    /// mutex is tried.
+    #[cfg(unix)]
+    fn stop_outside_mutex(&self, idx: usize) {
+        let pid = self.pid(idx);
+        self.wait_until("the waiter is stopped with budget.lock free", || {
+            self.stop(pid);
+            self.wait_until("the waiter has stopped", || has_stopped(pid));
+            let free = !lock_held(&self.state.join("budget.lock"));
+            if !free {
+                self.cont(pid);
+            }
+            free
+        });
+    }
+
     /// SIGCONT `pid`, stopped by [`stop`](Self::stop).
     #[cfg(unix)]
     fn cont(&self, pid: u32) {
@@ -1409,6 +1429,16 @@ fn missing_command_exits_127() {
 fn signal(pid: u32, sig: rustix::process::Signal) {
     let pid = rustix::process::Pid::from_raw(pid.try_into().unwrap()).unwrap();
     rustix::process::kill_process(pid, sig).unwrap();
+}
+
+/// Whether `pid`, a child of this process, is stopped. Only looks: it reaps
+/// nothing.
+#[cfg(unix)]
+fn has_stopped(pid: u32) -> bool {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    let pid = Pid::from_raw(pid.try_into().unwrap()).unwrap();
+    let options = WaitIdOptions::STOPPED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    waitid(WaitId::Pid(pid), options).unwrap().is_some()
 }
 
 #[cfg(unix)]
@@ -3282,7 +3312,7 @@ fn a_stalled_measurement_ahead_holds_nobody_back() {
     e.wait_until("the second measurement says it waits", || {
         e.logged("a", "waiting: perf lock held")
     });
-    e.stop(e.pid(a));
+    e.stop_outside_mutex(a);
     let b = e.bg_gate(&["perf", "--"], "b");
     e.wait_until("the third measurement waits behind the second", || {
         e.logged("b", "queued behind measurement")
