@@ -8,134 +8,117 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-26
+
+Jobs now have a size and a priority, sessions take turns, and GPU jobs keep out
+of each other's way.
+
+**To upgrade:** let the jobs and measurements that 0.2.0 runs or has queued
+finish first (`gatr status` lists them), then upgrade every copy of `gatr` on
+the machine together. The two versions respect each other's measurements, but
+0.2.0 knows no sizes, and may move running jobs of 0.3.0 to other CPUs, which
+can crash a build (see Fixed). Then replace `--slots` and `gatr limit jobs` in
+scripts and in your agents' instructions: until then, both fail with exit status
+2 and run nothing. The README has
+[rules to paste](https://github.com/kryptic-sh/gatr/blob/v0.3.0/README.md#rules-for-your-agents).
+
 ### Breaking
 
-- `gatr job --slots K` is gone, replaced by `gatr job --size small|medium|large`
-  (see Added). `--slots` is a usage error that names it.
-- `gatr limit jobs N|off` is gone, replaced by `gatr limit medium N|off` and
-  `gatr limit large N|off`, and is a usage error that names them. A job budget
-  set with gatr 0.2.0 is ignored: set the new limits instead. `gatr clean`
-  removes the old `budget` file.
-- The default limit on jobs has changed. It was `CPUs / 2` jobs of any kind; now
-  medium and large jobs have one each, 7 and 3 on 32 CPUs with enough memory
-  ([Sizes and priority](docs/sizes-and-priority.md) says how they are counted),
-  so fewer run at once except on a machine with few CPUs. A job without `--size`
-  is medium.
-- `gatr status` shows a `medium:` and a `large:` line in place of `budget:`, and
-  `--json` a `lanes` object in place of `budget`. Each entry of `jobs` and
-  `queue` has a `size`, null for a measurement or a nested job. A job's record
-  has `size` in place of `slots`, and one started inside another job that it has
-  left has `nested_in`, that job's id.
-- The text of `gatr status` is laid out anew: one line for each running job and
-  each waiter in place of three, without their pid, host and command line, long
-  text cut, and entries whose job ended only counted
-  (`jobs: N running, M stale`). A lane's line ends with how many wait. `--json`
-  has everything, and its fields keep their names; its `jobs` list has the
-  caller's session first, and `waiting_on` of a job no longer names a
-  measurement that has lapsed, which no job waits for.
-- Waiting jobs and measurements go by priority, then in turns or by arrival,
-  where they went by arrival alone. A measurement lets only the queued jobs that
-  go before it start first, and takes the lock while the others still wait.
-- `--drain` bounds only a measurement's wait for the running jobs, counted from
-  when no queued job goes before it any more. It used to count its wait behind
-  queued jobs too, so behind a backlog longer than the drain it gave up every
-  time.
-- Upgrade every `gatr` on a machine together: 0.2.0 still keeps the lock beside
-  this version, but knows nothing of sizes and their limits. It also still moves
-  this version's running jobs to other CPUs whenever one of its own starts or
-  ends, with the risk of a crash described under Fixed. Let the jobs 0.2.0
-  started finish before upgrading: on Linux, `gatr mode` of this version does
-  not move one that shares the CPUs with others, and only lowers its priority. A
-  job or measurement of 0.2.0 that still waits goes by arrival: `gatr priority`
-  refuses it, and one of this version of the same kind does not wait behind it.
+- `gatr job --slots K` is gone. Say what the job costs with
+  `--size small|medium|large` instead. A job without `--size` is medium.
+- `gatr limit jobs N|off` is gone. Use `gatr limit medium N|off` and
+  `gatr limit large N|off` instead. A job budget set with 0.2.0 is ignored, and
+  `gatr clean` removes its file.
+- Fewer jobs run at once by default on most machines. With 32 CPUs and enough
+  memory it is 7 medium and 3 large jobs, where it was 16 of any kind; any
+  number of small ones run. The limits follow from the CPUs and now also from
+  the memory
+  ([how](https://github.com/kryptic-sh/gatr/blob/v0.3.0/docs/sizes-and-priority.md#the-limits)).
+  Set your own with `gatr limit`.
+- The queue no longer goes by arrival alone. Jobs go by priority, then sessions
+  take turns, then by arrival. Measurements go by priority, then by arrival, and
+  no longer wait for every job queued before them, only for those that go first
+  in this order. Use `--priority high` for work that cannot wait.
+- `--drain` of `perf` and `perf-acquire` now limits only the wait for running
+  jobs, once the measurement's turn has come. The wait in the queue before that
+  has no limit. It used to count too, so behind a long queue a measurement gave
+  up with exit status 4.
+- `gatr status` prints a different text: one line for each running job and each
+  waiter, without pid, host and full command line. Scripts should read
+  `gatr status --json`, which has them all.
+- `gatr status --json` has changed too:
+  - `lanes`, with `medium` and `large`, replaces `budget`.
+  - A job's `record` has `size` in place of `slots`. A job started from inside
+    another one that it has left, which had `slots: 0`, has `nested_in` instead,
+    the id of that other job.
+  - `queue` is in the order the waiters stand in now, not by arrival, and `jobs`
+    begins with those of your own session.
+  - `waiting_on` of a job no longer names a measurement that is so far past its
+    time that jobs ignore it.
 
 ### Added
 
-- `gatr job --size small|medium|large` says what a job costs. Medium and large
-  jobs each have a limit and a queue of their own, so queued test suites hold up
-  no linter; any number of small jobs run, each with its build tools held to a
-  parallelism of 1. Without `--size` a job is medium and names the choices on
-  stderr.
-- `--priority high|normal|low` on `job`, `perf` and `perf-acquire`, normal
-  without it, says how soon the work is needed. `gatr priority ID LEVEL` changes
-  that of one that still waits, and records who did when it was another session.
-  Waiting raises a priority by one level an hour, up to high.
-- Waiting jobs of the same size and priority take turns by session (by
-  repository where there is no session id), so a session's first job no longer
-  waits behind the whole backlog of another. A session's jobs for each graphics
-  card, and those without one, count apart. When each session was last served is
-  kept in `last-served.json` in the state directory.
-- `gatr job --gpu` marks GPU work: no two such jobs run at once, whatever their
-  sizes. `--gpu=NAME` takes one graphics card, and runs beside jobs that take
-  others. A name is 1 to 64 ASCII letters, digits, `.`, `_`, `-` or `:`,
-  compared without regard to case. The names are for the sessions of a machine
-  to agree on. Jobs wait for a card by priority, in turns and by arrival, across
-  all sizes; one that waits for a card holds up no other job of its size. Inside
-  a job that does not hold the card, `--gpu` is a usage error. Low compute mode
-  refuses GPU jobs and makes waiting ones give up (exit 5), and
-  `gatr mode low-compute` names those that go on.
-- `gatr status` begins with whether a new small, medium, large and GPU job of
-  the caller's session would start now, and if not, why. Inside a job or a
-  measurement it answers for a job there, which is part of it. `--json` has it
-  as `new_job`, with that job or measurement as `inside`, and gains `now`,
-  `waiting` and `unreadable` (running jobs whose entry cannot be read) for each
-  lane, `yours` for each job and waiter, and `position`, `effective_priority`,
-  `waits_for` and `jobs_ahead` for each waiter.
-- A waiting job says how many waiting jobs go before it, and once, how to see
-  the queue and change its priority.
-- While GPU jobs run or wait, `gatr status` has a line for every graphics card
-  together and one for each card a job names, with who holds it and for how
-  long, who waits for it, and whether a job for it would start now; `--json` has
-  the list `gpu`. The record of a running job has `admitted`, when it was let
-  start, and of a GPU job `gpu`.
-- `gatr status` shows the priority of every job and measurement and lists the
-  queue in the order it stands in now, not by arrival. `--json` has a `priority`
-  for each entry of `jobs` and `queue`, null for a nested job, and records have
-  `priority`, and `priority_set_by` where another session set it.
+- Job sizes: `gatr job --size small|medium|large`. Medium and large jobs each
+  have a limit and a queue of their own, so waiting test suites no longer hold
+  up a linter.
+- Priorities: `--priority high|normal|low` for `job`, `perf` and `perf-acquire`,
+  and `gatr priority ID LEVEL` to change that of one that still waits. Waiting
+  raises a priority by one level an hour, so low ones get their turn too.
+- Turns: among waiting jobs of the same size and priority, the sessions take
+  turns, so one agent's first job does not wait behind another's whole backlog.
+  `gatr` knows the sessions of Claude Code and Gemini CLI; set `GATR_SESSION`
+  for others, or their jobs take turns by repository.
+- A GPU lock: `gatr job --gpu` runs beside no other GPU job, whatever their
+  sizes. `--gpu=NAME` takes only the card of that name, which the sessions of a
+  machine have to agree on
+  ([GPU lock](https://github.com/kryptic-sh/gatr/blob/v0.3.0/docs/gpu-lock.md)).
+  Low compute mode refuses GPU jobs with exit status 5, also those that already
+  wait; one that runs goes on.
+- `gatr status` begins with whether a new job of each size, and a GPU job, would
+  start now, and if not, why. It also shows sizes, priorities, what each waiter
+  waits for, and who holds a graphics card.
+- `gatr status --json` has the same in new fields, among them `new_job`, `gpu`,
+  and `position`, `waits_for` and `jobs_ahead` for each waiter
+  ([all fields](https://github.com/kryptic-sh/gatr/blob/v0.3.0/docs/commands.md#gatr-status)).
+- A waiting job says how many jobs go before it, and how to change its priority.
 
 ### Changed
 
-- A job's size decides its CPUs (Linux, Windows) and its priority. Small jobs
-  run on the 2 highest CPUs; medium and large ones share the rest, except
-  `CPUs / 16` (at least 1) that no job runs on, so that the desktop does not
-  lag. These are of the CPUs `gatr` itself may use. Where fewer than 6 would be
-  left, nothing is set aside. Medium jobs run at niceness 5 and large ones at
-  10, on Windows in the Below normal and Idle priority classes. A measurement
-  still has every CPU, at normal priority.
-- The parallelism of a medium or large job is its share of those shared CPUs
-  among the jobs running as it starts, a large job counting twice, whether or
-  not a limit is set: 28 for a job alone on 32 CPUs, where it was 32.
-- `gatr mode normal` puts running jobs back on the CPUs, and on Windows at the
-  priority class, of their size.
-- On Linux, `gatr mode` moves only threads that are on exactly the CPUs `gatr`
-  gave the job. Before, it also moved a thread that had chosen a run of two or
-  more CPUs itself.
-- The default limits also follow the machine's memory: at most half of it over 4
-  GiB medium and over 8 GiB large jobs. A limit you set is taken as it is.
-- Low compute mode runs at most 1 medium and 1 large job at a time, in place of
-  2 job slots, and does not limit how many small ones run.
+- On Linux and Windows a job's size decides its CPUs. Small jobs share the 2
+  highest ones, medium and large jobs share the others, and at least one CPU
+  stays free of jobs so that the desktop stays usable. With 8 CPUs or fewer,
+  medium and large jobs may use them all.
+- Medium and large jobs run at a lower priority than your other programs:
+  niceness 5 and 10 on Linux and macOS, the Below normal and Idle classes on
+  Windows.
+- Build tools get a parallelism to match: 1 in a small job, and in a medium or
+  large one its share of the CPUs those sizes have in common, where a large job
+  counts twice. A job alone on 32 CPUs gets 28, where it got 32. A limit you set
+  no longer changes this: with `gatr limit jobs 4`, a job of one slot got 8
+  there. To hold a job to fewer, set the tool's own variable, such as
+  `CARGO_BUILD_JOBS`; `gatr` keeps a lower value.
+- Low compute mode runs 1 medium and 1 large job at a time, in place of 2 job
+  slots, and any number of small ones.
 
 ### Fixed
 
-- Two `gatr mode` commands at once can no longer leave running jobs in the mode
-  that was set first. A switch now holds the new `mode.lock` in the state
-  directory until the jobs follow it. One that finds another stopped there gives
-  up after 10 seconds, changing nothing (exit 2).
-- `gatr mode` with the mode that is on already has the running jobs follow it
-  again, so that it repairs what a killed switch left undone.
-- A running job's CPUs no longer change as other jobs start and end, on Linux
-  and Windows. Changing them could crash a program that asks for its CPUs more
-  than once: `rust-lld` wrote out of bounds, so that builds failed at the link.
-  Only `gatr mode` still changes them.
-- A damaged record of a running job (`jobs/<id>.json`) that still parses no
-  longer breaks other commands. On Linux a CPU number out of range in it could
-  make another `gatr job` panic before its command started, or lose that
-  command's exit status, and could make `gatr mode` and `gatr limit jobs` panic
-  after saving; on Windows, release builds wrapped the number onto another CPU.
-  Such a job's recorded CPUs are now ignored, as if it had none. On macOS a huge
-  start time in it no longer overflows in `gatr mode low-compute`. Nothing to
-  do.
-- `gatr status --json` escapes every control character.
+- Builds no longer crash because other jobs start or end. On Linux and Windows,
+  `gatr` used to move running jobs to other CPUs each time, unless a job budget
+  was set. That could make the linker `rust-lld` write out of bounds. Now only
+  `gatr mode` changes a running job's CPUs.
+- Two `gatr mode` commands at once no longer leave running jobs in the wrong
+  mode. The second waits for the first, and gives up after 10 seconds with exit
+  status 2, changing nothing.
+- `gatr mode` with the mode that is on already now repairs what an interrupted
+  switch left undone. It used to do nothing.
+- On Linux, `gatr mode` no longer moves a thread that has chosen several
+  neighbouring CPUs for itself.
+- A damaged record of a running job no longer makes other `gatr` commands panic,
+  or lose the exit status of their command. On Windows it could move that job to
+  the wrong CPU.
+- `gatr status --json` now also escapes the control characters that JSON lets
+  through, such as those that override the direction of text. The parsed values
+  are the same.
 
 ## [0.2.0] - 2026-12-23
 
@@ -418,7 +401,8 @@ wrapper `agent-lock.ps1` with one native binary for Linux, macOS and Windows.
     keep niceness 19 (Unix), the background band (macOS) and the parallelism
     caps already in their environment until they end.
 
-[Unreleased]: https://github.com/kryptic-sh/gatr/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/kryptic-sh/gatr/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/kryptic-sh/gatr/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/kryptic-sh/gatr/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/kryptic-sh/gatr/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/kryptic-sh/gatr/compare/v0.1.0...v0.1.1
