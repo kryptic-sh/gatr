@@ -139,6 +139,10 @@ and `serde_json` for the records; `rustix` on Unix; `windows-sys` on Windows;
 - **No I/O priority or bandwidth limit instead.** An NVMe disk usually has the
   scheduler `none`, which ignores priorities, and `io.max` needs a controller
   that systemd does not hand to users everywhere.
+- **[Low space](busy-disk.md#low-space) holds nobody:** it may never come back
+  by itself. A job looks after its wait, not before, as others can fill the disk
+  meanwhile. That is outside `gate` and `budget.lock`, but the job is registered
+  by then, so on a mount that does not answer it keeps its place.
 
 ## Graphics cards
 

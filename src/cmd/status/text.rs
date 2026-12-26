@@ -8,7 +8,7 @@ use super::{
     CardView, DiskView, EntryState, Inside, JobEntry, LaneView, NewJob, PerfState, QueueEntry,
     Report, WaitsFor,
 };
-use crate::disk::MeanLoad;
+use crate::disk::{self, MeanLoad};
 use crate::gpu::Gpu;
 use crate::hold::{DiskLimit, HoldTimes};
 use crate::mode::Mode;
@@ -27,8 +27,6 @@ const CARD_MAX_CHARS: usize = 16;
 const WHAT_MAX_CHARS: usize = 60;
 /// What a cut text ends with: ASCII, for a console of any code page.
 const CUT: &str = "...";
-
-const GIB: f64 = (1u64 << 30) as f64;
 
 /// A cell with nothing to say.
 const NONE: &str = "-";
@@ -298,7 +296,8 @@ fn card_line(view: &CardView, report: &Report) -> String {
 }
 
 /// `disk: 12.34 ms a request, 4.1 in flight, 219.4 GiB free`, or what of it is
-/// not measured, and what is wrong with its limit or that it is off.
+/// not measured, whether the space is low, and what is wrong with its limit or
+/// that it is off.
 fn disk_line(disk: &DiskView) -> String {
     let load = match (disk.latency_ms, disk.requests_in_flight) {
         (_, None) => "load not measured".to_owned(),
@@ -313,8 +312,13 @@ fn disk_line(disk: &DiskView) -> String {
     };
     let free = disk.free_bytes.map_or_else(
         || "free space not known".to_owned(),
-        |bytes| format!("{:.1} GiB free", bytes as f64 / GIB),
+        |bytes| format!("{} free", disk::human_bytes(bytes)),
     );
+    let low = if disk.low == Some(true) {
+        ", which is low"
+    } else {
+        ""
+    };
     let limit = match (disk.limit, disk.damaged) {
         (limit, true) => {
             format!(" [DAMAGED: its limit file is neither on nor off; read as {limit}]")
@@ -322,7 +326,7 @@ fn disk_line(disk: &DiskView) -> String {
         (DiskLimit::Off, false) => " (limit off: it holds no job back)".to_owned(),
         (DiskLimit::On, false) => String::new(),
     };
-    format!("disk: {load}, {free}{limit}\n")
+    format!("disk: {load}, {free}{low}{limit}\n")
 }
 
 fn job_row(job: &JobEntry, now: u64) -> [String; 10] {

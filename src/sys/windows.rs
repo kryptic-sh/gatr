@@ -41,6 +41,8 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::core::BOOL;
 
+use super::DiskSpace;
+
 // Process creation flags (winbase.h), fixed by the Win32 ABI.
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -416,24 +418,30 @@ pub fn total_memory() -> io::Result<u64> {
     Ok(status.ullTotalPhys)
 }
 
-/// The bytes that this user may still write to the volume of directory `path`.
-pub fn free_space(path: &Path) -> io::Result<u64> {
+/// The space of the volume of directory `path`. Where this user has a quota, both
+/// figures are of that. It does not tell a read-only volume, which would take
+/// another call.
+pub fn disk_space(path: &Path) -> io::Result<DiskSpace> {
     let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let mut free = 0u64;
-    // SAFETY: `wide_path` is NUL-terminated, `free` is writable, and
-    // GetDiskFreeSpaceExW takes null for each figure not asked for.
+    let (mut free_bytes, mut size_bytes) = (0u64, 0u64);
+    // SAFETY: `wide_path` is NUL-terminated, both figures are writable, and
+    // GetDiskFreeSpaceExW takes null for the one not asked for.
     let ok = unsafe {
         GetDiskFreeSpaceExW(
             wide_path.as_ptr(),
-            &mut free,
-            std::ptr::null_mut(),
+            &mut free_bytes,
+            &mut size_bytes,
             std::ptr::null_mut(),
         )
     };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(free)
+    Ok(DiskSpace {
+        free_bytes,
+        size_bytes,
+        read_only: false,
+    })
 }
 
 /// A command's exit code, all 32 bits of it.
@@ -501,10 +509,13 @@ mod tests {
     }
 
     #[test]
-    fn the_free_space_of_a_directory_is_known() {
+    fn the_space_of_a_directory_is_known() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(free_space(dir.path()).unwrap() > 0);
-        assert!(free_space(Path::new(".")).unwrap() > 0);
-        assert!(free_space(&dir.path().join("missing")).is_err());
+        for path in [dir.path(), Path::new(".")] {
+            let space = disk_space(path).unwrap();
+            assert!(space.free_bytes > 0);
+            assert!(space.size_bytes >= space.free_bytes, "{space:?}");
+        }
+        assert!(disk_space(&dir.path().join("missing")).is_err());
     }
 }

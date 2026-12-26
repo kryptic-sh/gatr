@@ -24,7 +24,7 @@ use serde::Serialize;
 use super::enclosing::{Enclosing, Outer};
 use super::{Status, paths};
 use crate::budget::{self, Look, Machine, Waiting, look, read_limit_quietly};
-use crate::disk::{Directory, Reading, Watch};
+use crate::disk::{self, Directory, Reading, Watch};
 use crate::exit;
 use crate::gate::{JobState, JobView, gate_held, holder, refused_in, scan_jobs_quietly};
 use crate::gpu::{CardName, Gpu};
@@ -304,8 +304,12 @@ struct DiskView {
     latency_ms: Option<f64>,
     /// The requests in flight, a mean; `None` when not measured.
     requests_in_flight: Option<f64>,
-    /// `None` when not known.
+    /// What this user may still write; `None` when not known.
     free_bytes: Option<u64>,
+    /// Of the whole filesystem; `None` when not known.
+    size_bytes: Option<u64>,
+    /// Whether little space is left ([`disk::is_low`]); `None` when not known.
+    low: Option<bool>,
     /// The directory whose disk is busy for a new job, which can be another than
     /// that of the figures; `None` when none is.
     busy: Option<Directory>,
@@ -325,7 +329,9 @@ fn disk_view(paths: &Paths, read: Reading, busy: Option<Directory>) -> DiskView 
     DiskView {
         latency_ms: read.load.and_then(|load| load.latency_ms),
         requests_in_flight: read.load.map(|load| load.requests_in_flight),
-        free_bytes: read.free_bytes,
+        free_bytes: read.space.map(|space| space.free_bytes),
+        size_bytes: read.space.map(|space| space.size_bytes),
+        low: read.space.map(disk::is_low),
         busy,
         limit,
         damaged: warning.is_some(),

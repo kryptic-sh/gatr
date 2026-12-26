@@ -82,9 +82,7 @@ few declarations of our own in `src/sys/macos.rs`.
    ([what the reading leaves out](../platforms.md#the-disk)).
 2. **Hold, Linux:** done, on by default until the real run below has decided
    ([how it works](../busy-disk.md), [why](../design.md#a-busy-disk)).
-3. **Free space, every system.** A medium or large job that starts below a
-   minimum warns, and `status` says so. It holds nobody: space may never come
-   back by itself.
+3. **Free space, every system:** done ([low space](../busy-disk.md#low-space)).
 4. **Measurements** note the disk's load at their start and end, and `gatr perf`
    says so if it was busy.
 5. **Windows**, then **macOS**, each checked on a real machine before it may

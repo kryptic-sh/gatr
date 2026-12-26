@@ -15,7 +15,7 @@ Plans are listed in [docs/plan/README.md](docs/plan/README.md), open work in
 - [docs/sizes-and-priority.md](docs/sizes-and-priority.md): read before changing
   `src/size.rs`, `share.rs`, `budget.rs`, `rank.rs` or `turns.rs`.
 - [docs/busy-disk.md](docs/busy-disk.md): read before changing `src/disk.rs`,
-  `src/hold.rs` or who waits for the disk.
+  `src/disk/`, `src/hold.rs` or who waits for the disk.
 - [docs/gpu-lock.md](docs/gpu-lock.md): read before changing `src/gpu.rs` or who
   waits for a card.
 - [docs/low-compute-mode.md](docs/low-compute-mode.md): read before changing

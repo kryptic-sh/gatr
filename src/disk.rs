@@ -1,6 +1,6 @@
 //! The disk that a path is on: how busy it is, from two looks at its counters,
-//! and how much space is left on it. What cannot be read is "not measured",
-//! never a guess.
+//! and how much space is left on it (`space.rs` says when that is low). What
+//! cannot be read is "not measured", never a guess.
 //!
 //! [`Watch`] looks at the disks of a job and judges by its looks whether one is
 //! busy; what `gatr` makes of that is in `hold.rs`. A disk is busy when both the
@@ -19,7 +19,11 @@ use serde::{Serialize, Serializer};
 
 use crate::log::log;
 use crate::state;
-use crate::sys::{self, DiskCounters};
+use crate::sys::{self, DiskCounters, DiskSpace};
+
+mod space;
+
+pub use space::{LowSpace, human_bytes, is_low};
 
 /// How far apart the two looks are: too short for a person to notice, and long
 /// enough for many requests to finish. A request's time is counted only when
@@ -59,10 +63,12 @@ const DIRECTORY_VARS: [&str; 2] = ["CARGO_TARGET_DIR", "TMPDIR"];
 /// Test knob: the reading to take the disk to have, so that a test does not
 /// depend on where it runs. `LATENCY_MS IN_FLIGHT FREE_BYTES`, each a number or
 /// `-` (see [`parse_reading`]), then `some=PERCENT` for a pressure, which is not
-/// known without it. Or `@FILE`, a file with such a text that every look reads
-/// again: relative to the directory whose disk it is, if it is relative, so
-/// that each can have its own. Without the file nothing is measured. A load
-/// that is given takes as long to look at as one that is measured.
+/// known without it. `FREE_BYTES/SIZE_BYTES` gives the size of the filesystem
+/// too; without it nothing is used there, so its space is never low. Or
+/// `@FILE`, a file with such a text that every look reads again: relative to the
+/// directory whose disk it is, if it is relative, so that each can have its own.
+/// Without the file nothing is measured. A load that is given takes as long to
+/// look at as one that is measured.
 const TEST_DISK_VAR: &str = "GATR_TEST_DISK";
 
 /// What the disk did between two looks.
@@ -86,13 +92,13 @@ pub struct Load {
 pub struct Reading {
     /// `None` when not measured.
     pub load: Option<Load>,
-    /// The bytes this user may still write; `None` when not known.
-    pub free_bytes: Option<u64>,
+    /// `None` when not known.
+    pub space: Option<DiskSpace>,
 }
 
 const NOT_MEASURED: Reading = Reading {
     load: None,
-    free_bytes: None,
+    space: None,
 };
 
 /// The mean load of a disk of which a latency is known, or the least it can be.
@@ -257,15 +263,9 @@ pub struct Watch {
 }
 
 impl Watch {
-    /// The disks of the working directory and of those that
-    /// [`DIRECTORY_VARS`] name. May log.
+    /// The disks of [`directories`]. May log.
     pub fn new() -> Self {
-        let named = DIRECTORY_VARS.into_iter().filter_map(|variable| {
-            let path = state::env_nonempty(variable)?;
-            Some((Directory::Named(variable), PathBuf::from(path)))
-        });
-        let directories = iter::once((Directory::Working, PathBuf::from("."))).chain(named);
-        Self::of(directories, TestDisk::from_env().as_ref())
+        Self::of(directories(), TestDisk::from_env().as_ref())
     }
 
     fn of(
@@ -331,15 +331,25 @@ impl Watch {
     pub fn here(&self) -> Reading {
         let mut disks = self.disks.iter();
         let disk = disks.find(|disk| disk.directory == Directory::Working);
-        let free_bytes = match disk.map(|disk| &disk.source) {
-            Some(Source::Test(test)) => test.read().reading.free_bytes,
-            Some(Source::Counters(_)) | None => sys::free_space(Path::new(".")).ok(),
+        let space = match disk.map(|disk| &disk.source) {
+            Some(Source::Test(test)) => test.read().reading.space,
+            Some(Source::Counters(_)) | None => sys::disk_space(Path::new(".")).ok(),
         };
         Reading {
             load: disk.and_then(|disk| Some(disk.loads.last()?.1)),
-            free_bytes,
+            space,
         }
     }
+}
+
+/// The directories that a job started here works in: the working directory and
+/// those that [`DIRECTORY_VARS`] name.
+fn directories() -> impl Iterator<Item = (Directory, PathBuf)> {
+    let named = DIRECTORY_VARS.into_iter().filter_map(|variable| {
+        let path = state::env_nonempty(variable)?;
+        Some((Directory::Named(variable), PathBuf::from(path)))
+    });
+    iter::once((Directory::Working, PathBuf::from("."))).chain(named)
 }
 
 /// `path`, or the nearest directory above it that exists: a build directory is
@@ -446,7 +456,7 @@ fn parse_test_reading(text: &str) -> Option<TestReading> {
 /// measured, and one for the free space that it is not known.
 fn parse_reading(text: &str) -> Option<Reading> {
     let mut words = text.split_whitespace();
-    let [latency_ms, in_flight, free_bytes] = [words.next()?, words.next()?, words.next()?];
+    let [latency_ms, in_flight, space] = [words.next()?, words.next()?, words.next()?];
     if words.next().is_some() {
         return None;
     }
@@ -466,11 +476,18 @@ fn parse_reading(text: &str) -> Option<Reading> {
             })
         }
     };
-    let free_bytes = match free_bytes {
+    let space = match space {
         "-" => None,
-        bytes => Some(bytes.parse().ok()?),
+        space => {
+            let (free_bytes, size_bytes) = space.split_once('/').unwrap_or((space, space));
+            Some(DiskSpace {
+                free_bytes: free_bytes.parse().ok()?,
+                size_bytes: size_bytes.parse().ok()?,
+                read_only: false,
+            })
+        }
     };
-    Some(Reading { load, free_bytes })
+    Some(Reading { load, space })
 }
 
 /// A number that a disk can show: finite, and not negative.
@@ -604,7 +621,7 @@ mod tests {
 
     #[test]
     fn a_reading_is_set_only_by_three_numbers_or_dashes() {
-        let reading = |load: Option<(Option<f64>, f64)>, free_bytes| {
+        let reading = |load: Option<(Option<f64>, f64)>, space: Option<(u64, u64)>| {
             Some(Reading {
                 load: load.map(|(latency_ms, requests_in_flight)| Load {
                     latency_ms,
@@ -612,15 +629,20 @@ mod tests {
                     at_least_ms: (latency_ms.is_none() && requests_in_flight > 0.0)
                         .then_some(100.0),
                 }),
-                free_bytes,
+                space: space.map(|(free_bytes, size_bytes)| DiskSpace {
+                    free_bytes,
+                    size_bytes,
+                    read_only: false,
+                }),
             })
         };
         for (text, expected) in [
             (
                 "5.25 2.5 1024",
-                reading(Some((Some(5.25), 2.5)), Some(1024)),
+                reading(Some((Some(5.25), 2.5)), Some((1024, 1024))),
             ),
-            ("- 0 1024", reading(Some((None, 0.0)), Some(1024))),
+            ("- 0 1024", reading(Some((None, 0.0)), Some((1024, 1024)))),
+            ("- - 1024/4096", reading(None, Some((1024, 4096)))),
             ("- 7 -", reading(Some((None, 7.0)), None)),
             ("- - -", reading(None, None)),
             // A latency without the requests that had it.
@@ -628,6 +650,9 @@ mod tests {
             ("5.25 2.5", None),
             ("5.25 2.5 1024 1", None),
             ("5.25 2.5 -1", None),
+            ("- - 1024/", None),
+            ("- - /4096", None),
+            ("- - -/4096", None),
             ("x 2.5 1024", None),
             ("NaN 2.5 1024", None),
             ("inf 2.5 1024", None),

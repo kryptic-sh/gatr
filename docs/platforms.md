@@ -77,9 +77,10 @@ Windows nor the macOS arms: only CI checks them.
 
 ## Linux and macOS
 
-- The free space is what `statvfs` says an unprivileged user may use. A
-  filesystem that gives no size, such as `/proc`, has none. On macOS it is what
-  `statfs` says, as `statvfs` there counts blocks in 32 bits.
+- The free space is what `statvfs` says an unprivileged user may use, and the
+  size counts all blocks. A filesystem that gives no size, such as `/proc`, has
+  neither. On macOS they are what `statfs` says, as `statvfs` there counts
+  blocks in 32 bits.
 - A child counts as part of a job only if it started no earlier than its parent
   (`limit::job_members`), so a parent's pid that is reused during the look does
   not adopt the children of another process.
@@ -116,7 +117,8 @@ Windows nor the macOS arms: only CI checks them.
 
 ## Windows
 
-- The load of a disk is not measured yet, only its free space.
+- The load of a disk is not measured yet, only its free space. That and the size
+  are what `GetDiskFreeSpaceExW` gives for the user, so a quota counts.
 - A `LockFileEx` lock is freed when the process that took it dies, though a
   child still holds an inherited handle
   (`a_lock_outlives_its_taker_only_on_unix`), which is why a job runs in a job

@@ -12,9 +12,10 @@ and this project adheres to
 
 - `gatr status` shows the disk of the directory it runs in, and `--json` has it
   as `disk`: the mean time of a request (`latency_ms`), how many requests are in
-  flight (`requests_in_flight`) and the free space (`free_bytes`). It watches
-  the disk for a tenth of a second, so it takes that much longer. The first two
-  are measured on Linux only so far; macOS and Windows show the free space.
+  flight (`requests_in_flight`), the free space (`free_bytes`) and the size of
+  the filesystem (`size_bytes`). It watches the disk for a tenth of a second, so
+  it takes that much longer. The first two are measured on Linux only so far;
+  macOS and Windows show the free space and the size.
 - Jobs wait for a busy disk (Linux only so far). A medium or large job that
   could start waits while its disk is busy and another medium or large job runs,
   for 5 minutes and 30 seconds at most. It says so, and so does `gatr status`;
@@ -22,6 +23,10 @@ and this project adheres to
   which directory's disk is `busy`. `gatr limit disk off` turns this off for the
   machine. How it decides is in
   [Waiting for a busy disk](https://github.com/kryptic-sh/gatr/blob/main/docs/busy-disk.md).
+- A medium or large job says when it starts with little disk space left, for its
+  working directory, `CARGO_TARGET_DIR` or `TMPDIR`: less than 50 GiB, or less
+  than 5% of the filesystem if that is lower. It runs all the same.
+  `gatr status` marks low space too, and `--json` has it as `low` in `disk`.
 
 ## [0.3.1] - 2026-12-27
 

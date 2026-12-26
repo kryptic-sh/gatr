@@ -13,6 +13,8 @@ use std::path::Path;
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicI32, Ordering};
 
+use super::DiskSpace;
+
 /// The running command's pid while it may be signalled: set once it has
 /// started, cleared once it has exited and before it is reaped, so the pid
 /// always names that command (alive, or a zombie that still holds the pid).
@@ -272,25 +274,36 @@ pub fn raise_niceness(pid: Option<rustix::process::Pid>, niceness: i32) -> io::R
     Ok(true)
 }
 
-/// The bytes that this user may still write to the filesystem of `path`. An
-/// error too where that has no size, as `/proc`.
-pub fn free_space(path: &Path) -> io::Result<u64> {
+/// The space of the filesystem of `path`. An error too where that has no size,
+/// as `/proc`.
+pub fn disk_space(path: &Path) -> io::Result<DiskSpace> {
     // The statvfs of macOS counts blocks in 32 bits, too few for 16 TiB in
     // blocks of 4 KiB.
     #[cfg(target_os = "macos")]
-    let (blocks, available, block_bytes) = {
+    let (blocks, available, block_bytes, read_only) = {
         let stat = rustix::fs::statfs(path)?;
-        (stat.f_blocks, stat.f_bavail, u64::from(stat.f_bsize))
+        let read_only = stat.f_flags & libc::MNT_RDONLY as u32 != 0;
+        (
+            stat.f_blocks,
+            stat.f_bavail,
+            u64::from(stat.f_bsize),
+            read_only,
+        )
     };
     #[cfg(not(target_os = "macos"))]
-    let (blocks, available, block_bytes) = {
+    let (blocks, available, block_bytes, read_only) = {
         let stat = rustix::fs::statvfs(path)?;
-        (stat.f_blocks, stat.f_bavail, stat.f_frsize)
+        let read_only = stat.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY);
+        (stat.f_blocks, stat.f_bavail, stat.f_frsize, read_only)
     };
     if blocks == 0 {
         return Err(io::ErrorKind::Unsupported.into());
     }
-    Ok(available.saturating_mul(block_bytes))
+    Ok(DiskSpace {
+        free_bytes: available.saturating_mul(block_bytes),
+        size_bytes: blocks.saturating_mul(block_bytes),
+        read_only,
+    })
 }
 
 #[cfg(test)]
@@ -342,15 +355,27 @@ mod tests {
     }
 
     #[test]
-    fn the_free_space_of_a_directory_is_known() {
+    fn the_space_of_a_directory_is_known() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(free_space(dir.path()).unwrap() > 0);
-        assert!(free_space(&dir.path().join("missing")).is_err());
+        let space = disk_space(dir.path()).unwrap();
+        assert!(space.free_bytes > 0);
+        assert!(space.size_bytes >= space.free_bytes, "{space:?}");
+        assert!(!space.read_only, "{space:?}");
+        assert!(disk_space(&dir.path().join("missing")).is_err());
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn a_filesystem_without_a_size_is_not_said_to_be_full() {
-        assert!(free_space(Path::new("/proc")).is_err());
+        assert!(disk_space(Path::new("/proc")).is_err());
+    }
+
+    /// The system volume is sealed. Linux has a test of its own
+    /// (`linux/disk.rs`).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_system_volume_is_read_only() {
+        let space = disk_space(Path::new("/")).unwrap();
+        assert!(space.read_only, "/ has {space:?}");
     }
 }

@@ -110,6 +110,8 @@ impl Case {
             .env("USERPROFILE", &home)
             .env("LOCALAPPDATA", home.join("local"))
             .env("GATR_DIR", self.tmp.path().join("state"))
+            // Nothing is known of the disk, whatever it is like here.
+            .env("GATR_TEST_DISK", "- - -")
             .env_remove("GATR_JOB_ID")
             .env_remove("GATR_PERF_ID")
             .env_remove("PATHEXT")

@@ -3,7 +3,7 @@
 //! a command's exit status, the priority, CPU and process-listing calls a job's
 //! limits need, telling a network filesystem (`network_fs`), the machine's
 //! memory (`total_memory`), and a disk's counters (`Disk`), the wait for disks
-//! (`io_pressure_percent`) and free space (`free_space`). The only module
+//! (`io_pressure_percent`) and the space left (`disk_space`). The only module
 //! allowed `unsafe`.
 
 #[cfg(unix)]
@@ -50,6 +50,18 @@ pub struct DiskCounters {
     pub write_ms: u64,
     /// The requests in flight now.
     pub in_flight: u64,
+}
+
+/// How much of a filesystem this user can use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskSpace {
+    /// What this user may still write.
+    pub free_bytes: u64,
+    /// The whole size, what is used included.
+    pub size_bytes: u64,
+    /// Whether it is mounted read-only, so that nobody can write there. Always
+    /// `false` on Windows, where it would take another call to tell.
+    pub read_only: bool,
 }
 
 /// Only Linux tells it.

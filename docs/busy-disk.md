@@ -6,6 +6,8 @@ now waits for a while if its disk is busy and another medium or large job runs.
 The load of a disk is [measured on Linux only](platforms.md#the-disk) so far;
 where it is not measured, no job waits for it.
 
+No job waits for free space, but one [says when little is left](#low-space).
+
 ## Which jobs wait
 
 - **Medium and large jobs** wait, but only while another medium or large job
@@ -81,11 +83,35 @@ gatr: waiting: the disk of the working directory is busy (20.00 ms a request, 8.
 `gatr limit disk on` turns it on again. Without either it is on. If the file
 that keeps this is damaged, it is on, and `gatr status` says so.
 
+## Low space
+
+A medium or large job says so if little space is left as it starts, for its
+working directory or for the directories in `CARGO_TARGET_DIR` and `TMPDIR`. It
+names the first of them that is low, and runs all the same:
+
+```
+gatr: low disk space: 32.3 GiB left for CARGO_TARGET_DIR; delete build output and temporary files that you no longer need
+```
+
+Space is low when less than 50 GiB is free, or less than 5% of the filesystem if
+that is lower, as it is on one under 1000 GiB. That is early on purpose: one
+build from scratch can take tens of GiB, and several sessions fill a disk within
+hours. What counts is the space that you may still use. Nothing is said where
+that is not known, or of a filesystem that is mounted read-only, which `gatr`
+cannot tell on Windows. Small jobs, jobs
+[inside a job](locking.md#jobs-inside-jobs) and measurements say nothing either.
+This works on every system, and `gatr limit disk off` does not change it.
+
+`gatr status` says `which is low` in its `disk` line, for the directory it runs
+in.
+
 ## A mount that does not answer
 
-To find the disk, a medium or large job that starts beside another one looks at
-the working directory and at the directories in `CARGO_TARGET_DIR` and `TMPDIR`,
-and `gatr status` does so on every call. If one of them is on a network mount
-whose server is gone, that look can hang until the mount answers. It holds no
-lock then, so other jobs go on: a job that hangs loses its place once it
-[counts as stopped](locking.md#a-waiting-process-that-is-stopped).
+A medium or large job looks at the working directory and at the directories in
+`CARGO_TARGET_DIR` and `TMPDIR`: to find their disks while another such job
+runs, and for the space left as it starts. `gatr status` does so on every call.
+If one of them is on a network mount whose server is gone, that look can hang
+until the mount answers. It holds no lock then that every job needs, so other
+jobs go on. One that hangs while it waits loses its place once it
+[counts as stopped](locking.md#a-waiting-process-that-is-stopped). One that
+hangs as it starts counts as running, as it would if its command hung there.

@@ -1,6 +1,7 @@
-//! The disk that `gatr status` shows, that of the directory it is asked in, and
-//! the jobs that wait while theirs is busy. The load comes from a file `disk` in
-//! the directory a job runs in, so that no test depends on the disk here.
+//! The disk that `gatr status` shows, that of the directory it is asked in, the
+//! jobs that wait while theirs is busy, and those that say that little space is
+//! left. The readings come from a file `disk` in the directory a job runs in, so
+//! that no test depends on the disk here.
 
 use super::*;
 use sizes::finish;
@@ -30,31 +31,43 @@ impl Env {
 fn status_shows_the_load_and_the_free_space_of_the_disk_and_what_is_not_measured() {
     let e = Env::new();
     let gib = 1_u64 << 30;
-    for (set, line, latency_ms, in_flight, free_bytes) in [
+    for (set, line, latency_ms, in_flight, space, low) in [
         (
             format!("12.345 4.06 {}", gib * 5 / 2),
             "disk: 12.35 ms a request, 4.1 in flight, 2.5 GiB free",
             Some(12.345),
             Some(4.06),
-            Some(gib * 5 / 2),
+            Some((gib * 5 / 2, gib * 5 / 2)),
+            Some(false),
+        ),
+        (
+            format!("- 0 {}/{}", gib * 5 / 2, gib * 1000),
+            "disk: no requests, 2.5 GiB free, which is low",
+            None,
+            Some(0.0),
+            Some((gib * 5 / 2, gib * 1000)),
+            Some(true),
         ),
         (
             format!("- 0 {gib}"),
             "disk: no requests, 1.0 GiB free",
             None,
             Some(0.0),
-            Some(gib),
+            Some((gib, gib)),
+            Some(false),
         ),
         (
             "- 7.5 0".to_owned(),
-            "disk: no request finished, 7.5 in flight, 0.0 GiB free",
+            "disk: no request finished, 7.5 in flight, 0.0 MiB free",
             None,
             Some(7.5),
-            Some(0),
+            Some((0, 0)),
+            Some(false),
         ),
         (
             "- - -".to_owned(),
             "disk: load not measured, free space not known",
+            None,
             None,
             None,
             None,
@@ -69,7 +82,9 @@ fn status_shows_the_load_and_the_free_space_of_the_disk_and_what_is_not_measured
         let expected = serde_json::json!({
             "latency_ms": latency_ms,
             "requests_in_flight": in_flight,
-            "free_bytes": free_bytes,
+            "free_bytes": space.map(|(free_bytes, _)| free_bytes),
+            "size_bytes": space.map(|(_, size_bytes)| size_bytes),
+            "low": low,
             "busy": busy.then_some("working-directory"),
             "limit": "on",
             "damaged": false,
@@ -78,7 +93,7 @@ fn status_shows_the_load_and_the_free_space_of_the_disk_and_what_is_not_measured
     }
 }
 
-/// The real disk here, whatever it is: all three figures are in `--json`, the
+/// The real disk here, whatever it is: every figure is in `--json`, the
 /// free space is known, and the load is that of no other system than Linux.
 #[test]
 fn the_disk_here_is_read_and_a_damaged_test_variable_changes_nothing() {
@@ -90,8 +105,21 @@ fn the_disk_here_is_read_and_a_damaged_test_variable_changes_nothing() {
                 None => cmd.env_remove(DISK),
             };
         });
-        assert!(line.ends_with(" GiB free"), "{line}");
-        assert!(json["free_bytes"].as_u64().unwrap() > 0, "{json:#}");
+        let bytes = |figure| json[figure].as_u64().unwrap();
+        // Little space may be left here.
+        let unit = if bytes("free_bytes") < 1 << 30 {
+            "MiB"
+        } else {
+            "GiB"
+        };
+        let low = if json["low"].as_bool().unwrap() {
+            ", which is low"
+        } else {
+            ""
+        };
+        assert!(line.ends_with(&format!(" {unit} free{low}")), "{line}");
+        assert!(bytes("free_bytes") > 0, "{json:#}");
+        assert!(bytes("size_bytes") >= bytes("free_bytes"), "{json:#}");
         for figure in ["latency_ms", "requests_in_flight"] {
             let figure = json.get(figure).expect("each figure, measured or not");
             assert!(figure.is_null() || figure.as_f64().unwrap() >= 0.0);
@@ -117,6 +145,8 @@ fn where_there_is_no_disk_status_says_so_and_does_not_fail() {
         "latency_ms": null,
         "requests_in_flight": null,
         "free_bytes": null,
+        "size_bytes": null,
+        "low": null,
         "busy": null,
         "limit": "on",
         "damaged": false,
@@ -594,4 +624,94 @@ fn jobs_that_arrive_together_on_a_free_disk_do_not_wait_a_poll_for_each_other() 
     for name in names {
         assert!(!e.logged(name, "waiting: "), "{}", e.log(name));
     }
+}
+
+/// What a job says that starts with little space left.
+const LOW: &str = "gatr: low disk space: ";
+
+/// 3 GiB left of 1000.
+const LOW_SPACE: &str = "- - 3221225472/1073741824000";
+
+#[test]
+fn a_medium_or_large_job_says_once_that_little_space_is_left_and_runs() {
+    let e = Env::new();
+    let says = |directory| {
+        format!(
+            "{LOW}3.0 GiB left for {directory}; \
+             delete build output and temporary files that you no longer need\n"
+        )
+    };
+    let elsewhere = e.home.join("elsewhere");
+    e.set_disk(&elsewhere, Some(LOW_SPACE));
+    for (size, variable) in [
+        ("medium", None),
+        ("large", None),
+        ("medium", Some("CARGO_TARGET_DIR")),
+        ("large", Some("TMPDIR")),
+    ] {
+        let here = if variable.is_none() { LOW_SPACE } else { FREE };
+        e.set_disk(&e.work(), Some(here));
+        let mut cmd = e.at_work(e.gatr_helper(&["job", "--size", size, "--"], "count", "job"));
+        if let Some(variable) = variable {
+            cmd.env(variable, elsewhere.join("not/made"));
+        }
+        assert_eq!(e.run("job", cmd), 0, "{}", e.log("job"));
+        let log = e.log("job");
+        assert!(
+            log.contains(&says(variable.unwrap_or("the working directory"))),
+            "{log}"
+        );
+        assert_eq!(log.matches(LOW).count(), 1, "{log}");
+    }
+}
+
+#[test]
+fn nothing_is_said_of_space_that_is_enough_or_not_known_nor_by_other_work() {
+    let e = Env::new();
+    e.set_disk(&e.work(), Some(LOW_SPACE));
+    let outer = e.bg_at_work(&["job", "--size", "small"], "outer");
+    e.wait_until("the outer job starts", || e.started("outer"));
+    let id = e.status_json()["jobs"][0]["id"].clone();
+    let large = &["job", "--size", "large", "--"][..];
+    let enough = "- - 1072668082176/1073741824000";
+    for (name, args, space, parent) in [
+        (
+            "small",
+            &["job", "--size", "small", "--"][..],
+            LOW_SPACE,
+            None,
+        ),
+        // A process that has left its job.
+        ("nested", large, LOW_SPACE, id.as_str()),
+        ("enough", large, enough, None),
+        ("unknown", large, "- - -", None),
+    ] {
+        e.set_disk(&e.work(), Some(space));
+        let mut cmd = e.at_work(e.gatr_helper(args, "count", name));
+        if let Some(parent) = parent {
+            cmd.env("GATR_JOB_ID", parent);
+        }
+        assert_eq!(e.run(name, cmd), 0, "{}", e.log(name));
+        assert!(!e.logged(name, LOW), "{}", e.log(name));
+    }
+    finish(&e, outer, "outer");
+    e.set_disk(&e.work(), Some(LOW_SPACE));
+    let inside = ["perf", "--", env!("CARGO_BIN_EXE_gatr"), "job", "--"];
+    let cmd = e.at_work(e.gatr_helper(&inside, "count", "inside"));
+    assert_eq!(e.run("inside", cmd), 0, "{}", e.log("inside"));
+    assert!(!e.logged("inside", LOW), "{}", e.log("inside"));
+}
+
+#[test]
+fn a_job_that_waited_goes_by_the_space_that_is_left_when_it_starts() {
+    let e = Env::new();
+    let running = e.running_at_work();
+    let held = e.held_at_work("large", "held");
+    e.set_disk(&e.work(), Some("0.1 0 3221225472/1073741824000"));
+    e.wait_until("it starts", || e.started("held"));
+    let log = e.log("held");
+    let [waited, said] = [HELD, LOW].map(|line| log.find(line));
+    assert!(waited.is_some() && waited < said, "{log}");
+    finish(&e, held, "held");
+    finish(&e, running, "running");
 }

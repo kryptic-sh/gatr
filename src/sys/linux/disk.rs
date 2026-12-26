@@ -202,8 +202,8 @@ mod tests {
     use crate::state;
 
     /// Set where the disk under this crate has to be one whose load can be read,
-    /// as in CI's Linux job, so that the test of that fails there rather than
-    /// checking nothing.
+    /// and some local mount one that can be asked, as in CI's Linux job, so that
+    /// the tests of that fail there rather than checking nothing.
     const REQUIRE_DISK: &str = "GATR_TEST_REQUIRE_DISK";
 
     const NVME0N1: Disk = Disk {
@@ -365,6 +365,60 @@ mod tests {
         ] {
             let found = mount_source(mountinfo, id);
             assert_eq!(found.as_deref(), source.map(Path::new), "{id}");
+        }
+    }
+
+    /// Filesystems that answer at once, unlike one on a network or in FUSE.
+    const LOCAL: &[&[u8]] = &[
+        b"btrfs",
+        b"erofs",
+        b"ext4",
+        b"iso9660",
+        b"overlay",
+        b"squashfs",
+        b"tmpfs",
+        b"vfat",
+        b"xfs",
+    ];
+
+    /// Of every local mount here that can be asked. Which are read-only depends
+    /// on the machine: with systemd often some below `/run/credentials`. Where
+    /// there is none to ask, as in a plain chroot or before Linux 5.8, it passes
+    /// with a note, unless [`REQUIRE_DISK`] is set.
+    #[test]
+    fn a_filesystem_is_read_only_if_its_mount_or_its_superblock_is() {
+        let mountinfo = || fs::read("/proc/self/mountinfo").unwrap();
+        let mut compared = 0;
+        for line in mountinfo().split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            let fields: Vec<_> = line.split(|&b| b == b' ').collect();
+            let dash = fields.iter().position(|field| *field == b"-").unwrap();
+            if !LOCAL.contains(&fields[dash + 1]) {
+                continue;
+            }
+            let point = PathBuf::from(OsString::from_vec(unescape(fields[4])));
+            // Another mount can hide this one, or take its place meanwhile, even
+            // with the same id.
+            let is_there = || {
+                statx(CWD, &point, AtFlags::empty(), StatxFlags::MNT_ID)
+                    .is_ok_and(|stat| stat.stx_mnt_id.to_string().as_bytes() == fields[0])
+                    && mountinfo().split(|&b| b == b'\n').any(|now| now == line)
+            };
+            let before = is_there();
+            let space = crate::sys::disk_space(&point);
+            let Some(space) = space.ok().filter(|_| before && is_there()) else {
+                continue;
+            };
+            let read_only = [fields[5], fields[dash + 3]]
+                .iter()
+                .any(|options| options.split(|&b| b == b',').any(|option| option == b"ro"));
+            let line = String::from_utf8_lossy(line);
+            assert_eq!(space.read_only, read_only, "{line}");
+            compared += 1;
+        }
+        if compared == 0 {
+            let note = "not checked: no local mount could be asked";
+            assert!(state::env_nonempty(REQUIRE_DISK).is_none(), "{note}");
+            eprintln!("{note}");
         }
     }
 

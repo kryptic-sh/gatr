@@ -6,6 +6,7 @@ use std::process::Command;
 use super::enclosing::Enclosing;
 use super::{Status, setup};
 use crate::budget::{Admitted, Place};
+use crate::disk::LowSpace;
 use crate::exit;
 use crate::gate::{self, Job, JobView};
 use crate::gpu::Gpu;
@@ -95,6 +96,13 @@ pub fn job(
         ..identity::owner(id.clone(), host, what, command)
     };
     let Admitted { job: entry, place } = gate::enter_job(&paths, &owner)?;
+    // Only now, as the space can go while the job waits. Nothing is held but its
+    // own entry.
+    if owner.lane().is_some()
+        && let Some(low) = LowSpace::find()
+    {
+        log!("{low}");
+    }
     // The command keeps the entry alive too, so that it outlives this
     // process if it is killed, for as long as the command runs.
     let status = run::run(command, |cmd| {
