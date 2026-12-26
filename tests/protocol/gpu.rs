@@ -381,6 +381,41 @@ fn a_session_keeps_its_turn_for_a_card_while_its_other_jobs_run() {
 }
 
 #[test]
+fn a_job_waiting_for_a_card_in_use_says_when_it_stops_being_next_and_is_again() {
+    let e = Env::new();
+    let holder = e.running_gpu("holder", "small", "--gpu=a");
+    let waits = e.waiting_gpu("waits", "small", "--gpu=a");
+    let next = "; no waiting job goes before this one\n";
+    let not_next = "; 1 waiting job(s) go before this one\n";
+    assert!(e.logged("waits", next), "{}", e.log("waits"));
+    let high = |name: &str| {
+        let args = ["job", "--size", "small", "--priority", "high", "--gpu=a"];
+        let idx = e.bg_gate(&[&args[..], &["--what", name, "--"]].concat(), name);
+        e.wait_until("it waits", || e.logged(name, "waiting: "));
+        idx
+    };
+    let one = high("one");
+    e.wait_until("it says that it is not next", || {
+        e.logged("waits", not_next)
+    });
+    let said = e.log("waits");
+    let two = high("two");
+    e.stays_false("it said that one more came", || e.log("waits") != said);
+
+    // Of the same priority as those two, it goes first: it came first.
+    let id = e.waiter("waits")["id"].as_str().unwrap().to_owned();
+    assert_eq!(e.run_gatr("priority", &["priority", &id, "high"]), 0);
+    e.wait_until("it says that it is next again", || {
+        e.log("waits").matches(next).count() == 2
+    });
+    finish(&e, holder, "holder");
+    for (idx, name) in [(waits, "waits"), (one, "one"), (two, "two")] {
+        e.wait_until("it runs in its turn", || e.started(name));
+        finish(&e, idx, name);
+    }
+}
+
+#[test]
 fn a_gpu_job_runs_inside_an_acquired_measurement() {
     let e = Env::new();
     let id = e.acquire(&[]);

@@ -33,12 +33,6 @@ pub fn job(
     {
         return Err(refuse_uncovered(gpu, outer));
     }
-    // Already covered (a build script wrapping its own steps, or a job run by
-    // a measurement): registering again would deadlock against a measurement
-    // waiting on the outer entry. Only a process that is part of the job is
-    // covered; one that left it (closed `GATR_JOB_FD`) registers, and if the
-    // outer job waits for it while a measurement drains, both wait until the
-    // measurement's `--drain` gives up.
     // What a job that is part of another gives for nothing.
     let ignored = [
         size.map(|size| format!("--size {size}")),
@@ -48,6 +42,12 @@ pub fn job(
     .flatten()
     .collect::<Vec<_>>()
     .join(" ");
+    // Already covered (a build script wrapping its own steps, or a job run by
+    // a measurement): registering again would deadlock against a measurement
+    // waiting on the outer entry. Only a process that is part of the job is
+    // covered; one that left it (closed `GATR_JOB_FD`) registers, and if the
+    // outer job waits for it while a measurement drains, both wait until the
+    // measurement's `--drain` gives up.
     if let Some(outer) = enclosing.part_of {
         if !ignored.is_empty() {
             log!("ignoring {ignored}: this is part of {outer}");

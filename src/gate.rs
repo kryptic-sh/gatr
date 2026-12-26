@@ -788,7 +788,8 @@ impl WaitLog {
         let key = match why {
             Waiting::Behind { .. } => "behind".to_owned(),
             Waiting::Full { running, limit, .. } => format!("full {running} {limit}"),
-            Waiting::CardHeld { id, .. } => format!("held {id}"),
+            // It may be next for the card, and says when that changes.
+            Waiting::CardHeld { id, .. } => format!("held {id} {}", ahead == 0),
             Waiting::CardAwaited { .. } => "awaited".to_owned(),
         };
         if self.last.as_ref() == Some(&key) {

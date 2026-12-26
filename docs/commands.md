@@ -28,8 +28,9 @@ gatr limit large [N | off]
 Runs a command as heavy work, and exits with the command's status. The job waits
 for its turn first, if it has to. Then it says what it waits for and how many
 waiting jobs go before it, and once how to change its
-[priority](#gatr-priority). It speaks again when it waits for something else,
-but not each time the queue before it moves: `gatr status` shows that.
+[priority](#gatr-priority). It speaks again when it waits for something else, or
+becomes or stops being the next one for a graphics card in use, but not each
+time the queue before it moves: `gatr status` shows that.
 
 - `--size` says what the job costs the machine. Without it the job is medium,
   and says so.
