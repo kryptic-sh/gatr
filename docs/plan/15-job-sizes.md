@@ -177,7 +177,11 @@ with the owner's examples as the usual case.
   [backlog](../backlog/desktop-session-room.md).
 - From the sessions' input (2026-12-26), for later: a group whose jobs run one
   at a time, for steps that share a build directory; pausing a session's own
-  queue; a GPU lock ([phase 09](09-gpu-lock.md)), asked for by the infr session.
+  queue; `gatr stop ID` for one's own job, as stopping the script around a
+  `gatr job` leaves the job running; a GPU lock ([phase 09](09-gpu-lock.md)),
+  asked for by both infr sessions. Until that lock exists the README and the
+  agent rules say that GPU work is never small, since any number of small jobs
+  run at once, and that sizes do not keep two GPU jobs apart.
 - Hybrid CPUs and SMT: which cores a share lands on can change a job's speed.
   State it in the README.
 - Work in a container daemon is outside the job's process tree, so CPU limits do
