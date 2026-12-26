@@ -75,10 +75,11 @@ and this project adheres to
   refuses GPU jobs and makes waiting ones give up (exit 5), and
   `gatr mode low-compute` names those that go on.
 - `gatr status` begins with whether a new small, medium, large and GPU job of
-  the caller's session would start now, and if not, why. `--json` has it as
-  `new_job`, and gains `now`, `waiting` for each lane, `yours` for each job and
-  waiter, and `position`, `effective_priority`, `waits_for` and `jobs_ahead` for
-  each waiter.
+  the caller's session would start now, and if not, why. Inside a job or a
+  measurement it answers for a job there, which is part of it. `--json` has it
+  as `new_job`, and gains `now`, `waiting` for each lane, `yours` for each job
+  and waiter, and `position`, `effective_priority`, `waits_for` and `jobs_ahead`
+  for each waiter.
 - A waiting job says how many waiting jobs go before it, and once, how to see
   the queue and change its priority.
 - While GPU jobs run or wait, `gatr status` has a line for every graphics card

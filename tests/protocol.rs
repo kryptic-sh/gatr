@@ -2061,7 +2061,7 @@ fn damaged_job_records_never_panic() {
     for bytes in damaged {
         fs::write(&path, bytes).unwrap();
         let status = e.status();
-        assert!(status.contains("(registering)"), "{status}");
+        assert!(status.contains("(its entry cannot be read)"), "{status}");
         assert!(e.status_json()["jobs"][0]["record"].is_null());
         assert_eq!(e.run_gatr("clean", &["clean"]), 0, "{}", e.log("clean"));
         assert!(path.exists(), "clean removed a running job's description");

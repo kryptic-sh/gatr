@@ -5,7 +5,8 @@
 use std::borrow::Cow;
 
 use super::{
-    CardView, EntryState, JobEntry, LaneView, NewJob, PerfState, QueueEntry, Report, WaitsFor,
+    CardView, EntryState, Inside, JobEntry, LaneView, NewJob, PerfState, QueueEntry, Report,
+    WaitsFor,
 };
 use crate::gpu::Gpu;
 use crate::mode::Mode;
@@ -27,12 +28,14 @@ const CUT: &str = "...";
 
 /// A cell with nothing to say.
 const NONE: &str = "-";
+/// Why a running job that says nothing of itself is in the way.
+const UNREADABLE: &str = "a running job's entry cannot be read, so it counts as";
 /// A cell of an entry whose record cannot be read.
 const UNKNOWN: &str = "?";
 
 pub(super) fn human(report: &Report) -> String {
-    let mut s = String::from("Would a new job of yours start now, at normal priority?\n");
     let new_job = &report.new_job;
+    let mut s = question(new_job.inside.as_ref());
     for (name, job, lane) in [
         ("small:", &new_job.small, None),
         ("medium:", &new_job.medium, Some(Lane::Medium)),
@@ -40,7 +43,7 @@ pub(super) fn human(report: &Report) -> String {
         ("gpu:", &new_job.gpu, None),
     ] {
         let lane = lane.map(|lane| (lane, report.lanes.of(lane)));
-        s.push_str(&format!("  {name:<8}{}\n", new_job_said(job, lane)));
+        s.push_str(&format!("  {name:<8}{}\n", new_job_said(job, lane, report)));
     }
     s.push_str(&format!("mode: {}\n", report.mode));
     s.push_str(&perf_lines(report));
@@ -99,29 +102,68 @@ pub(super) fn human(report: &Report) -> String {
     s
 }
 
+/// What the first lines answer, for a job started `inside` another, if it is.
+fn question(inside: Option<&Inside>) -> String {
+    let Some(inside) = inside else {
+        return "Would a new job of yours start now, at normal priority?\n".to_owned();
+    };
+    let outer = format!("{} {}", inside.kind.name(), sanitize(&inside.id));
+    if inside.left {
+        format!(
+            "Would a new job started here start now? It is nested in {outer}, and takes no place:\n"
+        )
+    } else {
+        format!(
+            "Would a new job started here start now? It is part of {outer}, whatever its size:\n"
+        )
+    }
+}
+
 /// `yes`, or `no, ` and why: `lane` is the job's, if it has one.
-fn new_job_said(job: &NewJob, lane: Option<(Lane, &LaneView)>) -> String {
+fn new_job_said(job: &NewJob, lane: Option<(Lane, &LaneView)>, report: &Report) -> String {
     let Some(waits_for) = job.waits_for else {
         return "yes".to_owned();
+    };
+    let on = || job.waiting_on.as_deref().map_or(UNKNOWN.into(), sanitize);
+    let why = match waits_for {
+        WaitsFor::NormalMode => "low compute mode refuses GPU jobs".to_owned(),
+        WaitsFor::OuterGpu => format!(
+            "refused: job {} is not known to hold every graphics card (start that one with `{}`)",
+            on(),
+            Gpu::Every.flag()
+        ),
+        WaitsFor::PerfLock => "a measurement holds the perf lock".to_owned(),
+        WaitsFor::CardHeld => {
+            let holder = report
+                .jobs
+                .iter()
+                .find(|j| Some(&j.id) == job.waiting_on.as_ref());
+            if holder.is_some_and(|holder| holder.record.is_none()) {
+                format!("{UNREADABLE} holding every graphics card")
+            } else {
+                "a running job holds a graphics card".to_owned()
+            }
+        }
+        WaitsFor::Place => match lane {
+            Some((_, view)) if view.unreadable > 0 => format!("{UNREADABLE} filling the lane"),
+            Some((lane, view)) => {
+                format!("{} of {} {lane} job(s) running", view.running, view.limit)
+            }
+            None => "its lane is full".to_owned(),
+        },
+        // The jobs that go before it say it all.
+        WaitsFor::Jobs | WaitsFor::CardAwaited | WaitsFor::Measurement => String::new(),
     };
     let ahead = match job.jobs_ahead {
         0 => String::new(),
         n => format!("{n} waiting job(s) go before it"),
     };
-    let why = match (waits_for, lane) {
-        (WaitsFor::NormalMode, _) => "low compute mode refuses GPU jobs".to_owned(),
-        (WaitsFor::PerfLock, _) => "a measurement holds the perf lock".to_owned(),
-        (WaitsFor::CardHeld, _) => "a running job holds a graphics card".to_owned(),
-        (WaitsFor::Place, Some((lane, view))) => {
-            format!("{} of {} {lane} job(s) running", view.running, view.limit)
-        }
-        _ => return format!("no, {ahead}"),
-    };
-    if ahead.is_empty() {
-        format!("no, {why}")
+    let both = if why.is_empty() || ahead.is_empty() {
+        ""
     } else {
-        format!("no, {why}, and {ahead}")
-    }
+        ", and "
+    };
+    format!("no, {why}{both}{ahead}")
 }
 
 /// Who holds the measurement lock, and until when at most.
@@ -137,9 +179,17 @@ fn perf_lines(report: &Report) -> String {
                 PerfState::Released => " [released: its holder is letting go]".to_owned(),
                 _ => String::new(),
             };
+            let [agent, session, repo] = who(&r.owner);
+            let what = match cut(&sanitize(&r.owner.what), WHAT_MAX_CHARS).as_ref() {
+                "" => String::new(),
+                what => format!(": {what}"),
+            };
             format!(
-                "perf: held by {}{tag}\n  since {}, {}, pid {}, {} priority{}\n  $ {}\n",
-                r.owner.describe(),
+                "perf: held by {} ({}, session {}) in {}{what}{tag}\n  since {}, {}, pid {}, {} priority{}\n  $ {}\n",
+                agent,
+                sanitize(&r.owner.id),
+                session,
+                repo,
                 time::iso8601(r.owner.started),
                 r.held_until(),
                 r.owner.pid,
@@ -174,23 +224,38 @@ fn lane_line(lane: Lane, view: &LaneView, mode: Mode) -> String {
     } else {
         ""
     };
-    let over = if view.over {
-        " [OVER: more run than the limit; none starts until fewer do]"
+    // One that cannot be read counts for as many as the limit allows.
+    let over = if view.unreadable > 0 {
+        format!(" [FULL: {UNREADABLE} filling the lane]")
+    } else if view.over {
+        " [OVER: more run than the limit; none starts until fewer do]".to_owned()
     } else {
-        ""
+        String::new()
     };
+    let unreadable = u64::try_from(view.unreadable).unwrap_or(u64::MAX);
+    let known = view
+        .running
+        .saturating_sub(unreadable.saturating_mul(view.limit.into()));
     format!(
-        "{lane}: {} of {} running{source}, {} waiting{damaged}{over}\n",
-        view.running, view.limit, view.waiting
+        "{lane}: {known} of {} running{source}, {} waiting{damaged}{over}\n",
+        view.limit, view.waiting
     )
 }
 
 /// `gpu, card a: a job would wait; held for 12m by claude in o/r; wanted by #2, #5`.
 fn card_line(view: &CardView, report: &Report) -> String {
-    let now = match (report.mode, view.starts_now) {
-        (Mode::LowCompute, _) => "refused in low compute mode",
-        (Mode::Normal, true) => "a job would start now",
-        (Mode::Normal, false) => "a job would wait",
+    let now = match view.waits_for {
+        None => "a job would start now",
+        Some(WaitsFor::NormalMode) => "refused in low compute mode",
+        Some(WaitsFor::OuterGpu) => "refused inside this job",
+        Some(
+            WaitsFor::PerfLock
+            | WaitsFor::Measurement
+            | WaitsFor::Jobs
+            | WaitsFor::Place
+            | WaitsFor::CardHeld
+            | WaitsFor::CardAwaited,
+        ) => "a job would wait",
     };
     let list = |what: &str, items: Vec<String>| {
         if items.is_empty() {
@@ -225,7 +290,7 @@ fn job_row(job: &JobEntry, now: u64) -> [String; 10] {
     };
     let Some(owner) = &job.record else {
         let mut row = [UNKNOWN; 10].map(str::to_owned);
-        row[9] = format!("{tag}{} (registering)", sanitize(&job.id));
+        row[9] = format!("{tag}{} (its entry cannot be read)", sanitize(&job.id));
         return row;
     };
     let [agent, session, repo] = who(owner);
@@ -293,7 +358,8 @@ fn waits_for_said(waiter: &QueueEntry, owner: &Owner, report: &Report) -> String
     let card = || owner.gpu.as_ref().map_or_else(String::new, gpu_name);
     match waiter.waits_for {
         None => "nothing, starts next".to_owned(),
-        Some(WaitsFor::NormalMode) => "normal mode".to_owned(),
+        // Refused, not made to wait: no waiter has these.
+        Some(WaitsFor::NormalMode | WaitsFor::OuterGpu) => UNKNOWN.to_owned(),
         Some(WaitsFor::PerfLock) => "the perf lock".to_owned(),
         Some(WaitsFor::Measurement | WaitsFor::Jobs) => place(),
         Some(WaitsFor::Place) => format!("a {} place", size_said(waiter.size)),
@@ -384,6 +450,10 @@ fn cut(text: &str, max: usize) -> Cow<'_, str> {
 
 /// `rows` in columns under `header`, two spaces in; nothing without rows. The
 /// last column is as long as it is: free text there moves no other.
+///
+/// Every character counts as one column. A terminal draws some as two (CJK,
+/// emoji) or none (combining marks), so a row with those in a name is shifted:
+/// their widths need a table that std does not have.
 fn table<const N: usize>(header: [&str; N], rows: impl Iterator<Item = [String; N]>) -> String {
     let rows: Vec<_> = std::iter::once(header.map(str::to_owned))
         .chain(rows)
@@ -423,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn the_columns_of_a_table_line_up_whatever_the_cells_hold() {
+    fn a_table_pads_each_column_to_the_most_characters_in_it() {
         let row = |cells: [&str; 3]| cells.map(str::to_owned);
         let rows = [row(["1", "\u{e9}t\u{e9}s", "x y"]), row(["22", "b", ""])];
         assert_eq!(

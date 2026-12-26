@@ -27,8 +27,9 @@ gatr limit large [N | off]
 
 Runs a command as heavy work, and exits with the command's status. The job waits
 for its turn first, if it has to. Then it says what it waits for and how many
-waiting jobs go before it, again when that changes, and once how to change its
-[priority](#gatr-priority).
+waiting jobs go before it, and once how to change its
+[priority](#gatr-priority). It speaks again when it waits for something else,
+but not each time the queue before it moves: `gatr status` shows that.
 
 - `--size` says what the job costs the machine. Without it the job is medium,
   and says so.
@@ -133,7 +134,10 @@ From the top:
 
 - **Would a new job start now:** the answer for a job of each size, and for a
   small one with `--gpu`, and if it is no, why. They are for a job of the
-  session that asks, started outside any other job.
+  session that asks, started where `gatr status` runs. Inside a job or a
+  measurement the first line names that: a job there is part of it and starts at
+  once, but with `--gpu` only if
+  [the outer job holds the card](gpu-lock.md#inside-a-job-or-a-measurement).
 - **`mode`**, and **`perf`**: who holds the measurement lock, and until when at
   most.
 - **`medium`** and **`large`**: how many jobs of that size run, how many may,
@@ -155,30 +159,31 @@ characters are removed from what jobs recorded about themselves.
 control characters are escaped, not removed. Times are Unix seconds, `now` among
 them.
 
-| Field     | What it holds                                                                                                                                                                                                 |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `new_job` | `small`, `medium`, `large` and `gpu`, each with `starts_now`, `waits_for`, `waiting_on` and `jobs_ahead`                                                                                                      |
-| `mode`    | `normal` or `low-compute`                                                                                                                                                                                     |
-| `perf`    | `state` (`free` when nobody holds the lock), `deadline` (when jobs stop waiting for it) and the holder's `record`                                                                                             |
-| `lanes`   | `medium` and `large`, each with its `limit`, the limit `set` or null, `running`, `waiting`, `over` (more run than it allows) and `damaged`                                                                    |
-| `gpu`     | a list, every card first: `card` (null for every card), `starts_now`, `held_by` (`id` and `since`) and `waiting` (ids)                                                                                        |
-| `jobs`    | a list: `id`, `state` (`running`, `stale` or `unknown`), `yours`, `size`, `priority` and `record`                                                                                                             |
-| `queue`   | a list: `id`, `position`, `kind` (`job` or `measurement`), `yours`, `stalled`, `waits_for`, `waiting_on`, `jobs_ahead`, `size`, `priority`, `effective_priority` (as waiting raised it), `since` and `record` |
+| Field     | What it holds                                                                                                                                                                                                                                                                    |
+| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `new_job` | `small`, `medium`, `large` and `gpu`, each with `starts_now`, `waits_for`, `waiting_on` and `jobs_ahead`; and `inside`: null, or the job or measurement it would be part of, with `kind`, `id` and `left` (the caller has left that job: a new one still waits for measurements) |
+| `mode`    | `normal` or `low-compute`                                                                                                                                                                                                                                                        |
+| `perf`    | `state` (`free` when nobody holds the lock), `deadline` (when jobs stop waiting for it) and the holder's `record`                                                                                                                                                                |
+| `lanes`   | `medium` and `large`, each with its `limit`, the limit `set` or null, `running`, `waiting`, `over` (more run than it allows), `damaged` (its file), and `unreadable` (running jobs whose entry cannot be read; each counts in `running` as many times as the limit)              |
+| `gpu`     | a list, every card first: `card` (null for every card), `starts_now`, `waits_for`, `held_by` (`id` and `since`) and `waiting` (ids)                                                                                                                                              |
+| `jobs`    | a list: `id`, `state` (`running`, `stale` or `unknown`), `yours`, `size`, `priority` and `record`                                                                                                                                                                                |
+| `queue`   | a list: `id`, `position`, `kind` (`job` or `measurement`), `yours`, `stalled`, `waits_for`, `waiting_on`, `jobs_ahead`, `size`, `priority`, `effective_priority` (as waiting raised it), `since` and `record`                                                                    |
 
 `waiting_on` is the id of what is in the way, if it has one. `jobs_ahead` counts
 the waiting jobs that go first. `waits_for` is null if nothing is in the way, or
 if `record` is null too, as the waiter has not written it yet, else one of
 these:
 
-| `waits_for`    | Waits for                                            |
-| -------------- | ---------------------------------------------------- |
-| `perf-lock`    | the measurement that holds the lock                  |
-| `jobs`         | waiting jobs that go before it                       |
-| `place`        | a running job of its size to end; it is next         |
-| `card-held`    | a graphics card that a running job holds             |
-| `card-awaited` | a graphics card for which waiting jobs go before it  |
-| `measurement`  | for a measurement: another one that goes before it   |
-| `normal-mode`  | in `new_job` only: low compute mode refuses GPU jobs |
+| `waits_for`    | Waits for                                                                            |
+| -------------- | ------------------------------------------------------------------------------------ |
+| `perf-lock`    | the measurement that holds the lock                                                  |
+| `jobs`         | waiting jobs that go before it                                                       |
+| `place`        | a running job of its size to end; it is next                                         |
+| `card-held`    | a graphics card that a running job holds                                             |
+| `card-awaited` | a graphics card for which waiting jobs go before it                                  |
+| `measurement`  | for a measurement: another one that goes before it                                   |
+| `normal-mode`  | for a new job: low compute mode refuses GPU jobs                                     |
+| `outer-gpu`    | for a new job: refused, as the job it would be part of is not known to hold the card |
 
 ## `gatr mode`
 

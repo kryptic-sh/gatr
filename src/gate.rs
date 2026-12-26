@@ -723,7 +723,7 @@ pub fn inside_perf(paths: &Paths) -> Option<String> {
     measurement_live(paths, &id).ok()?.then_some(id)
 }
 
-/// Says what a waiter is waiting for, again only when that changes.
+/// Says what a waiter is waiting for, again only when it is something else.
 #[derive(Default)]
 pub struct WaitLog {
     last: Option<String>,
@@ -781,13 +781,15 @@ impl WaitLog {
     }
 
     /// A job waiting to be admitted, while no measurement holds the lock.
+    /// Behind other waiters it says so once, whoever they are by then: a long
+    /// queue moves all the time, and `gatr status` shows how it stands.
     pub fn admission(&mut self, why: &Waiting) {
         let ahead = why.ahead();
         let key = match why {
-            Waiting::Behind { id, .. } => format!("behind {id} {ahead}"),
+            Waiting::Behind { .. } => "behind".to_owned(),
             Waiting::Full { running, limit, .. } => format!("full {running} {limit}"),
-            Waiting::CardHeld { id, .. } => format!("held {id} {ahead}"),
-            Waiting::CardAwaited { id, .. } => format!("awaited {id} {ahead}"),
+            Waiting::CardHeld { id, .. } => format!("held {id}"),
+            Waiting::CardAwaited { .. } => "awaited".to_owned(),
         };
         if self.last.as_ref() == Some(&key) {
             return;

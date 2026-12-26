@@ -3,25 +3,31 @@
 //! waiters. [`Report`] is what `--json` prints, and `text.rs` draws it for a
 //! reader who may know nothing of `gatr`. It changes nothing.
 //!
-//! What a job would wait for is decided by [`look`], as its admission is.
+//! What a job would wait for is decided by [`look`], as its admission is, and
+//! what one started here would be part of by [`Enclosing`], as `gatr job` does.
+//!
+//! It takes no lock, so what it reads can change meanwhile. The queue is read
+//! first: who leaves it is found in what is read after it.
 
 mod text;
 
 use std::io::{self, Write};
-use std::time::SystemTime;
+use std::thread;
+use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 
+use super::enclosing::{Enclosing, Outer};
 use super::{Status, paths};
 use crate::budget::{self, Look, Machine, Waiting, look, read_limit_quietly};
 use crate::exit;
-use crate::gate::{JobState, JobView, gate_held, holder, refused_in, scan_jobs};
+use crate::gate::{JobState, JobView, gate_held, holder, refused_in, scan_jobs_quietly};
 use crate::gpu::{CardName, Gpu};
 use crate::identity;
 use crate::limit::cpu_count_outside;
 use crate::log::log;
 use crate::mode::{Mode, read_mode};
-use crate::queue::{TicketView, WaiterKind, Watched, scan_queue};
+use crate::queue::{TicketView, WaiterKind, Watched, scan_queue_quietly};
 use crate::rank::{FairnessKey, Priority, Waiter};
 use crate::size::{Lane, Size};
 use crate::state::{Owner, Paths, PerfRecord, escape_json};
@@ -79,7 +85,7 @@ struct JobEntry {
     size: Option<Size>,
     /// `None` when `size` is.
     priority: Option<Priority>,
-    /// `None` while the job registers.
+    /// `None` when it cannot be read.
     record: Option<Owner>,
 }
 
@@ -94,6 +100,9 @@ struct LaneView {
     running: u64,
     /// The jobs waiting for a place in it.
     waiting: usize,
+    /// The running jobs whose entry cannot be read: each counts in `running` as
+    /// many times as the limit, and so fills the lane.
+    unreadable: usize,
     /// More run than the limit allows (it was set or lowered under them): no
     /// job of the lane starts until fewer do.
     over: bool,
@@ -123,6 +132,9 @@ impl Lanes {
 enum WaitsFor {
     /// Nothing starts it while low compute mode is on: a GPU job.
     NormalMode,
+    /// Nothing starts it here: a GPU job, inside a job that is not known to
+    /// hold the card.
+    OuterGpu,
     /// The measurement holding the lock.
     PerfLock,
     /// A waiting measurement that goes before it: only a measurement does.
@@ -169,9 +181,38 @@ impl From<Option<Wait>> for NewJob {
     }
 }
 
-/// A new job of each kind, started outside any other job.
+/// The job or measurement that `gatr status` runs in, and a new job would.
+#[derive(Serialize)]
+struct Inside {
+    kind: WaiterKind,
+    id: String,
+    /// This process has left the job: a new one is nested in it, takes no place
+    /// and waits only for measurements. Else a new one is part of it, and waits
+    /// for nothing.
+    left: bool,
+}
+
+impl Inside {
+    fn of(enclosing: &Enclosing) -> Option<Self> {
+        let (kind, id, left) = match (&enclosing.part_of, &enclosing.job) {
+            (Some(Outer::Job(id)), _) => (WaiterKind::Job, id, false),
+            (Some(Outer::Measurement(id)), _) => (WaiterKind::Measurement, id, false),
+            (None, Some(job)) => (WaiterKind::Job, &job.id, true),
+            (None, None) => return None,
+        };
+        Some(Self {
+            kind,
+            id: id.clone(),
+            left,
+        })
+    }
+}
+
+/// A new job of each kind, started where `gatr status` runs.
 #[derive(Serialize)]
 struct NewJobs {
+    /// `None` outside any job and measurement.
+    inside: Option<Inside>,
     small: NewJob,
     medium: NewJob,
     large: NewJob,
@@ -196,6 +237,8 @@ struct CardView {
     /// caller's session and of normal priority. One of another size may have to
     /// wait for a place in its lane too.
     starts_now: bool,
+    /// What it would wait for; `None` when it starts.
+    waits_for: Option<WaitsFor>,
     /// The running jobs it cannot run beside.
     held_by: Vec<CardHolder>,
     /// The ids of the waiting jobs it cannot run beside, in the order of the
@@ -280,13 +323,26 @@ fn fail(what: &str, err: io::Error) -> Status {
 }
 
 fn report(paths: &Paths) -> Result<Report, Status> {
-    let perf = perf_view(paths)?;
     let mode = read_mode(paths);
-    let views = scan_jobs(paths, false)
-        .map_err(|e| fail(&format!("cannot read {}", paths.jobs.display()), e))?;
     let machine = Machine::with_cpus(cpu_count_outside(paths));
-    let tickets = scan_queue(paths, false)
-        .map_err(|e| fail(&format!("cannot read {}", paths.queue.display()), e))?;
+    // In this order: see the module doc.
+    let mut tickets = settled(
+        || scan_queue_quietly(paths, false),
+        |t| t.live && t.record.is_none(),
+    )
+    .map_err(|e| fail(&format!("cannot read {}", paths.queue.display()), e))?;
+    let perf = perf_view(paths)?;
+    let views = settled(
+        || scan_jobs_quietly(paths, false),
+        |j| j.state != JobState::Ended && j.owner.is_none(),
+    )
+    .map_err(|e| fail(&format!("cannot read {}", paths.jobs.display()), e))?;
+    // Those that got what they waited for since, or have yet to give their
+    // ticket back.
+    tickets.retain(|t| {
+        let holds = perf.record.as_ref().is_some_and(|r| r.owner.id == t.id);
+        !holds && !views.iter().any(|j| j.id == t.id)
+    });
     let lane = |lane| lane_view(paths, lane, mode, machine, &views, &tickets);
     let lanes = Lanes {
         medium: lane(Lane::Medium),
@@ -302,12 +358,14 @@ fn report(paths: &Paths) -> Result<Report, Status> {
     }
     let newcomer = identity::owner(String::new(), String::new(), None, &[]);
     let caller = newcomer.fairness_key();
-    let queue = queue_entries(&Standing::new(&turns, &lanes, &perf, mode), wall, &caller);
+    let enclosing = Enclosing::find(paths);
+    let standing = Standing::new(&turns, &lanes, &perf, mode);
+    let queue = queue_entries(&standing, wall, &caller);
     // A new job has watched nobody: on its first look, nobody has stalled.
     turns.judge_by(None);
     let standing = Standing::new(&turns, &lanes, &perf, mode);
-    let new_job = new_jobs(&standing, &newcomer);
-    let gpu = card_views(&standing, &queue, &newcomer);
+    let new_job = new_jobs(&standing, &enclosing, &newcomer);
+    let gpu = card_views(&standing, &enclosing, &queue, &newcomer);
     let mut jobs: Vec<_> = turns
         .jobs
         .into_iter()
@@ -324,6 +382,33 @@ fn report(paths: &Paths) -> Result<Report, Status> {
         jobs,
         queue,
     })
+}
+
+/// How often [`settled`] looks, and how long it waits in between: far longer
+/// than it takes to write a record.
+const LOOKS: u32 = 5;
+const LOOK_AGAIN: Duration = Duration::from_millis(10);
+
+/// What `look` finds, looked at again for a moment while any of it is
+/// `unwritten`: an entry or a ticket is there an instant before its record. One
+/// that stays so is damaged. What the last look would log is logged.
+fn settled<T>(
+    mut look: impl FnMut() -> io::Result<(Vec<T>, Vec<String>)>,
+    unwritten: impl Fn(&T) -> bool,
+) -> io::Result<Vec<T>> {
+    let mut found = look()?;
+    for _ in 1..LOOKS {
+        if !found.0.iter().any(&unwritten) {
+            break;
+        }
+        thread::sleep(LOOK_AGAIN);
+        found = look()?;
+    }
+    let (views, said) = found;
+    for line in said {
+        log!("{line}");
+    }
+    Ok(views)
 }
 
 fn perf_view(paths: &Paths) -> Result<PerfView, Status> {
@@ -400,6 +485,10 @@ fn lane_view(
         set,
         running,
         waiting: tickets.iter().filter(waits).count(),
+        unreadable: jobs
+            .iter()
+            .filter(|j| j.state != JobState::Ended && j.owner.is_none())
+            .count(),
         over: running > u64::from(limit),
         damaged: warning.is_some(),
     }
@@ -456,14 +545,33 @@ impl<'a> Standing<'a> {
         })
     }
 
-    /// What keeps a new job, which `owner` describes, from starting.
-    fn new_job_wait(&self, owner: &Owner) -> Option<Wait> {
-        if owner.gpu.is_some() && refused_in(self.mode) {
-            return Some(Wait {
-                waits_for: WaitsFor::NormalMode,
-                on: None,
+    /// What keeps a new job, which `owner` describes, from starting in what is
+    /// `enclosing` it.
+    fn new_job_wait(&self, enclosing: &Enclosing, owner: &Owner) -> Option<Wait> {
+        let refused = |waits_for, on| {
+            Some(Wait {
+                waits_for,
+                on,
                 jobs_ahead: 0,
-            });
+            })
+        };
+        let outer = owner.gpu.as_ref().and_then(|g| enclosing.without_gpu(g));
+        if let Some(outer) = outer {
+            return refused(WaitsFor::OuterGpu, Some(outer.id.clone()));
+        }
+        if enclosing.part_of.is_some() {
+            return None;
+        }
+        if let Some(parent) = &enclosing.job {
+            let nested = Owner {
+                size: None,
+                nested_in: Some(parent.id.clone()),
+                ..owner.clone()
+            };
+            return self.job_wait(&nested, self.turns.myself(&nested, None));
+        }
+        if owner.gpu.is_some() && refused_in(self.mode) {
+            return refused(WaitsFor::NormalMode, None);
         }
         self.job_wait(owner, self.turns.myself(owner, None))
     }
@@ -486,18 +594,19 @@ impl<'a> Standing<'a> {
     }
 }
 
-/// A new job of each kind, by the one `newcomer` describes, whose size does
-/// not matter.
-fn new_jobs(standing: &Standing<'_>, newcomer: &Owner) -> NewJobs {
+/// A new job of each kind in what is `enclosing` it, by the one `newcomer`
+/// describes, whose size does not matter.
+fn new_jobs(standing: &Standing<'_>, enclosing: &Enclosing, newcomer: &Owner) -> NewJobs {
     let new_job = |size, gpu| {
         let owner = Owner {
             size: Some(size),
             gpu,
             ..newcomer.clone()
         };
-        NewJob::from(standing.new_job_wait(&owner))
+        NewJob::from(standing.new_job_wait(enclosing, &owner))
     };
     NewJobs {
+        inside: Inside::of(enclosing),
         small: new_job(Size::Small, None),
         medium: new_job(Size::Medium, None),
         large: new_job(Size::Large, None),
@@ -553,8 +662,14 @@ fn queue_entries(
 }
 
 /// Every card, then each one a running job or one in the `queue` names.
-/// `newcomer` describes a job of the caller's session.
-fn card_views(standing: &Standing<'_>, queue: &[QueueEntry], newcomer: &Owner) -> Vec<CardView> {
+/// `newcomer` describes a job of the caller's session, started in what is
+/// `enclosing` it.
+fn card_views(
+    standing: &Standing<'_>,
+    enclosing: &Enclosing,
+    queue: &[QueueEntry],
+    newcomer: &Owner,
+) -> Vec<CardView> {
     let turns = standing.turns;
     let waiters: Vec<(&QueueEntry, &Gpu)> = queue
         .iter()
@@ -580,9 +695,11 @@ fn card_views(standing: &Standing<'_>, queue: &[QueueEntry], newcomer: &Owner) -
             gpu: Some(gpu.clone()),
             ..newcomer.clone()
         };
+        let wait = standing.new_job_wait(enclosing, &asking);
         CardView {
             card: card.cloned(),
-            starts_now: standing.new_job_wait(&asking).is_none(),
+            starts_now: wait.is_none(),
+            waits_for: wait.map(|w| w.waits_for),
             held_by: turns
                 .holding(&gpu)
                 .map(|j| CardHolder {
@@ -607,4 +724,29 @@ fn card_views(standing: &Standing<'_>, queue: &[QueueEntry], newcomer: &Owner) -
 /// has none of its own.
 fn job_priority(owner: &Owner) -> Option<Priority> {
     owner.job_size().map(|_| owner.priority())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    /// What [`settled`] finds in `written`, whether a record is there on each
+    /// look, and how many looks it took.
+    fn settle(written: impl Fn(u32) -> bool) -> (Vec<bool>, u32) {
+        let looks = Cell::new(0);
+        let look = || {
+            looks.set(looks.get() + 1);
+            Ok((vec![true, written(looks.get())], Vec::new()))
+        };
+        (settled(look, |written| !written).unwrap(), looks.get())
+    }
+
+    #[test]
+    fn a_record_being_written_is_waited_for_and_a_damaged_one_only_for_a_moment() {
+        assert_eq!(settle(|_| true), (vec![true, true], 1));
+        assert_eq!(settle(|look| look == 3), (vec![true, true], 3));
+        assert_eq!(settle(|_| false), (vec![true, false], LOOKS));
+    }
 }

@@ -118,6 +118,265 @@ impl Env {
 
 const KINDS: [&str; 4] = ["small", "medium", "large", "gpu"];
 
+const GATR: &str = env!("CARGO_BIN_EXE_gatr");
+
+/// The first line of `status` as run in `gatr OUTER -- gatr status`, and its
+/// answers.
+fn status_inside(e: &Env, outer: &[&str]) -> (String, Vec<bool>) {
+    let (status, text) = e.output("inside", &[outer, &["--", GATR, "status"]].concat());
+    assert_eq!(status, 0, "{outer:?}: {}", e.log("inside"));
+    let question = text.lines().next().unwrap().to_owned();
+    let says = answers(&text);
+    (
+        question,
+        says.iter().map(|line| line.ends_with(" yes")).collect(),
+    )
+}
+
+/// Each case as a real job started in the same place finds it: it runs its
+/// command at once, or is refused, and never waits.
+#[test]
+fn inside_a_job_or_a_measurement_status_says_what_a_job_there_does() {
+    let e = Env::new();
+    for size in ["medium", "large"] {
+        assert_eq!(e.limit(size, &["1"]), "1");
+    }
+    let medium = &["job", "--size", "medium"];
+    for (outer, part_of, gpu) in [
+        (&medium[..], "It is part of job ", false),
+        (
+            &["job", "--size", "small", "--gpu=a"],
+            "It is part of job ",
+            false,
+        ),
+        (
+            &["job", "--size", "small", "--gpu"],
+            "It is part of job ",
+            true,
+        ),
+        (&["perf"], "It is part of measurement ", true),
+    ] {
+        let (question, says) = status_inside(&e, outer);
+        assert!(question.contains(part_of), "{outer:?}: {question}");
+        assert_eq!(says, [true, true, true, gpu], "{outer:?}");
+        for (i, kind) in KINDS.into_iter().enumerate() {
+            let inner = match kind {
+                "gpu" => "--gpu".to_owned(),
+                size => format!("--size={size}"),
+            };
+            let args = [outer, &["--", GATR, "job", &inner, "--"]].concat();
+            let name = format!("{kind}-{}", outer.concat());
+            let status = e.run(&name, e.gatr_helper(&args, "count", &name));
+            assert_eq!(status == 0, says[i], "{args:?}: {}", e.log(&name));
+            assert!(!e.logged(&name, "waiting: "), "{}", e.log(&name));
+        }
+    }
+    // Why the GPU job is refused, and what `--json` says.
+    let (_, text) = e.output("why", &[medium, &["--", GATR, "status"][..]].concat());
+    assert!(
+        text.contains(" is not known to hold every graphics card (start that one with `--gpu`)\n"),
+        "{text}"
+    );
+    let args = [
+        "job", "--size", "small", "--gpu=a", "--", GATR, "status", "--json",
+    ];
+    let (_, json) = e.output("json", &args);
+    let json: Value = serde_json::from_str(&json).unwrap();
+    let id = &json["jobs"][0]["id"];
+    let inside = serde_json::json!({"kind": "job", "id": id, "left": false});
+    assert_eq!(json["new_job"]["inside"], inside);
+    assert_eq!(json["new_job"]["gpu"]["waits_for"], "outer-gpu");
+    assert_eq!(json["new_job"]["gpu"]["waiting_on"], *id);
+    // It holds card a, and not the others.
+    let starts: Vec<_> = json["gpu"].as_array().unwrap().iter().collect();
+    assert_eq!(starts[0]["starts_now"], false, "{json:#}");
+    assert_eq!(starts[0]["waits_for"], "outer-gpu", "{json:#}");
+    assert_eq!(starts[1]["card"], "a", "{json:#}");
+    assert_eq!(starts[1]["starts_now"], true, "{json:#}");
+}
+
+/// The command of a measurement that spans several names it in `GATR_PERF_ID`.
+#[test]
+fn a_command_of_an_acquired_measurement_may_start_jobs_and_no_other_may() {
+    let e = Env::new();
+    let id = e.acquire(&[]);
+    let status = |name: &str| {
+        let mut cmd = e.gatr();
+        cmd.args(["status", "--json"]).env("GATR_PERF_ID", name);
+        let out = cmd.output().unwrap();
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["new_job"].clone()
+    };
+    for (name, starts) in [(id.as_str(), true), ("another", false)] {
+        let new_job = status(name);
+        for kind in KINDS {
+            assert_eq!(new_job[kind]["starts_now"], starts, "{name}, {kind}");
+        }
+        assert_eq!(new_job["inside"].is_null(), !starts, "{new_job:#}");
+    }
+    assert_eq!(status(&id)["inside"]["kind"], "measurement");
+    assert_eq!(e.run_gatr("release", &["perf-release", &id]), 0);
+    let ended = status(&id);
+    assert!(ended["inside"].is_null(), "{ended:#}");
+}
+
+/// A process that has left the job it was started in, by its environment here:
+/// a job it starts is nested, and waits for no place but for a measurement.
+#[test]
+fn a_job_that_left_its_parent_would_wait_only_for_a_measurement() {
+    let e = Env::new();
+    assert_eq!(e.limit("medium", &["1"]), "1");
+    for (name, flag, gpu) in [("plain", "--size=medium", false), ("card", "--gpu", true)] {
+        assert_eq!(e.mode(&["normal"]), "normal");
+        let args = ["job", flag, "--what", name, "--"];
+        let j = e.bg_gate(&args, name);
+        e.wait_until("the job runs", || e.started(name));
+        let id = e.status_json()["jobs"][0]["id"].clone();
+        let status = |args: &[&str]| {
+            let mut cmd = e.gatr();
+            cmd.arg("status")
+                .args(args)
+                .env("GATR_JOB_ID", id.as_str().unwrap());
+            String::from_utf8(cmd.output().unwrap().stdout).unwrap()
+        };
+        let waits_for = || {
+            let json: Value = serde_json::from_str(&status(&["--json"])).unwrap();
+            let new_job = &json["new_job"];
+            let inside = serde_json::json!({"kind": "job", "id": id, "left": true});
+            assert_eq!(new_job["inside"], inside);
+            KINDS.map(|kind| new_job[kind]["waits_for"].clone())
+        };
+        let refused = if gpu { Value::Null } else { "outer-gpu".into() };
+        let starts = [Value::Null, Value::Null, Value::Null, refused.clone()];
+        assert_eq!(waits_for(), starts, "{name}");
+        let text = status(&[]);
+        assert!(text.contains(" It is nested in job "), "{text}");
+        // As part of a GPU job that runs, it goes on in low compute mode too.
+        assert_eq!(e.mode(&["low-compute"]), "low-compute");
+        assert_eq!(waits_for(), starts, "{name} in low compute mode");
+        assert_eq!(e.mode(&["normal"]), "normal");
+
+        let drains = format!("{name}-perf");
+        let p = e.bg_gate(&["perf", "--"], &drains);
+        e.wait_until("a measurement drains it", || {
+            e.logged(&drains, "waiting for 1 running job(s)")
+        });
+        let lock = || Value::from("perf-lock");
+        let gpu = if gpu { lock() } else { refused };
+        assert_eq!(waits_for(), [lock(), lock(), lock(), gpu], "{name}");
+        finish(&e, j, name);
+        e.wait_until("the measurement runs", || e.started(&drains));
+        finish(&e, p, &drains);
+    }
+}
+
+#[test]
+fn how_long_a_job_ran_and_waited_is_shown_from_its_record() {
+    let e = Env::new();
+    assert_eq!(e.limit("medium", &["1"]), "1");
+    let args = ["job", "--size", "medium", "--gpu=a", "--what", "run", "--"];
+    let run = e.bg_gate(&args, "run");
+    e.wait_until("it runs", || e.started("run"));
+    let wait = e.bg_job("wait", "medium");
+    e.wait_until("the next one waits", || e.logged("wait", "waiting: "));
+    // The time that passes until `status` looks is far below the minutes shown.
+    let t = now();
+    e.set_job("run", "started", (t - 10_800 - 420).into());
+    e.set_job("run", "admitted", (t - 10_800).into());
+    e.change_ticket("wait", |ticket| ticket["since"] = (t - 5_400).into());
+    let status = e.status();
+    let (jobs, queue) = status.split_once("\nqueue: ").unwrap();
+    assert_eq!(cells(jobs, "run")[4..6], ["3h00m", "7m"], "{status}");
+    assert_eq!(cells(queue, "wait")[5], "1h30m", "{status}");
+    assert!(status.contains("; held for 3h00m by "), "{status}");
+    // An entry that says no time of its start ran since it was made, as far as
+    // is known.
+    e.set_job("run", "admitted", Value::Null);
+    let status = e.status();
+    let (jobs, _) = status.split_once("\nqueue: ").unwrap();
+    assert_eq!(cells(jobs, "run")[4..6], ["3h07m", "?"], "{status}");
+    finish(&e, run, "run");
+    e.wait_until("the next one runs", || e.started("wait"));
+    finish(&e, wait, "wait");
+}
+
+/// A job gives its ticket back only after it is registered, and `status` can
+/// look in between: here the ticket is still there.
+#[test]
+fn a_job_that_just_started_is_not_shown_as_waiting_too() {
+    let e = Env::new();
+    let j = e.bg_job("j", "medium");
+    e.wait_until("it runs", || e.started("j"));
+    let entry = e.job_json("j");
+    let id = entry.file_stem().unwrap().to_str().unwrap();
+    let mut record: Value = serde_json::from_slice(&fs::read(&entry).unwrap()).unwrap();
+    for (field, value) in [("since", now()), ("arrived", 1), ("stall_ms", 60_000)] {
+        record[field] = value.into();
+    }
+    let queue = e.state.join("queue");
+    let ticket = |id: &str| {
+        let lock = lock_file(&queue.join(format!("{id}.job.lock")));
+        lock.lock().unwrap();
+        lock.set_modified(SystemTime::now() + Duration::from_secs(3600))
+            .unwrap();
+        let json = serde_json::to_vec(&record).unwrap();
+        fs::write(queue.join(format!("{id}.job.json")), json).unwrap();
+        lock
+    };
+    let _own = ticket(id);
+    let json = e.status_json();
+    assert_eq!(json["queue"], serde_json::json!([]), "{json:#}");
+    assert_eq!(json["lanes"]["medium"]["waiting"], 0, "{json:#}");
+    let _other = ticket("other");
+    assert_eq!(e.status_json()["queue"].as_array().unwrap().len(), 1);
+    finish(&e, j, "j");
+}
+
+#[test]
+fn a_running_job_whose_entry_cannot_be_read_is_said_to_fill_the_lanes() {
+    let e = Env::new();
+    assert_eq!(e.limit("medium", &["3"]), "3");
+    let j = e.bg_job("j", "small");
+    e.wait_until("it runs", || e.started("j"));
+    fs::write(e.job_json("j"), "junk").unwrap();
+    let status = e.status();
+    let why = "a running job's entry cannot be read, so it counts as";
+    assert_eq!(
+        answers(&status),
+        [
+            "small:  yes".to_owned(),
+            format!("medium: no, {why} filling the lane"),
+            format!("large:  no, {why} filling the lane"),
+            format!("gpu:    no, {why} holding every graphics card"),
+        ]
+    );
+    let line = format!("\nmedium: 0 of 3 running, 0 waiting [FULL: {why} filling the lane]\n");
+    assert!(status.contains(&line), "{status}");
+    assert!(status.contains(" (its entry cannot be read)\n"), "{status}");
+    let json = e.status_json();
+    assert_eq!(json["lanes"]["medium"]["unreadable"], 1, "{json:#}");
+    finish(&e, j, "j");
+}
+
+#[test]
+fn a_long_description_of_a_measurement_is_cut_too() {
+    let e = Env::new();
+    let long = "y".repeat(300);
+    let p = e.bg_gate(&["perf", "--what", &long, "--"], "p");
+    e.wait_until("it runs", || e.started("p"));
+    let status = e.status();
+    let id = e.perf_json().unwrap()["id"].as_str().unwrap().to_owned();
+    let line = status
+        .lines()
+        .find(|line| line.starts_with("perf: "))
+        .unwrap();
+    assert!(line.contains(&format!("({id}, session ")), "{line}");
+    assert!(
+        line.ends_with(&format!(": {}...", "y".repeat(57))),
+        "{line}"
+    );
+    finish(&e, p, "p");
+}
+
 #[test]
 fn status_begins_with_whether_a_job_of_each_kind_would_start_now() {
     let e = Env::new();
@@ -458,18 +717,34 @@ fn a_waiting_job_says_how_many_go_first_and_once_how_to_change_that() {
     let last = large("last");
     let behind_two = ": after; 2 waiting job(s) go before this one\n";
     e.wait_until("the last is behind both", || e.logged("last", behind_two));
-
-    // Nothing changes, so nothing more is said over many looks.
-    let said = e.log("last");
-    e.stays_false("it said the same again", || e.log("last") != said);
-
-    finish(&e, first, "first");
-    e.wait_until("it says that one went", || {
-        e.logged("last", ": after; 1 waiting job(s) go before this one\n")
-    });
     let id = e.waiter("last")["id"].as_str().unwrap().to_owned();
     let hint = format!("gatr: `gatr status` shows the queue; `gatr priority {id} LEVEL` ");
-    assert_eq!(e.log("last").matches(&hint).count(), 1, "{}", e.log("last"));
+    e.wait_until("it gives the hint", || e.logged("last", &hint));
+
+    // However the queue before it moves, it says no more while it is behind
+    // others: first nothing changes, then one of the two goes, then one more
+    // comes that goes before both. Each lasts for many looks, or it could miss it.
+    let said = e.log("last");
+    e.stays_false("it said the same again", || e.log("last") != said);
+    finish(&e, first, "first");
+    e.wait_until("the next one runs", || e.started("next"));
+    e.wait_until("one is before it", || e.waiter("last")["jobs_ahead"] == 1);
+    e.stays_false("it said that one went", || e.log("last") != said);
+    let args = [
+        "job",
+        "--size",
+        "large",
+        "--priority",
+        "high",
+        "--what",
+        "urgent",
+        "--",
+    ];
+    let urgent = e.bg_session("urgent", &args, "urgent");
+    e.wait_until("two are before it again", || {
+        e.waiter("last")["jobs_ahead"] == 2
+    });
+    e.stays_false("it said that one more came", || e.log("last") != said);
     assert!(!e.logged("first", "gatr priority"), "it never waited");
 
     // As the hint says.
@@ -478,7 +753,9 @@ fn a_waiting_job_says_how_many_go_first_and_once_how_to_change_that() {
         e.logged("last", "running; no waiting job goes before this one\n")
     });
     assert_eq!(e.log("last").matches("gatr priority").count(), 1);
-    for (idx, name) in [(next, "next"), (last, "last"), (after, "after")] {
+    finish(&e, next, "next");
+    // `urgent` and `last` are of one priority: the first to arrive goes first.
+    for (idx, name) in [(last, "last"), (urgent, "urgent"), (after, "after")] {
         e.wait_until("it runs in its turn", || e.started(name));
         finish(&e, idx, name);
     }
