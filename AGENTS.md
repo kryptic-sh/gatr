@@ -482,4 +482,4 @@ RUSTFLAGS=-Zsanitizer=address RUSTDOCFLAGS=-Zsanitizer=address cargo +nightly te
 - The crate excludes `docs/`, `pkg/`, `scripts/` and `.github/` (`Cargo.toml`),
   so code and tests must not read them.
 - Push nothing to `main` between a release's bump commit and its tag: a newer
-  push cancels that commit's run.
+  push cancels the first attempt of that commit's run.
