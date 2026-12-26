@@ -142,10 +142,15 @@ pub fn sleep() {
     thread::sleep(poll());
 }
 
-/// Whether another process holds `file`'s lock exclusive or shared. When none
-/// does, this process now holds it, until `file` is dropped or unlocked.
+/// Whether a job holds the lock of its entry `file`. When none does, this
+/// process now holds it shared, until `file` is dropped or unlocked.
+///
+/// Probed shared: only the job ever holds an entry's lock exclusive, so any
+/// number of processes may look at once, and only the job makes a look find it
+/// held. Probed exclusive, a look would take another one for the job, and a job
+/// that ends while somebody looks would leave its entry behind.
 fn lock_held_elsewhere(file: &File) -> io::Result<bool> {
-    match file.try_lock() {
+    match file.try_lock_shared() {
         Ok(()) => Ok(false),
         Err(TryLockError::WouldBlock) => Ok(true),
         Err(TryLockError::Error(err)) => Err(err),
@@ -428,6 +433,20 @@ impl Job {
     /// membership the command inherits.
     #[cfg(windows)]
     pub fn share(&self, _cmd: &mut Command) {}
+
+    /// Remove the entry, once this process has let go of it, unless something
+    /// of the job still runs, with `pause` between the looks that tell.
+    fn remove_if_ended(&self, pause: impl FnMut()) {
+        let mut said = Vec::new();
+        let last_look = || {
+            said.clear();
+            look(&self.paths, &self.id, true, &mut said).map(|view| view.state)
+        };
+        look_until_ended(last_look, pause);
+        for line in said {
+            log!("{line}");
+        }
+    }
 }
 
 /// A registration that failed: why, and the entry made so far, if any.
@@ -454,16 +473,31 @@ impl Drop for Job {
         }
         // Removed now if nothing of the job runs any more; otherwise by the
         // first drain or `clean` after the rest of it has ended. On Windows
-        // this process is itself a member of the job object: when its name
+        // this process is itself a member of the job object: while its name
         // outlives the handle closed above (a process of the job holds one,
-        // or someone is looking), this process counts as running, and leaves
-        // its own entry for that drain or `clean`.
-        let mut said = Vec::new();
-        look(&self.paths, &self.id, true, &mut said);
-        for line in said {
-            log!("{line}");
-        }
+        // or someone is looking), this process counts as running.
+        self.remove_if_ended(|| thread::sleep(LAST_LOOK_RETRY_DELAY));
     }
+}
+
+/// Looks an ending job takes at its own entry before it leaves it behind.
+const LAST_LOOK_ATTEMPTS: u32 = 5;
+const LAST_LOOK_RETRY_DELAY: Duration = Duration::from_millis(2);
+
+/// `look` at the entry of a job that ends, again after a `pause` while it says
+/// that the job runs. Somebody else's look can make it seem so for an instant:
+/// on Windows by the handle it has to the job object, anywhere if it is an
+/// older gatr's, which probes the entry's lock exclusive. Only for a moment, as
+/// a process the job left running looks the same, and `gatr` is not to wait for
+/// that one.
+fn look_until_ended(mut look: impl FnMut() -> Option<JobState>, mut pause: impl FnMut()) {
+    for _ in 1..LAST_LOOK_ATTEMPTS {
+        if look() != Some(JobState::Running) {
+            return;
+        }
+        pause();
+    }
+    look();
 }
 
 /// The name of job `id`'s job object, in the session's namespace.
@@ -642,7 +676,8 @@ fn look(paths: &Paths, id: &str, remove_ended: bool, said: &mut Vec<String>) -> 
     };
     let view = view(state);
     if state == JobState::Ended && remove_ended {
-        // Still holding its lock, so no one else is removing it under us.
+        // Still holding its lock shared: the job, which would hold it
+        // exclusive, is gone for good, and other lookers only remove too.
         for path in [&json_path, &lock_path] {
             if let Err(err) = remove_if_exists(path) {
                 said.push(format!("cannot remove {}: {err}", path.display()));
@@ -1432,6 +1467,80 @@ mod tests {
         assert!(!measurement_live(&paths, "dead").unwrap());
         assert!(!measurement_live(&paths, "missing").unwrap());
         assert!(!measurement_live(&paths, "../escape").unwrap());
+    }
+
+    /// Job `id` as it is once it has let go of its lock, with its files.
+    fn ending_job(paths: &Paths, id: &str) -> Job {
+        paths.ensure().unwrap();
+        File::create(paths.job_lock(id)).unwrap();
+        fs::write(paths.job_json(id), "{}").unwrap();
+        Job {
+            lock: None,
+            paths: paths.clone(),
+            id: id.to_owned(),
+            #[cfg(windows)]
+            job_object: None,
+        }
+    }
+
+    #[test]
+    fn a_job_that_ends_while_somebody_looks_removes_its_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().to_owned());
+        let job = ending_job(&paths, "ended");
+        let looker = File::open(paths.job_lock("ended")).unwrap();
+        assert!(!lock_held_elsewhere(&looker).unwrap());
+        drop(job);
+        assert!(!paths.job_json("ended").exists(), "its description is left");
+        assert!(!paths.job_lock("ended").exists(), "its lock file is left");
+    }
+
+    /// As an older gatr looks: its probe is exclusive.
+    #[test]
+    fn a_job_that_seems_to_run_for_a_moment_removes_its_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().to_owned());
+        let job = ending_job(&paths, "ended");
+        let looker = File::open(paths.job_lock("ended")).unwrap();
+        looker.lock().unwrap();
+        job.remove_if_ended(|| looker.unlock().unwrap());
+        assert!(!paths.job_json("ended").exists(), "its description is left");
+        assert!(!paths.job_lock("ended").exists(), "its lock file is left");
+    }
+
+    #[test]
+    fn a_job_that_something_still_runs_of_keeps_its_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().to_owned());
+        let job = ending_job(&paths, "left");
+        let held = File::open(paths.job_lock("left")).unwrap();
+        held.lock().unwrap();
+        drop(job);
+        assert!(paths.job_json("left").exists(), "its description is gone");
+        assert!(running_job(&paths, "left").is_some());
+        held.unlock().unwrap();
+        assert!(running_job(&paths, "left").is_none());
+    }
+
+    #[test]
+    fn an_ending_job_looks_again_only_while_it_seems_to_run() {
+        let running = Some(JobState::Running);
+        for (seen, looks) in [
+            (vec![None], 1),
+            (vec![Some(JobState::Ended)], 1),
+            (vec![Some(JobState::Unknown)], 1),
+            (vec![running, running, Some(JobState::Ended)], 3),
+            (vec![running; 100], LAST_LOOK_ATTEMPTS),
+        ] {
+            let calls = Cell::new(0);
+            let mut states = seen.iter().copied();
+            let look = || {
+                calls.set(calls.get() + 1);
+                states.next().unwrap()
+            };
+            look_until_ended(look, || {});
+            assert_eq!(calls.get(), looks, "{seen:?}");
+        }
     }
 
     #[test]

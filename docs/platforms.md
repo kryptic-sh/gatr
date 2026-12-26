@@ -90,9 +90,11 @@ Windows nor the macOS arms: only CI checks them.
   the handle has exited.
 - The `gatr job` wrapper is a member of its own job object
   (`sys::windows::JobObject` says why). When the name outlives the handle the
-  wrapper closes as it finishes, the wrapper counts itself as live and leaves
-  its entry for the next drain or `clean`. The limits on that job object apply
-  to the idle wrapper too.
+  wrapper closes as it finishes, as it also does for the instant in which
+  another `gatr` looks at the job, the wrapper counts itself as live. It looks
+  again for a moment (`gate::look_until_ended`), then leaves its entry for the
+  next drain or `clean`. The limits on that job object apply to the idle wrapper
+  too.
 - Every thread of a job runs within the job object's affinity. No process in the
   job can change that (Microsoft's `JOBOBJECT_BASIC_LIMIT_INFORMATION` page),
   and a thread can only pick some of those CPUs, so unlike on Linux a switch

@@ -12,7 +12,11 @@ CI's tests do not settle these on Windows:
 - Whether a harness that runs commands in a job object with `KILL_ON_JOB_CLOSE`
   kills the detached `perf-acquire` holder when its command ends.
 - Whether a job object's `ActiveProcesses` can still count a process whose wait
-  has returned, which would leave ended entries behind.
+  has returned, for longer than the moment an ending job looks again
+  (`gate::look_until_ended`), which would leave ended entries behind.
+- Whether two processes that remove an ended job's entry at once (the job itself
+  and a measurement that drains) can log a `cannot remove`: the second may be
+  refused while the file is being deleted.
 - That a job object's name goes with its last handle while processes still run
   in it ([platforms](../platforms.md#windows)): no test starts a process that
   does not inherit the handle.

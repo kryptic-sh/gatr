@@ -8,6 +8,14 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- A job that ended while another `gatr` looked at the running jobs
+  (`gatr status`, or a job waiting in the queue) could leave its entry behind,
+  until the next measurement or `gatr clean` removed it. Such entries held
+  nobody up, but added to the `stale` count in `gatr status`. An older `gatr`
+  running beside this one can still cause it, though less often.
+
 ## [0.3.0] - 2026-12-26
 
 Jobs now have a size and a priority, sessions take turns, and GPU jobs keep out
