@@ -10,8 +10,8 @@ file name is its id. Open work is in the [backlog](../backlog/README.md).
 - Benchmarks and hardening — done
 - Packaging, release, and dotfiles handoff — done
 - Fair queue between jobs and measurements — done
-- [Job sizes and queue priority](job-sizes.md) — in progress, v0.3.0
-- [A GPU lock](gpu-lock.md) — in progress, a slice of job sizes, v0.3.0
+- Job sizes, priorities and fair turns — done
+- A GPU lock — done
 - [A memory cap for all jobs together](memory-cap.md) — parked
 - [Refactor: modules, long functions, names and idiom](refactor.md) — planned,
   waits for the owner's go

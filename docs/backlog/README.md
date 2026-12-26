@@ -14,6 +14,7 @@ deletes its file and its line.
 
 ## Next
 
+- [Bring the website's page up to v0.3.0](website-page.md)
 - [Finish the parked memory cap](memory-cap-parked.md)
 
 ## Locking, queueing and jobs

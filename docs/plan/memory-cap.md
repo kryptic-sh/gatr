@@ -1,9 +1,9 @@
 # A memory cap for all jobs together
 
-The first half of this phase, a job budget (`gatr limit jobs`,
-`gatr job --slots`), shipped in v0.1.2: `src/budget.rs` and
-[design.md](../design.md#locking). The second half, below, is
-[backlog work](../backlog/memory-cap-parked.md).
+The first half of this phase, a job budget, shipped in v0.1.2 and became the
+limits per job size in v0.3.0 ([sizes](../sizes-and-priority.md)):
+`src/budget.rs` and [design.md](../design.md#locking). The second half, below,
+is [backlog work](../backlog/memory-cap-parked.md).
 
 ## Why
 
