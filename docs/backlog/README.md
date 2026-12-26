@@ -9,7 +9,6 @@ deletes its file and its line.
 - [The lock does not reach every process on a machine](lock-reach.md)
 - [Settle where the publish secrets live](publish-secrets-home.md)
 - [Answer the refactor plan's questions](refactor-plan-decisions.md)
-- [Release the fix for the entries that stay behind](release-ended-entries.md)
 - [Three BiDi marks reach the terminal](sanitize-bidi-marks.md)
 
 ## Next
