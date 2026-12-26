@@ -719,7 +719,10 @@ fn a_waiting_job_says_how_many_go_first_and_once_how_to_change_that() {
     e.wait_until("the last is behind both", || e.logged("last", behind_two));
     let id = e.waiter("last")["id"].as_str().unwrap().to_owned();
     let hint = format!("gatr: `gatr status` shows the queue; `gatr priority {id} LEVEL` ");
-    e.wait_until("it gives the hint", || e.logged("last", &hint));
+    // To the end of the line, which is written apart from its text.
+    e.wait_until("it gives the hint", || {
+        e.logged("last", &hint) && e.logged("last", " changes this job's priority\n")
+    });
 
     // However the queue before it moves, it says no more while it is behind
     // others: first nothing changes, then one of the two goes, then one more

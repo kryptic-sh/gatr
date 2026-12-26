@@ -85,7 +85,9 @@ fn the_next_gpu_job_starts_when_the_one_before_ends_or_is_killed() {
     let e = Env::new();
     let first = e.running_gpu("first", "small", "--gpu");
     let second = e.waiting_gpu("second", "medium", "--gpu");
-    assert!(e.logged("second", "waiting: the GPU (every card) is held by job "));
+    e.wait_until("it says who holds the card", || {
+        e.logged("second", "waiting: the GPU (every card) is held by job ")
+    });
     e.stays_false("it ran beside the first", || e.started("second"));
     finish(&e, first, "first");
     e.wait_until("the second starts", || e.started("second"));
@@ -106,7 +108,9 @@ fn a_card_is_shared_by_nobody_and_two_cards_are_independent() {
     let b = e.running_gpu("b", "small", "--gpu=vulkan1");
     assert!(!e.logged("b", "waiting: "), "{}", e.log("b"));
     let again = e.waiting_gpu("again", "small", "--gpu=VULKAN0");
-    assert!(e.logged("again", "waiting: the GPU (card vulkan0) is held by job "));
+    e.wait_until("it says who holds the card", || {
+        e.logged("again", "waiting: the GPU (card vulkan0) is held by job ")
+    });
     let every = e.waiting_gpu("every", "small", "--gpu");
     // Its card is free once `b` ends, but `every` goes before it.
     let late = e.waiting_gpu("late", "small", "--gpu=vulkan1");
@@ -387,7 +391,7 @@ fn a_job_waiting_for_a_card_in_use_says_when_it_stops_being_next_and_is_again() 
     let waits = e.waiting_gpu("waits", "small", "--gpu=a");
     let next = "; no waiting job goes before this one\n";
     let not_next = "; 1 waiting job(s) go before this one\n";
-    assert!(e.logged("waits", next), "{}", e.log("waits"));
+    e.wait_until("it says that it is next", || e.logged("waits", next));
     let high = |name: &str| {
         let args = ["job", "--size", "small", "--priority", "high", "--gpu=a"];
         let idx = e.bg_gate(&[&args[..], &["--what", name, "--"]].concat(), name);
