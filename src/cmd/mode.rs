@@ -10,7 +10,7 @@ use crate::gate::{gate_held_quietly, read_perf};
 use crate::limit;
 use crate::log::log;
 use crate::mode::{Mode, read_mode, read_mode_quietly, write_mode};
-use crate::state::with_perf_mutex;
+use crate::state::{Paths, with_perf_mutex, with_switch_mutex};
 
 pub fn mode(want: Option<ModeArg>) -> Result<Status, Status> {
     let paths = paths()?;
@@ -21,70 +21,68 @@ pub fn mode(want: Option<ModeArg>) -> Result<Status, Status> {
         ModeArg::Normal => Mode::Normal,
         ModeArg::LowCompute => Mode::LowCompute,
     };
-    // Under the `perf.lock` mutex, which a measurement ending its drain
-    // takes too: one seen draining here sees the new mode there, and gives
-    // up. It also keeps two switches from writing the mode file at once.
-    // Nothing is logged until the mutex is let go: a write to a stderr nobody
-    // reads could block, and every measurement, switch and job with it.
-    // What it found, and what it has to say either way: a switch that fails
-    // still reports the warnings it met.
-    let switch = || -> (io::Result<(Mode, Option<bool>)>, Vec<String>) {
-        let (old, warning) = read_mode_quietly(&paths);
-        let mut said: Vec<String> = warning.into_iter().collect();
-        let measurement = match gate_held_quietly(&paths) {
-            Ok((held, warning)) => {
-                said.extend(warning);
-                held.then(|| read_perf(&paths).is_some_and(|r| r.draining))
-            }
-            Err(err) => {
-                said.push(format!(
-                    "cannot tell whether a measurement holds the lock: {err}"
-                ));
-                None
-            }
-        };
-        let written = write_mode(&paths, mode).map(|()| (old, measurement));
-        (written, said)
-    };
-    let (switched, said) = if mode == Mode::Normal && !paths.dir.exists() {
+    if mode == Mode::Normal && !paths.dir.exists() {
         // Nothing to remove, and no state directory to create for it.
-        (Ok((Mode::Normal, None)), Vec::new())
-    } else {
-        match paths
-            .ensure()
-            .and_then(|()| with_perf_mutex(&paths, || Ok(switch())))
-        {
-            Ok((written, said)) => (written, said),
-            Err(err) => (Err(err), Vec::new()),
-        }
-    };
+        return print(mode);
+    }
+    // Held until the running jobs follow, so that two switches at once cannot
+    // leave them in the mode written first. Nothing is logged until both
+    // mutexes are let go: a write to a stderr nobody reads could block, and
+    // every other switch, measurement and job with it.
+    let mut said = Vec::new();
+    let switched = paths.ensure().and_then(|()| {
+        with_switch_mutex(&paths, || {
+            let (old, measurement) = with_perf_mutex(&paths, || write(&paths, mode, &mut said))?;
+            // Also when the mode was on already: a switch that was killed on
+            // its way may have left jobs behind.
+            let (jobs, followed) = limit::follow_mode(&paths, mode == Mode::LowCompute);
+            said.extend(followed);
+            Ok((old, measurement, jobs))
+        })
+    });
     for line in said {
         log!("{line}");
     }
-    let (old, measurement) = switched.map_err(|err| {
+    let (old, measurement, jobs) = switched.map_err(|err| {
         log!("cannot switch to {mode}: {}: {err}", paths.mode.display());
         Status::from(exit::USAGE)
     })?;
-    if old == mode {
-        return print(mode);
-    }
-    let low = mode == Mode::LowCompute;
-    let jobs = limit::follow_mode(&paths, low);
-    if low {
-        match measurement {
-            Some(true) => log!("a measurement waiting for the jobs to drain gives up"),
-            Some(false) => {
+    if old != mode {
+        match (mode, measurement) {
+            (Mode::LowCompute, Some(true)) => {
+                log!("a measurement waiting for the jobs to drain gives up");
+            }
+            (Mode::LowCompute, Some(false)) => {
                 log!("a measurement already running keeps the perf lock until it releases it");
             }
-            None => {}
-        }
-    } else {
-        limit::rebalance_normal(&paths);
-        if jobs > 0 {
-            log!("{KEPT}");
+            (Mode::Normal, _) if jobs > 0 => log!("{KEPT}"),
+            _ => {}
         }
     }
     print(mode)
+}
+
+/// Write `mode`, and return the mode before it and, while a measurement holds
+/// the lock, whether it still drains. What it has to say goes to `said`, also
+/// when it fails. Called holding the `perf.lock` mutex, which a measurement
+/// ending its drain takes too: one seen draining here sees the new mode there,
+/// and gives up.
+fn write(paths: &Paths, mode: Mode, said: &mut Vec<String>) -> io::Result<(Mode, Option<bool>)> {
+    let (old, warning) = read_mode_quietly(paths);
+    said.extend(warning);
+    let measurement = match gate_held_quietly(paths) {
+        Ok((held, warning)) => {
+            said.extend(warning);
+            held.then(|| read_perf(paths).is_some_and(|r| r.draining))
+        }
+        Err(err) => {
+            said.push(format!(
+                "cannot tell whether a measurement holds the lock: {err}"
+            ));
+            None
+        }
+    };
+    write_mode(paths, mode).map(|()| (old, measurement))
 }
 
 fn print(mode: Mode) -> Result<Status, Status> {

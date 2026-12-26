@@ -50,11 +50,12 @@ fn finish(e: &Env, idx: usize, name: &str) {
 }
 
 /// Rewrite the record at `path` as gatr 0.2.0 wrote it: with `slots` job slots
-/// (0 for a nested job), and no size.
-fn as_0_2_0_wrote_it(path: &Path, slots: u32) {
+/// (0 for a nested job), and none of the fields job sizes brought.
+pub fn as_0_2_0_wrote_it(path: &Path, slots: u32) {
     let mut record: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     let fields = record.as_object_mut().unwrap();
-    assert!(fields.remove("size").is_some(), "no size in {fields:?}");
+    let removed = ["size", "nested_in", "job_cpus"].map(|key| fields.remove(key));
+    assert_ne!(removed, [None, None, None], "already as 0.2.0 wrote it");
     fields.insert("slots".to_owned(), slots.into());
     let tmp = path.with_extension("rewritten");
     fs::write(&tmp, serde_json::to_vec(&record).unwrap()).unwrap();
@@ -519,49 +520,29 @@ fn a_nested_job_that_left_its_parent_has_no_size() {
     finish(&e, j, "j");
 }
 
-/// Small jobs run at parallelism 1, and are left out of the split of the CPUs
-/// between the others: they neither count in it nor have their own changed.
+/// Small jobs run at parallelism 1, and take no share from the others.
 #[test]
 fn small_jobs_take_no_share_of_the_cpus() {
+    let cpus = cpu_count(&settled());
     let e = Env::new();
-    // Counted anew before each use: a suite run as a gatr job has its CPUs
-    // changed as other jobs come and go.
-    let cpus = || cpu_count(&probe_values());
     assert_eq!(e.limit("medium", &["2"]), "2");
-    let small = e.spawn(
-        "small",
-        e.gatr_helper(&["job", "--size", "small", "--"], "probes", "small"),
-    );
-    e.probe("small.0.probe");
+    let small = e.bg_job("small", "small");
+    e.wait_until("the small job runs", || e.started("small"));
     let capped = e.probe_job_with("capped", &["job", "--size", "small", "--"], true);
     for var in PARALLELISM {
         assert_eq!(field(&capped, var), "1", "{var} of a small job");
     }
     assert_eq!(field(&capped, "MAKEFLAGS"), "-j1");
-    let want = cpus().to_string();
     let alone = e.probe_job("alone", true);
+    let want = share_of(cpus, 1).to_string();
     assert_eq!(field(&alone, "CARGO_BUILD_JOBS"), want);
-
-    // Two medium jobs split the CPUs; the small one stays where it was.
     let a = e.bg_job("a", "medium");
-    e.wait_until("the first medium job runs", || e.started("a"));
-    let want = share_of(cpus(), 2).to_string();
+    e.wait_until("a medium job runs", || e.started("a"));
     let beside = e.probe_job("beside", true);
+    let want = share_of(cpus, 2).to_string();
     assert_eq!(field(&beside, "CARGO_BUILD_JOBS"), want);
-    let b = e.bg_job("b", "medium");
-    e.wait_until("the second medium job runs", || e.started("b"));
-    let own = probe_values();
-    e.touch("small.1.ask");
-    let after = e.probe("small.1.probe");
-    #[cfg(target_os = "linux")]
-    assert_eq!(field(&after, "cpus"), field(&own, "cpus"));
-    #[cfg(windows)]
-    assert_eq!(field(&after, "affinity"), field(&own, "affinity"));
-    #[cfg(target_os = "macos")]
-    drop((own, after));
-    for (idx, name) in [(a, "a"), (b, "b"), (small, "small")] {
-        finish(&e, idx, name);
-    }
+    finish(&e, a, "a");
+    finish(&e, small, "small");
 }
 
 #[test]

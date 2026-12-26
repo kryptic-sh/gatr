@@ -12,7 +12,9 @@
 //!   `<kind>` `job` for a job waiting for a measurement, `measurement` for a
 //!   measurement waiting to take `gate`. The lock file's modification time is
 //!   when the waiter counts as stalled unless it looks again (see `queue.rs`).
-//! - `mode`: present while low compute mode is on (see `mode.rs`).
+//! - `mode`: present while low compute mode is on (see `mode.rs`);
+//!   `mode.lock`: the mutex a switch of mode holds until the running jobs
+//!   follow it (see [`with_switch_mutex`]).
 //! - `medium-limit`, `large-limit`: how many jobs of that size may run at
 //!   once, on one line, each present while it is set; `budget.lock`: the mutex
 //!   every job's admission and every change of a limit take (see `budget.rs`).
@@ -27,7 +29,8 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -54,6 +57,8 @@ pub struct Paths {
     pub gate: PathBuf,
     pub perf: PathBuf,
     pub perf_mutex: PathBuf,
+    /// Held by a switch of mode (see [`with_switch_mutex`]).
+    pub switch_mutex: PathBuf,
     /// The measurements' own locks, `perf/<id>.lock`.
     pub perf_locks: PathBuf,
     pub jobs: PathBuf,
@@ -103,6 +108,7 @@ impl Paths {
             gate: dir.join("gate"),
             perf: dir.join("perf.json"),
             perf_mutex: dir.join("perf.lock"),
+            switch_mutex: dir.join("mode.lock"),
             perf_locks: dir.join("perf"),
             jobs: dir.join("jobs"),
             queue: dir.join("queue"),
@@ -319,6 +325,48 @@ pub fn with_budget_mutex<T>(paths: &Paths, f: impl FnOnce() -> io::Result<T>) ->
     with_mutex(&paths.budget_mutex, f)
 }
 
+/// How long a switch of mode waits for another to finish. Far longer than one
+/// takes, so that running into it means the other is stopped.
+const SWITCH_WAIT: Duration = Duration::from_secs(10);
+
+/// How often a waiting switch looks again.
+const SWITCH_POLL: Duration = Duration::from_millis(20);
+
+/// Run `f` holding the `mode.lock` mutex, which a switch of mode holds from
+/// writing the mode until the running jobs follow it, so that the jobs end up
+/// in the mode written last. `perf.lock` is taken inside it, never the other
+/// way round, and nothing but a switch takes it: one stopped while it holds
+/// this one alone keeps no job and no measurement waiting. Another switch gives
+/// up after [`SWITCH_WAIT`], having changed nothing.
+pub fn with_switch_mutex<T>(paths: &Paths, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let path = &paths.switch_mutex;
+    let mutex = open_lock_file(path)?;
+    let start = Instant::now();
+    loop {
+        match mutex.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) if start.elapsed() < SWITCH_WAIT => {
+                thread::sleep(SWITCH_POLL);
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "another `gatr mode` has not finished after {} seconds (it holds {}): \
+                         if it is stopped, resume or end it, and try again",
+                        SWITCH_WAIT.as_secs(),
+                        path.display()
+                    ),
+                ));
+            }
+            Err(TryLockError::Error(err)) => return Err(err),
+        }
+    }
+    let result = f();
+    unlock(&mutex, path);
+    result
+}
+
 /// Run `f` holding the kernel lock on `path` exclusive, waiting for it.
 fn with_mutex<T>(path: &Path, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     let mutex = open_lock_file(path)?;
@@ -348,10 +396,16 @@ pub struct Owner {
     /// A job's job object (Windows), when it runs in one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_object: Option<String>,
-    /// The CPUs a job's `gatr` could use as it started (Linux, Windows),
-    /// which `gatr mode normal` gives the job back.
+    /// The CPUs a job's `gatr` could use as it started (Linux, Windows), of
+    /// which low compute mode takes the highest. A nested job that inherited
+    /// its CPUs from its parent has its parent's here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpus: Option<Vec<usize>>,
+    /// Those of [`cpus`](Self::cpus) the job runs on in normal mode, from its
+    /// size, which `gatr mode normal` puts it back on. A job of gatr 0.2.0 or
+    /// older records none: all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_cpus: Option<Vec<usize>>,
     /// A job's size (`gatr job --size`). `None` for a measurement, a nested
     /// job, and a job recorded by gatr 0.2.0 or older: see
     /// [`job_size`](Self::job_size).
@@ -376,8 +430,13 @@ impl Owner {
     /// The size of the job this describes: medium for one that records none.
     /// `None` for a nested job, which is part of its parent.
     pub fn job_size(&self) -> Option<Size> {
-        let nested = self.nested_in.is_some() || self.slots == Some(0);
-        (!nested).then(|| self.size.unwrap_or_default())
+        (!self.is_nested()).then(|| self.size.unwrap_or_default())
+    }
+
+    /// Whether this describes a nested job (see [`nested_in`](Self::nested_in)),
+    /// one of gatr 0.2.0 included.
+    pub fn is_nested(&self) -> bool {
+        self.nested_in.is_some() || self.slots == Some(0)
     }
 
     /// The lane the job this describes runs in, if it is in one.
@@ -540,6 +599,7 @@ mod tests {
                 started: 0,
                 job_object: None,
                 cpus: None,
+                job_cpus: None,
                 size: None,
                 nested_in: None,
                 slots: None,

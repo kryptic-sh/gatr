@@ -58,58 +58,18 @@ use crate::gate::{Job, JobState, JobView, Unregistered, scan_jobs_quietly};
 use crate::log::log;
 use crate::mode::{LOW_COMPUTE_LANE_LIMIT, Mode, read_mode_quietly};
 use crate::queue::{self, Key, Ticket, TicketView, WaiterKind, Watched, last_before, queued_jobs};
+use crate::share::{least_cpus, shared_cpus, weight};
 use crate::size::Lane;
 use crate::state::{Owner, Paths, remove_if_exists, with_budget_mutex, write_atomic};
-
-/// The desktop's part of the CPUs: one in this many, rounded down.
-const CPUS_PER_DESKTOP_CPU: usize = 16;
-
-/// The least CPUs the desktop's part is.
-const DESKTOP_MIN_CPUS: usize = 1;
-
-/// The CPUs set aside for the small jobs, all of them together.
-const SMALL_CPUS: usize = 2;
-
-/// The least CPUs medium and large jobs may be left with for any to be set
-/// aside from them.
-const SHARED_MIN_CPUS: usize = 6;
-
-/// The least CPUs a medium job is meant to have.
-const MEDIUM_MIN_CPUS: usize = 2;
-
-/// The least CPUs a large job is meant to have.
-const LARGE_MIN_CPUS: usize = 4;
-
-/// The least CPUs a medium or large job gets of the even split between them,
-/// on a machine that has as many.
-pub const NORMAL_MIN_CPUS_PER_JOB: usize = MEDIUM_MIN_CPUS;
-
-/// The parallelism a small job's command is capped at.
-pub const SMALL_PARALLELISM: usize = 1;
 
 /// The limit a damaged limit file reads as: a damaged file must not lift the
 /// limit it held.
 const DAMAGED_LIMIT: u32 = 1;
 
-/// How many of `cpus` logical CPUs the medium and large jobs share: all but
-/// the desktop's and the small jobs', or all of them where that would leave
-/// fewer than [`SHARED_MIN_CPUS`].
-fn shared_cpus(cpus: usize) -> usize {
-    let desktop = (cpus / CPUS_PER_DESKTOP_CPU).max(DESKTOP_MIN_CPUS);
-    cpus.checked_sub(desktop + SMALL_CPUS)
-        .filter(|&shared| shared >= SHARED_MIN_CPUS)
-        .unwrap_or(cpus)
-}
-
 /// `lane`'s limit when none is set, on a machine with `cpus` logical CPUs:
-/// half the [`shared_cpus`] over the least a job of the lane is meant to have,
-/// at least 1.
+/// half the [`shared_cpus`] over the lane's [`least_cpus`], at least 1.
 pub fn default_limit(lane: Lane, cpus: usize) -> u32 {
-    let least = match lane {
-        Lane::Medium => MEDIUM_MIN_CPUS,
-        Lane::Large => LARGE_MIN_CPUS,
-    };
-    u32::try_from((shared_cpus(cpus) / 2 / least).max(1)).unwrap_or(u32::MAX)
+    u32::try_from((shared_cpus(cpus) / 2 / least_cpus(lane)).max(1)).unwrap_or(u32::MAX)
 }
 
 /// The limit in force on `lane` under `mode`, where `set` is the one set.
@@ -207,18 +167,11 @@ pub fn running(jobs: &[JobView], lane: Lane, limit: u32) -> u64 {
         .sum()
 }
 
-/// Whether a running job takes a share of the CPUs in normal mode: a medium or
-/// large one does, and so does one whose description cannot be read.
-pub fn takes_share(owner: Option<&Owner>) -> bool {
-    owner.is_none_or(|o| o.lane().is_some())
-}
-
-/// The parallelism of a medium or large job in normal mode, `sharing` of them
-/// running with it included, on `cpus` logical CPUs: an even share, rounded
-/// down, at least [`NORMAL_MIN_CPUS_PER_JOB`] where there are as many.
-pub fn parallelism(cpus: usize, sharing: usize) -> usize {
-    let most = cpus.max(1);
-    (cpus / sharing.max(1)).clamp(NORMAL_MIN_CPUS_PER_JOB.min(most), most)
+/// What a running job weighs as the shared CPUs are divided: the [`weight`] of
+/// its lane, nothing for a small or nested one, and as much as any for one
+/// whose description cannot be read.
+fn share_weight(owner: Option<&Owner>) -> usize {
+    owner.map_or(weight(Lane::Large), |o| o.lane().map_or(0, weight))
 }
 
 /// Why a job waits to be admitted.
@@ -243,9 +196,9 @@ pub struct Place {
     pub running: u64,
     /// The limit it was admitted under.
     pub limit: u32,
-    /// The jobs that take a share of the CPUs ([`takes_share`]), this one
-    /// included.
-    pub sharing: usize,
+    /// What the jobs sharing the CPUs weigh together ([`share_weight`]), this
+    /// one included.
+    pub total_weight: usize,
 }
 
 /// An admitted job.
@@ -347,15 +300,16 @@ impl Deferred {
                 limit,
             }));
         }
-        let sharing = jobs
+        let others: usize = jobs
             .iter()
-            .filter(|j| j.state != JobState::Ended && takes_share(j.owner.as_ref()))
-            .count();
+            .filter(|j| j.state != JobState::Ended)
+            .map(|j| share_weight(j.owner.as_ref()))
+            .sum();
         Ok(Look::Start(Some(Place {
             lane,
             running: running + 1,
             limit,
-            sharing: sharing + 1,
+            total_weight: others + weight(lane),
         })))
     }
 }
@@ -455,6 +409,7 @@ mod tests {
             started: 0,
             job_object: None,
             cpus: None,
+            job_cpus: None,
             size,
             nested_in: None,
             slots: None,
@@ -663,24 +618,6 @@ mod tests {
     }
 
     #[test]
-    fn cpus_are_set_aside_only_where_enough_are_left() {
-        // The desktop's 1 up to 31 CPUs, 2 from 32, and the small jobs' 2.
-        for (cpus, shared) in [
-            (0, 0),
-            (1, 1),
-            (3, 3),
-            (8, 8),
-            (9, 6),
-            (16, 13),
-            (31, 28),
-            (32, 28),
-            (64, 58),
-        ] {
-            assert_eq!(shared_cpus(cpus), shared, "{cpus} CPUs");
-        }
-    }
-
-    #[test]
     fn default_limits_follow_the_shared_cpus() {
         for (cpus, medium, large) in [
             (0, 1, 1),
@@ -736,15 +673,12 @@ mod tests {
         ];
         assert_eq!(running(&jobs, Lane::Medium, 7), 2, "no size is medium");
         assert_eq!(running(&jobs, Lane::Large, 3), 1);
-        let sharing = |jobs: &[JobView]| {
+        let weights = |jobs: &[JobView]| {
             jobs.iter()
-                .map(|j| takes_share(j.owner.as_ref()))
+                .map(|j| share_weight(j.owner.as_ref()))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(
-            sharing(&jobs),
-            [false, true, true, true, false, false, true]
-        );
+        assert_eq!(weights(&jobs), [0, 1, 1, 2, 0, 0, 2]);
         jobs.push(view(JobState::Unknown, None));
         assert_eq!(
             running(&jobs, Lane::Medium, 7),
@@ -752,18 +686,7 @@ mod tests {
             "an unreadable entry fills the lane"
         );
         assert_eq!(running(&jobs, Lane::Large, 3), 1 + 3);
-        assert!(takes_share(None));
-    }
-
-    #[test]
-    fn parallelism_is_an_even_share_of_the_cpus() {
-        for (sharing, want) in [(1, 32), (2, 16), (3, 10), (8, 4), (16, 2)] {
-            assert_eq!(parallelism(32, sharing), want, "{sharing} jobs");
-        }
-        assert_eq!(parallelism(32, 20), NORMAL_MIN_CPUS_PER_JOB);
-        assert_eq!(parallelism(32, 0), 32);
-        assert_eq!(parallelism(1, 4), 1);
-        assert_eq!(parallelism(0, 1), 1);
+        assert_eq!(share_weight(None), 2);
     }
 
     /// One look of job `owner` past `gate`, with what it says.
@@ -866,14 +789,18 @@ mod tests {
         write_limit(&paths, Lane::Medium, Some(4)).unwrap();
         write_limit(&paths, Lane::Large, Some(4)).unwrap();
         let mut held = Vec::new();
-        for (id, size, sharing) in [
-            ("a", Size::Large, Some(1)),
+        for (id, size, total_weight) in [
+            ("a", Size::Large, Some(2)),
             ("b", Size::Small, None),
-            ("c", Size::Medium, Some(2)),
-            ("d", Size::Large, Some(3)),
+            ("c", Size::Medium, Some(3)),
+            ("d", Size::Large, Some(5)),
         ] {
             let job = admitted(&paths, &owner(id, Some(size)));
-            assert_eq!(job.place.map(|place| place.sharing), sharing, "{id}");
+            assert_eq!(
+                job.place.map(|place| place.total_weight),
+                total_weight,
+                "{id}"
+            );
             held.push(job);
         }
     }

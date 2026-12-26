@@ -1,87 +1,45 @@
-//! Process limits for low compute mode and normal-mode dynamic CPU pinning:
-//! the limits a job takes on as it starts, turning low compute limits on and
-//! off for jobs already running, and dynamically partitioning/widening CPU
-//! affinity across the running medium and large jobs in normal mode.
+//! The CPUs and the priority a job's processes run with: what a job takes on
+//! as it starts, by its size or for low compute mode, and what `gatr mode`
+//! changes on jobs already running.
 //!
-//! - **Linux:** low compute mode applies the [`LOW_COMPUTE_CPUS`] highest CPUs
-//!   of the allowed set, niceness 19, and the lowest best-effort I/O priority,
-//!   per thread; normal-mode dynamic pinning partitions running jobs into
-//!   disjoint contiguous CPU slices without moving threads that chose custom
-//!   affinity.
-//! - **macOS:** niceness 19 and the background band (`PRIO_DARWIN_BG`). There
-//!   is no CPU affinity API, so dynamic CPU rebalancing is a no-op.
-//! - **Windows:** low compute mode holds the job's job object to the Idle
-//!   priority class on the [`LOW_COMPUTE_CPUS`] highest CPUs of this
-//!   process's affinity mask; normal-mode dynamic pinning updates the job
-//!   object's CPU affinity mask without changing its priority class.
+//! A job's CPUs ([`share::cpus_of`]) are set once, before its command starts,
+//! and only a switch of mode changes them while it runs. Up to 0.2.0 running
+//! jobs were moved as others started and ended. That can crash a program which
+//! asks for its CPUs more than once: rust-lld sizes its per-thread memory by
+//! one answer and its threads by a later one, and writes out of bounds when
+//! the set grew in between. The scheduler divides the CPUs that jobs have in
+//! common, by their niceness or priority class.
+//!
+//! - **Linux:** CPU affinity and niceness, and in low compute mode the lowest
+//!   best-effort I/O priority too, all per thread. A switch moves only the
+//!   threads on exactly the CPUs `gatr` put the job on, so one that chose its
+//!   own keeps them.
+//! - **macOS:** niceness, and in low compute mode the background band
+//!   (`PRIO_DARWIN_BG`). There is no CPU affinity API.
+//! - **Windows:** the job object holds the job to its CPUs and its priority
+//!   class.
 //!
 //! A job's command inherits what `gatr` set on itself before spawning it (on
 //! Windows, the job object's limits), so nothing runs between `gatr` and the
 //! command. A limit the system refuses (a container, seccomp, a privilege) is
 //! logged, and the job runs without it.
 
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::process::Command;
 
-#[cfg(any(not(target_os = "macos"), test))]
-use crate::budget::NORMAL_MIN_CPUS_PER_JOB;
+use crate::gate::{Job, JobState, JobView, named_job_running, scan_jobs_quietly};
 #[cfg(not(target_os = "macos"))]
-use crate::budget::takes_share;
-use crate::gate::{Job, JobState, scan_jobs};
 use crate::log::log;
-#[cfg(any(not(target_os = "macos"), test))]
-use crate::mode::LOW_COMPUTE_CPUS;
-use crate::mode::{LOW_COMPUTE_PARALLELISM, capped_env};
 #[cfg(not(target_os = "macos"))]
-use crate::mode::{Mode, read_mode_quietly};
-use crate::state::{Paths, env_nonempty};
+use crate::mode::LOW_COMPUTE_CPUS;
+use crate::mode::{Mode, capped_env};
+#[cfg(not(target_os = "macos"))]
+use crate::share::{self, highest};
+use crate::size::Size;
+use crate::state::{Owner, Paths, env_nonempty};
 use crate::sys;
-
-/// The `n` highest of `cpus` (ascending), so every job gets the same ones.
-/// Not on macOS, which has no CPU affinity.
-#[cfg(any(not(target_os = "macos"), test))]
-pub fn highest(cpus: &[usize], n: usize) -> &[usize] {
-    &cpus[cpus.len().saturating_sub(n)..]
-}
-
-/// Partition `cpus` into `count` disjoint contiguous slices, returning the
-/// slice for `index` (0-based).
-///
-/// For `count <= 1` (or empty `cpus`), returns all of `cpus`. Otherwise each
-/// slice has length `(cpus.len() / count).max(NORMAL_MIN_CPUS_PER_JOB).min(cpus.len())`,
-/// taking non-overlapping chunks from the front and clamping to the tail slice
-/// if `index * len + len > cpus.len()`.
-#[cfg(any(not(target_os = "macos"), test))]
-pub fn partition_cpus(cpus: &[usize], index: usize, count: usize) -> &[usize] {
-    if cpus.is_empty() || count <= 1 {
-        return cpus;
-    }
-    let len = (cpus.len() / count)
-        .max(NORMAL_MIN_CPUS_PER_JOB)
-        .min(cpus.len());
-    let start = index.saturating_mul(len);
-    if start.saturating_add(len) > cpus.len() {
-        &cpus[cpus.len() - len..]
-    } else {
-        &cpus[start..start + len]
-    }
-}
-
-/// Whether a thread's current affinity `now` is one `gatr` itself may have
-/// assigned (or left untouched from `original`): `original`, the low compute
-/// slice `highest(original, LOW_COMPUTE_CPUS)`, or a contiguous slice of
-/// `original` of length at least [`NORMAL_MIN_CPUS_PER_JOB`] (when `original`
-/// is at least that wide). A thread that chose its own custom single-CPU
-/// affinity is never matched.
-#[cfg(any(target_os = "linux", test))]
-fn is_gatr_affinity(now: &[usize], original: &[usize]) -> bool {
-    if now == original || now == highest(original, LOW_COMPUTE_CPUS) {
-        return true;
-    }
-    original.len() >= NORMAL_MIN_CPUS_PER_JOB
-        && now.len() >= NORMAL_MIN_CPUS_PER_JOB
-        && original.windows(now.len()).any(|w| w == now)
-}
 
 /// The CPUs set in an affinity mask, ascending.
 #[cfg(any(windows, test))]
@@ -97,24 +55,50 @@ pub fn cpus_mask(cpus: &[usize]) -> usize {
     cpus.iter().fold(0, |mask, &cpu| mask | (1 << cpu))
 }
 
-/// `0,1,5`.
+/// `0-3,8`, as the kernel writes them.
 #[cfg(any(not(target_os = "macos"), test))]
 fn cpu_list(cpus: &[usize]) -> String {
-    cpus.iter()
-        .map(usize::to_string)
+    cpus.chunk_by(|a, b| a + 1 == *b)
+        .map(|run| match run {
+            [first, .., last] => format!("{first}-{last}"),
+            _ => run[0].to_string(),
+        })
         .collect::<Vec<_>>()
         .join(",")
 }
 
-/// Prepare a job that starts in low compute mode: limit this process (on
-/// Windows, the job's job object) so that the command inherits it, and cap
-/// the parallelism variables in `cmd`'s environment at
-/// [`LOW_COMPUTE_PARALLELISM`]. Returns the line saying what was applied, for
-/// the caller to log once it holds no lock.
-pub fn job_start(job: &Job, cmd: &mut Command) -> String {
-    let parallelism = cap_parallelism(cmd, LOW_COMPUTE_PARALLELISM);
-    let applied = limit_job_start(job);
-    format!("low compute mode: {}, {parallelism}", applied.join(", "))
+/// The niceness a job of `size` runs at; `None` leaves it as it is.
+#[cfg(unix)]
+fn niceness(size: Size) -> Option<i32> {
+    match size {
+        Size::Small => None,
+        Size::Medium => Some(5),
+        Size::Large => Some(10),
+    }
+}
+
+/// The priority class a job of `size` is held to; `None` leaves it as it is.
+#[cfg(windows)]
+fn priority_class(size: Size) -> Option<sys::PriorityClass> {
+    match size {
+        Size::Small => None,
+        Size::Medium => Some(sys::PriorityClass::BelowNormal),
+        Size::Large => Some(sys::PriorityClass::Idle),
+    }
+}
+
+/// Limit the job `owner` describes, before its command starts, as it is to
+/// run in `mode`: this process (on Windows, the job's job object), so that the
+/// command inherits it. Returns what was applied and what was refused, for the
+/// caller to log once it holds no lock.
+///
+/// In normal mode a nested job is left as it is: it has what its parent has.
+pub fn job_start(job: &Job, owner: &Owner, mode: Mode) -> Vec<String> {
+    match (mode, owner.job_size()) {
+        (Mode::Normal, None) => Vec::new(),
+        (Mode::Normal, Some(size)) => limit_start(job, owner, Some(size)),
+        (Mode::LowCompute, _) => limit_start(job, owner, None),
+    }
 }
 
 /// Cap the parallelism variables in `cmd`'s environment at `n`, and say so:
@@ -137,14 +121,24 @@ pub fn cap_parallelism(cmd: &mut Command, n: usize) -> String {
 }
 
 /// How many CPUs a job's limits and share are counted from: those its
-/// `gatr job` could use as it started (`recorded`, from [`own_cpus`]), else,
-/// where none are recorded (macOS, which has no CPU affinity, or a failed
-/// read), the parallelism the standard library says is available, else one.
+/// `gatr job` could use as it started (`recorded`, from [`cpus_to_record`]),
+/// else, where none are recorded (macOS, which has no CPU affinity, or a
+/// failed read), the parallelism the standard library says is available, else
+/// one.
 pub fn cpu_count(recorded: Option<&[usize]>) -> usize {
     recorded.map_or_else(
         || std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
         <[usize]>::len,
     )
+}
+
+/// The [`cpu_count`] the default limits follow from, for a command that shows
+/// or compares them. Inside a job it is that of the CPUs the job's `gatr`
+/// could use, not of the job's part of them.
+pub fn cpu_count_outside(paths: &Paths) -> usize {
+    let parent = named_job_running(paths).and_then(|job| job.owner);
+    let (cpus, _) = cpus_to_record(None, parent.as_ref());
+    cpu_count(cpus.as_deref())
 }
 
 /// `done` when `result` is a success, else `not_done` with its error.
@@ -156,89 +150,189 @@ fn said<T>(result: std::io::Result<T>, done: &str, not_done: &str) -> String {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn limit_job_start(_job: &Job) -> Vec<String> {
-    let pinned = sys::linux::allowed_cpus(None).and_then(|cpus| {
-        let pick = highest(&cpus, LOW_COMPUTE_CPUS).to_vec();
-        sys::linux::pin(None, &pick).map(|()| pick)
-    });
-    let pinned = match pinned {
-        Ok(cpus) => format!("pinned to CPUs {}", cpu_list(&cpus)),
-        Err(err) => format!("not pinned to CPUs ({err})"),
-    };
-    vec![
-        said(
-            sys::lowest_niceness(None),
-            "niceness 19",
-            "niceness unchanged",
-        ),
-        said(
-            sys::linux::lowest_io_priority(0),
-            "I/O priority best-effort 7",
-            "I/O priority unchanged",
-        ),
-        pinned,
-    ]
-}
-
-#[cfg(target_os = "macos")]
-fn limit_job_start(_job: &Job) -> Vec<String> {
-    vec![
-        said(
-            sys::lowest_niceness(None),
-            "niceness 19",
-            "niceness unchanged",
-        ),
-        said(
-            sys::macos::background(0, true),
-            "background band (efficiency cores, throttled I/O)",
-            "not in the background band",
-        ),
-        "not pinned to CPUs (macOS has no affinity API)".to_owned(),
-    ]
-}
-
-#[cfg(windows)]
-fn limit_job_start(job: &Job) -> Vec<String> {
-    let Some(object) = job.job_object() else {
-        return vec!["not limited (the job runs without a job object)".to_owned()];
-    };
-    let limited = sys::process_affinity().and_then(|process| {
-        let cpus = highest(&mask_cpus(process), LOW_COMPUTE_CPUS).to_vec();
-        object.limit_low_compute(cpus_mask(&cpus)).map(|()| cpus)
-    });
-    match limited {
-        Ok(cpus) => vec![
-            "Idle priority class".to_owned(),
-            format!("pinned to CPUs {}", cpu_list(&cpus)),
-        ],
-        Err(err) => vec![format!("not limited ({err})")],
+/// Put this process at `niceness`, or say why not.
+#[cfg(unix)]
+fn nice_self(niceness: i32) -> String {
+    match sys::raise_niceness(None, niceness) {
+        Ok(true) => format!("niceness {niceness}"),
+        Ok(false) => format!("niceness unchanged (already {niceness} or higher)"),
+        Err(err) => format!("niceness unchanged ({err})"),
     }
 }
 
-/// The CPUs this process may run on, recorded in a job's entry as it
-/// starts: what `gatr mode normal` puts its threads back on.
+/// Limit this process as a job of `size`, or for low compute mode without one.
 #[cfg(target_os = "linux")]
-pub fn own_cpus() -> Option<Vec<usize>> {
+fn limit_start(_job: &Job, owner: &Owner, size: Option<Size>) -> Vec<String> {
+    let mut done = Vec::new();
+    if let Some(niceness) = size.map_or(Some(sys::LOWEST_NICENESS), niceness) {
+        done.push(nice_self(niceness));
+    }
+    if size.is_none() {
+        done.push(said(
+            sys::linux::lowest_io_priority(0),
+            "I/O priority best-effort 7",
+            "I/O priority unchanged",
+        ));
+    }
+    done.push(match start_cpus(owner, size) {
+        Some(cpus) => said(
+            sys::linux::pin(None, cpus),
+            &format!("pinned to CPUs {}", cpu_list(cpus)),
+            "not pinned to CPUs",
+        ),
+        None => NOT_RECORDED.to_owned(),
+    });
+    done
+}
+
+/// Limit this process as a job of `size`, or for low compute mode without one.
+#[cfg(target_os = "macos")]
+fn limit_start(_job: &Job, _owner: &Owner, size: Option<Size>) -> Vec<String> {
+    let mut done = Vec::new();
+    if let Some(niceness) = size.map_or(Some(sys::LOWEST_NICENESS), niceness) {
+        done.push(nice_self(niceness));
+    }
+    if size.is_none() {
+        done.push(said(
+            sys::macos::background(0, true),
+            "background band (efficiency cores, throttled I/O)",
+            "not in the background band",
+        ));
+    }
+    done.push("not pinned to CPUs (macOS has no affinity API)".to_owned());
+    done
+}
+
+/// Limit the job's job object as for `size`, or for low compute mode without
+/// one.
+#[cfg(windows)]
+fn limit_start(job: &Job, owner: &Owner, size: Option<Size>) -> Vec<String> {
+    let Some(object) = job.job_object() else {
+        return vec!["not limited (the job runs without a job object)".to_owned()];
+    };
+    let cpus = start_cpus(owner, size);
+    let priority = size.map_or(Some(sys::PriorityClass::Idle), priority_class);
+    let limits = sys::JobLimits {
+        affinity: cpus.map(cpus_mask),
+        priority,
+    };
+    if let Err(err) = object.limit(&limits) {
+        return vec![format!("not limited ({err})")];
+    }
+    let class = priority.map(|class| format!("{} priority class", class_name(class)));
+    let pinned = cpus.map_or_else(
+        || NOT_RECORDED.to_owned(),
+        |cpus| format!("pinned to CPUs {}", cpu_list(cpus)),
+    );
+    class.into_iter().chain([pinned]).collect()
+}
+
+/// A priority class as Windows' own tools name it.
+#[cfg(windows)]
+fn class_name(class: sys::PriorityClass) -> &'static str {
+    match class {
+        sys::PriorityClass::BelowNormal => "Below normal",
+        sys::PriorityClass::Idle => "Idle",
+    }
+}
+
+/// What a job says whose CPUs could not be read as it started.
+#[cfg(not(target_os = "macos"))]
+const NOT_RECORDED: &str = "not pinned to CPUs (those it may use are unknown)";
+
+/// The CPUs a job starts on: those of its size, or without one low compute
+/// mode's.
+#[cfg(not(target_os = "macos"))]
+fn start_cpus(owner: &Owner, size: Option<Size>) -> Option<&[usize]> {
+    match size {
+        Some(_) => owner.job_cpus.as_deref(),
+        None => owner.cpus.as_deref().map(low_cpus),
+    }
+}
+
+/// The CPUs every job runs on in low compute mode, of the `cpus` one may use.
+#[cfg(not(target_os = "macos"))]
+fn low_cpus(cpus: &[usize]) -> &[usize] {
+    highest(cpus, LOW_COMPUTE_CPUS)
+}
+
+/// What a job about to start records as [`Owner::cpus`] and
+/// [`Owner::job_cpus`]: the CPUs this process may use, and those of `size`.
+///
+/// A nested job (no size) that has the CPUs its `parent`'s record names, in
+/// either mode, records the same as the parent, so that a switch of mode
+/// moves both alike. One on other CPUs has chosen them.
+#[cfg(not(target_os = "macos"))]
+pub fn cpus_to_record(
+    size: Option<Size>,
+    parent: Option<&Owner>,
+) -> (Option<Vec<usize>>, Option<Vec<usize>>) {
+    let Some(own) = own_cpus() else {
+        return (None, None);
+    };
+    if let Some(size) = size {
+        let job_cpus = share::cpus_of(size, &own, core_siblings);
+        return (Some(own), Some(job_cpus));
+    }
+    if let Some((cpus, job_cpus)) = parent.and_then(recorded_cpus)
+        && (own == job_cpus || own == low_cpus(&cpus))
+    {
+        return (Some(cpus), Some(job_cpus));
+    }
+    (Some(own.clone()), Some(own))
+}
+
+/// macOS has no CPU affinity to record.
+#[cfg(target_os = "macos")]
+pub fn cpus_to_record(
+    _size: Option<Size>,
+    _parent: Option<&Owner>,
+) -> (Option<Vec<usize>>, Option<Vec<usize>>) {
+    (None, None)
+}
+
+/// The logical CPUs of a CPU's core, for [`share::cpus_of`].
+#[cfg(target_os = "linux")]
+use crate::sys::linux::core_siblings;
+
+/// Not asked for: Windows numbers the logical CPUs of a core one after
+/// another, so the lowest CPUs are whole cores already.
+#[cfg(windows)]
+fn core_siblings(_cpu: usize) -> Vec<usize> {
+    Vec::new()
+}
+
+/// The CPUs a record names: all the job may use, and those it runs on in
+/// normal mode, all of them where a gatr before job sizes wrote it. Anyone can
+/// write a record, and a number of [`MAX_CPUS`] or more panics or wraps where
+/// it is used: a record with one counts as naming none.
+#[cfg(not(target_os = "macos"))]
+fn recorded_cpus(owner: &Owner) -> Option<(Vec<usize>, Vec<usize>)> {
+    let cpus = owner.cpus.clone()?;
+    let job_cpus = owner.job_cpus.clone().unwrap_or_else(|| cpus.clone());
+    cpus.iter()
+        .chain(&job_cpus)
+        .all(|&cpu| cpu < MAX_CPUS)
+        .then_some((cpus, job_cpus))
+}
+
+/// The CPUs this process may run on.
+#[cfg(target_os = "linux")]
+fn own_cpus() -> Option<Vec<usize>> {
     sys::linux::allowed_cpus(None)
         .inspect_err(|err| log!("cannot read the CPUs this job may use: {err}"))
         .ok()
 }
 
-/// The CPUs of this process's affinity mask, recorded in a job's entry as it
-/// starts: what `gatr mode normal` gives its job object back.
+/// The CPUs of this process's affinity mask. Windows gives an empty one to a
+/// process with threads in several processor groups: those are unknown.
 #[cfg(windows)]
-pub fn own_cpus() -> Option<Vec<usize>> {
+fn own_cpus() -> Option<Vec<usize>> {
     sys::process_affinity()
         .map(mask_cpus)
         .inspect_err(|err| log!("cannot read the CPUs this job may use: {err}"))
         .ok()
-}
-
-/// macOS has no CPU affinity to record.
-#[cfg(target_os = "macos")]
-pub fn own_cpus() -> Option<Vec<usize>> {
-    None
+        .filter(|cpus| !cpus.is_empty())
 }
 
 /// The CPU numbers an affinity set (Linux) or mask (Windows) holds are those
@@ -258,26 +352,36 @@ struct Running {
     /// started: a process given that pid later started after it.
     #[cfg(target_os = "macos")]
     started: u64,
-    /// The CPUs its `gatr job` could use as it started, each below
-    /// [`MAX_CPUS`].
+    /// Its [`recorded_cpus`].
     #[cfg(any(target_os = "linux", windows))]
-    cpus: Option<Vec<usize>>,
-    /// Whether it takes a share of the CPUs in normal mode.
-    #[cfg(any(target_os = "linux", windows))]
-    takes_share: bool,
+    cpus: Option<(Vec<usize>, Vec<usize>)>,
+    /// Its size, unless it is nested or an older gatr recorded none: those
+    /// are held to no priority in normal mode.
+    #[cfg(windows)]
+    size: Option<Size>,
     #[cfg(windows)]
     job_object: Option<String>,
 }
 
-/// The jobs registered and not ended.
-fn running_jobs(paths: &Paths) -> Vec<Running> {
-    let jobs = match scan_jobs(paths, false) {
-        Ok(jobs) => jobs,
+/// The jobs registered and not ended, a nested one before the job it was
+/// started from: put back first, it is on its own CPUs again when that one's
+/// turn comes, which then leaves it alone.
+fn running_jobs(paths: &Paths, said: &mut Vec<String>) -> Vec<Running> {
+    let mut jobs = match scan_jobs_quietly(paths, false) {
+        Ok((jobs, looks)) => {
+            said.extend(looks);
+            jobs
+        }
         Err(err) => {
-            log!("cannot read {}: {err}", paths.jobs.display());
+            said.push(format!("cannot read {}: {err}", paths.jobs.display()));
             return Vec::new();
         }
     };
+    let depths: BTreeMap<String, usize> = jobs
+        .iter()
+        .map(|j| (j.id.clone(), depth(&jobs, j)))
+        .collect();
+    jobs.sort_by_key(|j| Reverse(depths[&j.id]));
     jobs.into_iter()
         .filter(|j| j.state != JobState::Ended)
         .map(|j| Running {
@@ -285,16 +389,10 @@ fn running_jobs(paths: &Paths) -> Vec<Running> {
             pid: j.owner.as_ref().map(|o| o.pid),
             #[cfg(target_os = "macos")]
             started: j.owner.as_ref().map_or(0, |o| o.started),
-            // Anyone can write a record, and a number of `MAX_CPUS` or more
-            // panics or wraps where it is used: such a list counts as none.
             #[cfg(any(target_os = "linux", windows))]
-            cpus: j
-                .owner
-                .as_ref()
-                .and_then(|o| o.cpus.clone())
-                .filter(|cpus| cpus.iter().all(|&cpu| cpu < MAX_CPUS)),
-            #[cfg(any(target_os = "linux", windows))]
-            takes_share: takes_share(j.owner.as_ref()),
+            cpus: j.owner.as_ref().and_then(recorded_cpus),
+            #[cfg(windows)]
+            size: j.owner.as_ref().and_then(|o| o.size),
             #[cfg(windows)]
             job_object: j.owner.as_ref().and_then(|o| o.job_object.clone()),
             id: j.id,
@@ -302,55 +400,33 @@ fn running_jobs(paths: &Paths) -> Vec<Running> {
         .collect()
 }
 
-/// Make every running job follow a change of mode: `low` puts low compute
-/// mode's limits on each; off lifts those that can be lifted. Logs one line
-/// per job changed, and returns how many jobs were found.
-pub fn follow_mode(paths: &Paths, low: bool) -> usize {
-    let jobs = running_jobs(paths);
+/// How deep job `job` is nested: the nested ones among it and the `jobs` it is
+/// in, one in another. A nested job of gatr 0.2.0 does not name the job it is
+/// in, and counts as one all the same. Bounded by the number of `jobs`: anyone
+/// can write a record, and so a circle of them.
+fn depth(jobs: &[JobView], job: &JobView) -> usize {
+    let parent = |job: &JobView| {
+        let id = job.owner.as_ref()?.nested_in.as_ref()?;
+        jobs.iter().find(|j| j.id == *id)
+    };
+    std::iter::successors(Some(job), |job| parent(job))
+        .take(jobs.len())
+        .filter(|job| job.owner.as_ref().is_some_and(Owner::is_nested))
+        .count()
+}
+
+/// Make every running job follow the mode: `low` puts low compute mode's
+/// limits on each; off lifts those that can be lifted. Called holding the
+/// `mode.lock` mutex, so it logs nothing: it returns how many jobs were found,
+/// and what to say, a line for each job changed.
+pub fn follow_mode(paths: &Paths, low: bool) -> (usize, Vec<String>) {
+    let mut said = Vec::new();
+    let jobs = running_jobs(paths, &mut said);
     for job in &jobs {
-        follow_job(paths, job, low);
+        follow_job(paths, job, low, &mut said);
     }
-    jobs.len()
+    (jobs.len(), said)
 }
-
-/// Whether normal mode is on, without a word about a damaged mode file.
-#[cfg(not(target_os = "macos"))]
-fn in_normal(paths: &Paths) -> bool {
-    read_mode_quietly(paths).0 == Mode::Normal
-}
-
-/// In normal mode, split the CPUs evenly between the running medium and large
-/// jobs ([`takes_share`]), leaving the small and nested ones as they are.
-/// Never called while holding `perf.lock` or `budget.lock`.
-#[cfg(not(target_os = "macos"))]
-pub fn rebalance_normal(paths: &Paths) {
-    if !in_normal(paths) {
-        return;
-    }
-    let mut jobs: Vec<Running> = running_jobs(paths)
-        .into_iter()
-        .filter(|j| j.takes_share)
-        .collect();
-    if jobs.is_empty() {
-        return;
-    }
-    jobs.sort_by(|a, b| a.id.cmp(&b.id));
-    let count = jobs.len();
-    for (index, job) in jobs.iter().enumerate() {
-        if !in_normal(paths) {
-            return;
-        }
-        rebalance_job(paths, job, index, count);
-        if !in_normal(paths) {
-            follow_job(paths, job, true);
-            return;
-        }
-    }
-}
-
-/// macOS has no CPU affinity API, so dynamic CPU rebalancing is a no-op.
-#[cfg(target_os = "macos")]
-pub fn rebalance_normal(_paths: &Paths) {}
 
 /// The pids of a job's processes among `procs`: those holding its entry lock
 /// as members ([`sys::ProcInfo::member`]), `recorded` (its `gatr job`, whose
@@ -363,7 +439,7 @@ pub fn rebalance_normal(_paths: &Paths) {}
 /// child of the dead parent did not.
 #[cfg(unix)]
 pub fn job_members(procs: &[sys::ProcInfo], recorded: Option<u32>) -> Vec<&sys::ProcInfo> {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
     let mut children: BTreeMap<u32, Vec<&sys::ProcInfo>> = BTreeMap::new();
     for p in procs {
         children.entry(p.ppid).or_default().push(p);
@@ -411,6 +487,8 @@ const MAX_LOOKS: usize = 5;
 struct Tally {
     /// Processes found in the job, on any look.
     found: usize,
+    /// Whether anything about any of them changed.
+    changed: bool,
     /// Processes every limit was applied to.
     done: usize,
     /// `pid N: what (why)` for each process a limit was refused for.
@@ -425,8 +503,9 @@ fn change_members(
     recorded: impl Fn(&[sys::ProcInfo]) -> Option<u32>,
     mut change: impl FnMut(&sys::ProcInfo) -> Option<Outcome>,
 ) -> std::io::Result<Tally> {
-    let mut last = std::collections::BTreeMap::new();
+    let mut last = BTreeMap::new();
     let mut found = std::collections::BTreeSet::new();
+    let mut any_changed = false;
     for _ in 0..MAX_LOOKS {
         let procs = look()?;
         let mut changed = false;
@@ -438,12 +517,14 @@ fn change_members(
                 last.insert(p.pid, outcome.refused);
             }
         }
+        any_changed |= changed;
         if !changed {
             break;
         }
     }
     Ok(Tally {
         found: found.len(),
+        changed: any_changed,
         done: last.values().filter(|r| r.is_empty()).count(),
         refused: last
             .iter()
@@ -453,26 +534,26 @@ fn change_members(
     })
 }
 
-/// Log how changing `job`'s processes to `what` went.
+/// How changing `job`'s processes to `what` went; `None` when they were as
+/// they should be.
 #[cfg(unix)]
-fn report(job: &Running, what: &str, tally: std::io::Result<Tally>) {
+fn report(job: &Running, what: &str, tally: std::io::Result<Tally>) -> Option<String> {
+    let id = &job.id;
     match tally {
         // A running job always has a process holding its entry lock (its
         // `gatr job`, or its command): finding none means this OS hides
         // them from the look, which must not pass for a job left alone.
-        Ok(Tally { found: 0, .. }) => log!(
-            "job {}: WARNING: none of its processes could be found, so none was changed",
-            job.id
-        ),
-        Ok(Tally { done, refused, .. }) if refused.is_empty() => {
-            log!("job {}: {done} process(es) {what}", job.id);
-        }
-        Ok(Tally { done, refused, .. }) => log!(
-            "job {}: {done} process(es) {what}; refused for {}",
-            job.id,
+        Ok(Tally { found: 0, .. }) => Some(format!(
+            "job {id}: WARNING: none of its processes could be found, so none was changed"
+        )),
+        Ok(Tally { done, refused, .. }) if !refused.is_empty() => Some(format!(
+            "job {id}: {done} process(es) {what}; refused for {}",
             refused.join("; ")
-        ),
-        Err(err) => log!("cannot list the processes of job {}: {err}", job.id),
+        )),
+        Ok(Tally { changed, done, .. }) => {
+            changed.then(|| format!("job {id}: {done} process(es) {what}"))
+        }
+        Err(err) => Some(format!("cannot list the processes of job {id}: {err}")),
     }
 }
 
@@ -485,7 +566,7 @@ fn refused(outcome: &mut Outcome, what: &str, err: std::io::Error) {
 }
 
 #[cfg(target_os = "linux")]
-fn follow_job(paths: &Paths, job: &Running, low: bool) {
+fn follow_job(paths: &Paths, job: &Running, low: bool, said: &mut Vec<String>) {
     use std::os::unix::fs::MetadataExt;
     let Some(lock) = std::fs::canonicalize(paths.job_lock(&job.id))
         .and_then(|path| std::fs::metadata(&path).map(|meta| (path, meta.ino())))
@@ -494,35 +575,53 @@ fn follow_job(paths: &Paths, job: &Running, low: bool) {
         // Ended since it was listed.
         return;
     };
-    let original = job.cpus.as_deref();
-    if original.is_none() {
-        log!(
+    let cpus = job.cpus.as_ref();
+    if cpus.is_none() {
+        said.push(format!(
             "job {}: its CPUs are not recorded, so they are left as they are",
             job.id
-        );
+        ));
     }
-    if !low && original.is_none() {
+    if !low && cpus.is_none() {
         return;
     }
     let what = if low {
         "now at niceness 19 and I/O priority best-effort 7, on the highest CPUs"
     } else {
-        "back on the CPUs the job started with"
+        "back on the CPUs the job had"
     };
+    let moved = cpus.map(|(all, job_cpus)| {
+        let low_cpus = low_cpus(all);
+        if low {
+            (job_cpus.as_slice(), low_cpus)
+        } else {
+            (low_cpus, job_cpus.as_slice())
+        }
+    });
     let tally = change_members(
         || sys::linux::processes(&lock.0, lock.1),
         |_| None,
-        |p| change_process(p, low, original),
+        |p| change_process(p, low, moved, said),
     );
-    report(job, what, tally);
+    said.extend(report(job, what, tally));
 }
 
-/// Limit (`low`) or widen process `p`, every thread of it. `None` if it
-/// ended, or is no longer the process looked at (its start time differs).
-/// Each thread is checked to belong to `p` just before it is changed, and
-/// again after, which says whether its id went to another thread meanwhile.
+/// A change of CPUs: from the first set to the second.
 #[cfg(target_os = "linux")]
-fn change_process(p: &sys::ProcInfo, low: bool, original: Option<&[usize]>) -> Option<Outcome> {
+type Move<'a> = (&'a [usize], &'a [usize]);
+
+/// Make process `p`, every thread of it, follow a change of mode, as
+/// [`change_thread`] does one. `None` if it ended, or is no longer the process
+/// looked at (its start time differs). Each thread is checked to belong to `p`
+/// just before it is changed, and again after, which says whether its id went
+/// to another thread meanwhile.
+#[cfg(target_os = "linux")]
+fn change_process(
+    p: &sys::ProcInfo,
+    low: bool,
+    moved: Option<Move>,
+    said: &mut Vec<String>,
+) -> Option<Outcome> {
     use sys::linux;
     if linux::start_time(p.pid) != Some(p.start) {
         return None;
@@ -533,47 +632,34 @@ fn change_process(p: &sys::ProcInfo, low: bool, original: Option<&[usize]>) -> O
         let Some(start) = linux::thread_start_time(p.pid, tid) else {
             continue;
         };
-        change_thread(tid, low, original, &mut outcome);
+        change_thread(tid, low, moved, &mut outcome);
         if linux::thread_start_time(p.pid, tid) != Some(start)
             && std::path::Path::new(&format!("/proc/{}", tid.as_raw_nonzero())).exists()
         {
-            log!(
+            said.push(format!(
                 "thread {} of pid {} ended while it was changed, and its id now names \
                  another thread, which may have been changed instead",
                 tid.as_raw_nonzero(),
                 p.pid
-            );
+            ));
         }
     }
     Some(outcome)
 }
 
-/// Limit (`low`) or widen thread `tid`, each limit on its own, so that one
-/// refused does not keep the others from applying. Its CPUs change only
-/// while they are what low compute mode leaves them as: `original`, the
-/// job's (the highest of them, to widen). A thread that chose its own CPUs
-/// keeps them either way.
+/// Move thread `tid` as `moved` says, if it is on the CPUs `gatr` put it on:
+/// one on any others chose them, and keeps them. With `low`, lower its
+/// priorities too. Each limit is changed on its own, so that one refused does
+/// not keep the others from applying.
 #[cfg(target_os = "linux")]
-fn change_thread(
-    tid: rustix::process::Pid,
-    low: bool,
-    original: Option<&[usize]>,
-    outcome: &mut Outcome,
-) {
+fn change_thread(tid: rustix::process::Pid, low: bool, moved: Option<Move>, outcome: &mut Outcome) {
     use sys::linux;
-    if let Some(original) = original {
-        let pick = highest(original, LOW_COMPUTE_CPUS);
-        let to = if low { pick } else { original };
+    if let Some((from, to)) = moved.filter(|(from, to)| from != to) {
         match linux::allowed_cpus(Some(tid)) {
-            Ok(now)
-                if now != to
-                    && ((low && is_gatr_affinity(&now, original)) || (!low && now == pick)) =>
-            {
-                match linux::pin(Some(tid), to) {
-                    Ok(()) => outcome.changed = true,
-                    Err(err) => refused(outcome, "CPUs", err),
-                }
-            }
+            Ok(now) if now == from => match linux::pin(Some(tid), to) {
+                Ok(()) => outcome.changed = true,
+                Err(err) => refused(outcome, "CPUs", err),
+            },
             Ok(_) => {}
             Err(err) => refused(outcome, "CPUs", err),
         }
@@ -581,7 +667,7 @@ fn change_thread(
     if !low {
         return;
     }
-    match sys::lowest_niceness(Some(tid)) {
+    match sys::raise_niceness(Some(tid), sys::LOWEST_NICENESS) {
         Ok(niced) => outcome.changed |= niced,
         Err(err) => refused(outcome, "niceness", err),
     }
@@ -590,74 +676,11 @@ fn change_thread(
     }
 }
 
-/// Re-pin `job`'s threads to its normal-mode dynamic CPU slice (`index` of
-/// `count`), leaving alone any thread that chose its own custom CPU affinity.
-#[cfg(target_os = "linux")]
-fn rebalance_job(paths: &Paths, job: &Running, index: usize, count: usize) {
-    use std::os::unix::fs::MetadataExt;
-    let Some(original) = job.cpus.as_deref() else {
-        return;
-    };
-    let target = partition_cpus(original, index, count);
-    let Ok(lock) = std::fs::canonicalize(paths.job_lock(&job.id))
-        .and_then(|path| std::fs::metadata(&path).map(|meta| (path, meta.ino())))
-    else {
-        return;
-    };
-    let _ = change_members(
-        || sys::linux::processes(&lock.0, lock.1),
-        |_| None,
-        |p| rebalance_process(paths, p, original, target),
-    );
-}
-
-#[cfg(target_os = "linux")]
-fn rebalance_process(
-    paths: &Paths,
-    p: &sys::ProcInfo,
-    original: &[usize],
-    target: &[usize],
-) -> Option<Outcome> {
-    use sys::linux;
-    if !in_normal(paths) || linux::start_time(p.pid) != Some(p.start) {
-        return None;
-    }
-    let tids = linux::threads(p.pid).ok()?;
-    let mut outcome = Outcome::default();
-    for tid in tids {
-        let Some(start) = linux::thread_start_time(p.pid, tid) else {
-            continue;
-        };
-        if let Ok(now) = linux::allowed_cpus(Some(tid))
-            && now != target
-            && is_gatr_affinity(&now, original)
-        {
-            if !in_normal(paths) {
-                return None;
-            }
-            if linux::pin(Some(tid), target).is_ok() {
-                outcome.changed = true;
-            }
-        }
-        if linux::thread_start_time(p.pid, tid) != Some(start)
-            && std::path::Path::new(&format!("/proc/{}", tid.as_raw_nonzero())).exists()
-        {
-            log!(
-                "thread {} of pid {} ended while it was rebalanced, and its id now names \
-                 another thread, which may have been changed instead",
-                tid.as_raw_nonzero(),
-                p.pid
-            );
-        }
-    }
-    Some(outcome)
-}
-
 /// On macOS only turning the mode on changes running jobs: niceness cannot
 /// be lowered again unprivileged, and the background band is left as it is,
 /// since a process may have put itself there.
 #[cfg(target_os = "macos")]
-fn follow_job(paths: &Paths, job: &Running, low: bool) {
+fn follow_job(paths: &Paths, job: &Running, low: bool, said: &mut Vec<String>) {
     if !low {
         return;
     }
@@ -675,15 +698,16 @@ fn follow_job(paths: &Paths, job: &Running, low: bool) {
             job.pid
                 .filter(|pid| procs.iter().any(|p| p.pid == *pid && p.start < started_by))
         },
-        change_process,
+        |p| change_process(p, said),
     );
-    report(job, "now at niceness 19 in the background band", tally);
+    let what = "now at niceness 19 in the background band";
+    said.extend(report(job, what, tally));
 }
 
 /// Put process `p` at niceness 19 in the background band, each on its own.
 /// `None` if it ended, or is no longer the process looked at.
 #[cfg(target_os = "macos")]
-fn change_process(p: &sys::ProcInfo) -> Option<Outcome> {
+fn change_process(p: &sys::ProcInfo, said: &mut Vec<String>) -> Option<Outcome> {
     use sys::macos;
     if macos::start_time(p.pid) != Some(p.start) {
         return None;
@@ -691,7 +715,7 @@ fn change_process(p: &sys::ProcInfo) -> Option<Outcome> {
     let raw = libc::pid_t::try_from(p.pid).ok()?;
     let pid = rustix::process::Pid::from_raw(raw)?;
     let mut outcome = Outcome::default();
-    match sys::lowest_niceness(Some(pid)) {
+    match sys::raise_niceness(Some(pid), sys::LOWEST_NICENESS) {
         Ok(niced) => outcome.changed |= niced,
         Err(err) => refused(&mut outcome, "niceness", err),
     }
@@ -702,80 +726,66 @@ fn change_process(p: &sys::ProcInfo) -> Option<Outcome> {
         }
     }
     if macos::start_time(p.pid).is_some_and(|start| start != p.start) {
-        log!(
+        said.push(format!(
             "pid {} ended while it was changed, and now names another process, \
              which may have been changed instead",
             p.pid
-        );
+        ));
     }
     Some(outcome)
 }
 
 #[cfg(windows)]
-fn follow_job(_paths: &Paths, job: &Running, low: bool) {
+fn follow_job(_paths: &Paths, job: &Running, low: bool, said: &mut Vec<String>) {
     let Some(name) = &job.job_object else {
-        log!("job {}: not changed: it runs without a job object", job.id);
+        said.push(format!(
+            "job {}: not changed: it runs without a job object",
+            job.id
+        ));
         return;
     };
-    // The CPUs its `gatr job` had as it started, both ways: what its
-    // processes were given. This process's own only for an entry that did
-    // not record them.
-    let original = match &job.cpus {
-        Some(cpus) => Ok(cpus_mask(cpus)),
-        None => sys::process_affinity(),
-    };
-    let limits = original.map(|original| {
+    if job.cpus.is_none() {
+        said.push(format!(
+            "job {}: its CPUs are not recorded, so they are left as they are",
+            job.id
+        ));
+    }
+    let cpus = job.cpus.as_ref().map(|(all, job_cpus)| {
         if low {
-            let cpus = highest(&mask_cpus(original), LOW_COMPUTE_CPUS).to_vec();
-            (
-                sys::JobLimits::Low(cpus_mask(&cpus)),
-                format!("now at the Idle priority class on CPUs {}", cpu_list(&cpus)),
-            )
+            low_cpus(all)
         } else {
-            (
-                sys::JobLimits::Lifted(original),
-                format!(
-                    "back at the Normal priority class on CPUs {}",
-                    cpu_list(&mask_cpus(original))
-                ),
-            )
+            job_cpus.as_slice()
         }
     });
-    let result =
-        limits.and_then(|(limits, said)| sys::follow_mode(name, limits).map(|c| (c, said)));
-    match result {
-        Ok((Some(true), said)) => log!("job {}: {said}", job.id),
-        Ok((Some(false), _)) => log!("job {}: had no limits to lift", job.id),
-        Ok((None, _)) => log!(
+    let priority = if low {
+        Some(sys::PriorityClass::Idle)
+    } else {
+        job.size.and_then(priority_class)
+    };
+    let limits = sys::JobLimits {
+        affinity: cpus.map(cpus_mask),
+        priority,
+    };
+    match sys::limit_job_object(name, &limits) {
+        // As it should be already.
+        Ok(Some(false)) => {}
+        Ok(Some(true)) => said.push(format!(
+            "job {}: {} at the {} priority class{}",
+            job.id,
+            if low { "now" } else { "back" },
+            priority.map_or("Normal", class_name),
+            cpus.map_or_else(String::new, |cpus| format!(" on CPUs {}", cpu_list(cpus)))
+        )),
+        Ok(None) => said.push(format!(
             "job {}: not changed: its job object {name} cannot be found (it may run in \
              another Windows session, whose Local\\ names this one cannot see)",
             job.id
-        ),
-        Err(err) => log!("job {}: cannot change its job object {name}: {err}", job.id),
+        )),
+        Err(err) => said.push(format!(
+            "job {}: cannot change its job object {name}: {err}",
+            job.id
+        )),
     }
-}
-
-/// Update `job`'s job object affinity mask to its normal-mode dynamic CPU
-/// slice without touching its priority class (or lift the affinity limit when
-/// the slice covers all `original` CPUs).
-#[cfg(windows)]
-fn rebalance_job(_paths: &Paths, job: &Running, index: usize, count: usize) {
-    let Some(name) = &job.job_object else {
-        return;
-    };
-    let Some(original) = job.cpus.as_deref() else {
-        return;
-    };
-    let target = partition_cpus(original, index, count);
-    if target.is_empty() {
-        return;
-    }
-    let limits = if target == original {
-        sys::JobLimits::LiftAffinity(cpus_mask(original))
-    } else {
-        sys::JobLimits::Affinity(cpus_mask(target))
-    };
-    let _ = sys::follow_mode(name, limits);
 }
 
 #[cfg(test)]
@@ -783,56 +793,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_highest_cpus_are_picked() {
-        assert_eq!(highest(&[0, 1, 2, 3], 2), &[2, 3]);
-        assert_eq!(highest(&[0, 4, 9], 2), &[4, 9]);
-        assert_eq!(highest(&[5], 2), &[5]);
-        assert_eq!(highest(&[], 2), &[] as &[usize]);
-    }
-
-    #[test]
-    fn partition_cpus_splits_disjoint_slices() {
-        let cpus32: Vec<usize> = (0..32).collect();
-        assert_eq!(partition_cpus(&cpus32, 0, 1), &cpus32[..]);
-        assert_eq!(partition_cpus(&cpus32, 0, 2), &cpus32[0..16]);
-        assert_eq!(partition_cpus(&cpus32, 1, 2), &cpus32[16..32]);
-        assert_eq!(partition_cpus(&cpus32, 0, 4), &cpus32[0..8]);
-        assert_eq!(partition_cpus(&cpus32, 1, 4), &cpus32[8..16]);
-        assert_eq!(partition_cpus(&cpus32, 2, 4), &cpus32[16..24]);
-        assert_eq!(partition_cpus(&cpus32, 3, 4), &cpus32[24..32]);
-        for i in 0..16 {
-            assert_eq!(partition_cpus(&cpus32, i, 16), &cpus32[i * 2..i * 2 + 2]);
-        }
-        // Tail clamp when count exceeds cpus / NORMAL_MIN_CPUS_PER_JOB.
-        assert_eq!(partition_cpus(&[0, 1, 2, 3], 0, 3), &[0, 1]);
-        assert_eq!(partition_cpus(&[0, 1, 2, 3], 1, 3), &[2, 3]);
-        assert_eq!(partition_cpus(&[0, 1, 2, 3], 2, 3), &[2, 3]);
-        // Small and empty CPU sets.
-        assert_eq!(partition_cpus(&[5], 0, 2), &[5]);
-        assert_eq!(partition_cpus(&[5], 1, 2), &[5]);
-        assert_eq!(partition_cpus(&[], 0, 2), &[] as &[usize]);
-    }
-
-    #[test]
-    fn is_gatr_affinity_protects_custom_pins() {
-        let original: Vec<usize> = (0..8).collect();
-        assert!(is_gatr_affinity(&original, &original));
-        assert!(is_gatr_affinity(&[6, 7], &original));
-        assert!(is_gatr_affinity(&[0, 1, 2, 3], &original));
-        assert!(is_gatr_affinity(&[2, 3], &original));
-        // Custom single-CPU pin is never touched.
-        assert!(!is_gatr_affinity(&[0], &original));
-        assert!(!is_gatr_affinity(&[7], &original));
-        // Non-contiguous custom affinity is never touched.
-        assert!(!is_gatr_affinity(&[0, 2, 4], &original));
-    }
-
-    #[test]
     fn masks_and_cpu_lists_convert() {
         assert_eq!(mask_cpus(0b1011), vec![0, 1, 3]);
         assert_eq!(cpus_mask(&[0, 1, 3]), 0b1011);
-        assert_eq!(cpus_mask(highest(&mask_cpus(0xff), 2)), 0xc0);
-        assert_eq!(cpu_list(&[2, 3]), "2,3");
+        assert_eq!(cpu_list(&[2, 3]), "2-3");
+        assert_eq!(cpu_list(&[0, 2, 3, 4, 9]), "0,2-4,9");
+        assert_eq!(cpu_list(&[]), "");
     }
 
     #[cfg(unix)]
@@ -935,6 +901,7 @@ mod tests {
             tally,
             Tally {
                 found: 3,
+                changed: true,
                 done: 2,
                 refused: vec!["pid 6: niceness (denied)".to_owned()],
             }

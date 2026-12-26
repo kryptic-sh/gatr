@@ -16,6 +16,13 @@ CI's tests do not settle these on Windows:
 - That a job object's name goes with its last handle while processes still run
   in it ([platforms](../platforms.md#windows)): no test starts a process that
   does not inherit the handle.
+- That the lowest CPUs are whole cores ([platforms](../platforms.md#windows)),
+  so that the desktop keeps one.
+- A job on a machine where CPUs are set aside: CI's runners have too few, so
+  there medium and large jobs always have every CPU.
+- Whether the job object's priority class works without administrator rights, as
+  it goes to Below normal or Idle and back up to Normal: CI's runners are
+  elevated.
 - Whether affinity and the Idle priority class are enough in low compute mode
   while gaming. If not, a CPU rate cap on the job object
   (`JobObjectCpuRateControlInformation`) is next.

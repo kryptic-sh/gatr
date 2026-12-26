@@ -98,7 +98,9 @@
 //! `waiting_on_another_measurement_does_not_use_up_the_drain`, and
 //! `a_waiting_job_goes_before_the_next_measurement` under a limit too.
 //!
-//! Job sizes and lanes: `protocol/sizes.rs`.
+//! Job sizes and lanes: `protocol/sizes.rs`. The CPUs, priority and
+//! parallelism of a job: `protocol/cpus.rs`. Switches of mode that overlap or
+//! are cut short: `protocol/switch.rs`.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -112,9 +114,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gatr::exit;
 use serde_json::Value;
 
-// Not `tests/sizes.rs`, which cargo would build as a test of its own.
+// Not in `tests/` itself, where cargo would build each as a test of its own.
+#[path = "protocol/cpus.rs"]
+mod cpus;
 #[path = "protocol/sizes.rs"]
 mod sizes;
+#[path = "protocol/switch.rs"]
+mod switch;
+
+use cpus::{assert_cpus_of, assert_sized, settled, shared_of};
 
 /// Bounds a wait that should end.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -148,7 +156,7 @@ const HELPER_ARGS: [&str; 4] = ["helper", "--exact", "--nocapture", "--quiet"];
 /// - `probes`: the same to `M/NAME.0.probe`, then to `M/NAME.K.probe` each
 ///   time `M/NAME.K.ask` appears, until it may exit as `gate` does. With
 ///   `GATR_TEST_HOLD` set, it holds that file open meanwhile (see [`hold`]);
-///   with `GATR_TEST_PIN` set (Linux), it first pins itself to that CPU.
+///   with `GATR_TEST_PIN` set (Linux), it first pins itself to those CPUs.
 /// - `crowd`: see [`sizes::crowd`].
 #[test]
 fn helper() {
@@ -209,8 +217,8 @@ fn helper() {
         Some("probes") => {
             let _held = env::var_os(HOLD).map(|path| hold(Path::new(&path)));
             #[cfg(target_os = "linux")]
-            if let Some(cpu) = env::var_os(PIN) {
-                pin_self(cpu.to_str().unwrap().parse().unwrap());
+            if let Some(cpus) = env::var_os(PIN) {
+                pin_self(&cpu_set(cpus.to_str().unwrap()));
             }
             let mut k = 0;
             loop {
@@ -225,6 +233,7 @@ fn helper() {
                 }
             }
         }
+        Some("inside") => cpus::gatr_inside(&m),
         Some("crowd") => {
             sizes::crowd(&m, &name);
             0
@@ -237,7 +246,7 @@ fn helper() {
 /// A file the `probes` helper holds open.
 const HOLD: &str = "GATR_TEST_HOLD";
 
-/// A CPU the `probes` helper pins all its threads to (Linux).
+/// The CPUs the `probes` helper pins all its threads to (Linux), as a list.
 #[cfg(target_os = "linux")]
 const PIN: &str = "GATR_TEST_PIN";
 
@@ -257,12 +266,14 @@ fn hold(path: &Path) -> Vec<File> {
     vec![File::open(path).unwrap()]
 }
 
-/// Pin every thread of this process to `cpu`, as a program choosing its
+/// Pin every thread of this process to `cpus`, as a program choosing its
 /// own CPUs does.
 #[cfg(target_os = "linux")]
-fn pin_self(cpu: usize) {
+fn pin_self(cpus: &[usize]) {
     let mut set = rustix::thread::CpuSet::new();
-    set.set(cpu);
+    for &cpu in cpus {
+        set.set(cpu);
+    }
     for entry in fs::read_dir("/proc/self/task").unwrap() {
         let tid: i32 = entry
             .unwrap()
@@ -292,7 +303,7 @@ fn write_probe(path: &Path) {
     fs::rename(&tmp, path).unwrap();
 }
 
-/// What low compute mode changes, as this process sees it: the parallelism
+/// What a job's limits change, as this thread sees it: the parallelism
 /// variables (`unset` when not set), and its priority and CPUs as its OS can
 /// tell them (see [`os_probe`]).
 fn probe_values() -> BTreeMap<String, String> {
@@ -321,7 +332,7 @@ const PARALLELISM: [&str; 5] = [
 /// `ioprio_get` value) of this thread.
 #[cfg(target_os = "linux")]
 fn os_probe() -> Vec<(String, String)> {
-    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let status = fs::read_to_string("/proc/thread-self/status").unwrap();
     let cpus = status
         .lines()
         .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))
@@ -2016,6 +2027,7 @@ fn a_damaged_record_reads_as_held_owner_unknown() {
 
 #[test]
 fn damaged_job_records_never_panic() {
+    let own = settled();
     let e = Env::new();
     let j = e.bg_gate(&["job", "--what", "j", "--"], "j");
     e.wait_until("the job is running", || e.started("j"));
@@ -2038,27 +2050,28 @@ fn damaged_job_records_never_panic() {
     }
 
     // A record that parses, with numbers gatr never writes: the last start
-    // time there is, and a CPU no affinity set or mask holds at each end of
-    // the job's own, so that its threads' CPUs still look like gatr's doing.
-    let record: Value = serde_json::from_slice(&whole).unwrap();
-    let mut cpus = vec![Value::from(1024)];
-    cpus.extend(record["cpus"].as_array().into_iter().flatten().cloned());
-    cpus.push(Value::from(1024));
-    fs::write(&path, &whole).unwrap();
-    e.set_job("j", "cpus", Value::Array(cpus));
-    e.set_job("j", "started", u64::MAX.into());
-    let cpus = cpu_count(&probe_values());
-    if cfg!(target_os = "linux") && cpus < 2 {
-        eprintln!(
-            "note: one CPU: gatr re-pins no thread here, so the CPUs out of range \
-             cannot fail this test"
-        );
+    // time there is, and a CPU no affinity set or mask holds, first among
+    // all the job may use as low compute mode takes the highest of them,
+    // then among those of its size as normal mode puts it back on them.
+    if cfg!(target_os = "linux") && cpu_count(&own) <= 2 {
+        cannot_tell("CPUs out of range, where no switch of mode moves a job");
     }
-    // Another job rebalances the running jobs' CPUs before its command starts
-    // and again after it ends (not on macOS, which has no CPU affinity).
+    let record: Value = serde_json::from_slice(&whole).unwrap();
+    let out_of_range = |field: &str| {
+        let mut cpus = record[field].as_array().cloned().unwrap_or_default();
+        cpus.push(Value::from(1024));
+        Value::Array(cpus)
+    };
+    fs::write(&path, &whole).unwrap();
+    e.set_job("j", "cpus", out_of_range("cpus"));
+    e.set_job("j", "started", u64::MAX.into());
     assert_eq!(e.limit("medium", &["2"]), "2");
     e.probe_job("next", true);
     assert_eq!(e.mode(&["low-compute"]), "low-compute");
+    assert_eq!(e.mode(&["normal"]), "normal");
+    fs::write(&path, &whole).unwrap();
+    assert_eq!(e.mode(&["low-compute"]), "low-compute");
+    e.set_job("j", "job_cpus", out_of_range("job_cpus"));
     assert_eq!(e.mode(&["normal"]), "normal");
     assert_eq!(e.limit("medium", &["4"]), "4");
     assert_eq!(e.limit("medium", &["off"]), "off");
@@ -2379,7 +2392,7 @@ fn mode_damaged_reads_low_compute() {
 #[test]
 fn low_compute_job_env() {
     let e = Env::new();
-    let cpus = cpu_count(&probe_values());
+    let cpus = shared_of(cpu_count(&settled()));
     let normal_cap = cpus.to_string();
     let normal_above = cpus.min(7).to_string();
     let normal = e.probe_job("normal", false);
@@ -2520,22 +2533,15 @@ fn assert_low(own: &BTreeMap<String, String>, low: &BTreeMap<String, String>, wh
     }
 }
 
-/// The values a probe shows in normal mode, from a job that started in it.
-fn assert_unlimited(own: &BTreeMap<String, String>, probe: &BTreeMap<String, String>, what: &str) {
-    for key in ["cpus", "nice", "io", "darwinbg", "winprio", "affinity"] {
-        assert_eq!(probe.get(key), own.get(key), "{what}: {key}");
-    }
-}
-
 #[test]
 fn low_compute_job_limits() {
     let e = Env::new();
-    let own = probe_values();
+    let own = settled();
     if own.get("nice").is_some_and(|n| n == "19") {
         cannot_tell("niceness 19, the suite's own");
     }
     let normal = e.probe_job("normal", false);
-    assert_unlimited(&own, &normal, "a job in normal mode");
+    assert_sized("medium", &own, &normal, "a job in normal mode");
     assert_eq!(e.mode(&["low-compute"]), "low-compute");
     let low = e.probe_job("low", false);
     assert_low(&own, &low, "a job in low compute mode");
@@ -2651,7 +2657,7 @@ fn low_compute_lets_measurement_finish() {
 #[test]
 fn a_running_job_follows_the_mode() {
     let e = Env::new();
-    let own = probe_values();
+    let own = settled();
     let r = e.spawn(
         "r",
         e.gatr_helper(&["job", "--what", "r", "--"], "probes", "r"),
@@ -2673,7 +2679,7 @@ fn a_running_job_follows_the_mode() {
         .stdin(Stdio::null());
     let o = e.spawn("o", cmd);
     let outside = e.probe("o.0.probe");
-    assert_unlimited(&own, &before, "a job started in normal mode");
+    assert_sized("medium", &own, &before, "a job started in normal mode");
     assert_eq!(e.mode(&["normal"]), "normal");
     assert!(
         !e.logged("mode", "job "),
@@ -2704,9 +2710,9 @@ fn a_running_job_follows_the_mode() {
     e.touch("r.2.ask");
     e.touch("o.2.ask");
     let after = e.probe("r.2.probe");
+    assert_cpus_of("medium", &own, &after, "a running job back in normal mode");
     #[cfg(target_os = "linux")]
     {
-        assert_eq!(after["cpus"], own["cpus"], "not back on every CPU");
         assert_eq!(after["nice"], "19", "niceness was lowered unprivileged?");
         assert!(e.logged("mode", "cannot lower it"), "{}", e.log("mode"));
     }
@@ -2720,10 +2726,10 @@ fn a_running_job_follows_the_mode() {
         assert!(e.logged("mode", "the background band"), "{}", e.log("mode"));
     }
     #[cfg(windows)]
-    {
-        assert_eq!(after["winprio"], "Normal", "priority class not restored");
-        assert_eq!(after["affinity"], own["affinity"], "not back on every CPU");
-    }
+    assert_eq!(
+        after["winprio"], "BelowNormal",
+        "priority class not restored"
+    );
     assert!(e.logged("mode", "parallelism caps"), "{}", e.log("mode"));
     assert_eq!(
         e.probe("o.2.probe"),
@@ -2734,51 +2740,6 @@ fn a_running_job_follows_the_mode() {
     e.release("o");
     assert_eq!(e.wait(r), 0, "{}", e.log("r"));
     assert_eq!(e.wait(o), 0, "{}", e.log("o"));
-}
-
-/// A thread that chose its own CPUs keeps them: low compute mode pins only
-/// threads still on the CPUs the job started with, and `gatr mode normal`
-/// widens only threads still on the CPUs it pinned them to. And a mode that
-/// does not change does nothing.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_job_that_chose_its_cpus_keeps_them() {
-    let e = Env::new();
-    let own = probe_values();
-    let own_cpus = cpu_set(field(&own, "cpus"));
-    if own_cpus.len() <= 2 {
-        cannot_tell("a thread pinned below the two highest CPUs");
-    }
-    let mine = own_cpus[0].to_string();
-    let mut cmd = e.gatr_helper(&["job", "--what", "p", "--"], "probes", "p");
-    cmd.env(PIN, own_cpus[0].to_string());
-    let p = e.spawn("p", cmd);
-    assert_eq!(field(&e.probe("p.0.probe"), "cpus"), mine);
-    assert_eq!(e.mode(&["normal"]), "normal");
-    e.touch("p.1.ask");
-    assert_eq!(
-        field(&e.probe("p.1.probe"), "cpus"),
-        mine,
-        "mode normal in normal mode widened a job's own pinning"
-    );
-    assert_eq!(e.mode(&["low-compute"]), "low-compute");
-    e.touch("p.2.ask");
-    let low = e.probe("p.2.probe");
-    assert_eq!(
-        field(&low, "cpus"),
-        mine,
-        "low compute mode moved a pinned thread"
-    );
-    assert_eq!(field(&low, "nice"), "19", "the pinned job was not niced");
-    assert_eq!(e.mode(&["normal"]), "normal");
-    e.touch("p.3.ask");
-    assert_eq!(
-        field(&e.probe("p.3.probe"), "cpus"),
-        mine,
-        "mode normal widened a thread that chose its own CPUs"
-    );
-    e.release("p");
-    assert_eq!(e.wait(p), 0, "{}", e.log("p"));
 }
 
 /// A switch takes the `perf.lock` mutex, which a measurement ending its drain
@@ -3441,22 +3402,20 @@ fn cpu_count(own: &BTreeMap<String, String>) -> usize {
 /// The default limit of the medium lane on `cpus` CPUs, as the README gives
 /// it.
 fn default_medium_limit(cpus: usize) -> usize {
-    let shared = match cpus.checked_sub((cpus / 16).max(1) + 2) {
-        Some(shared) if shared >= 6 => shared,
-        _ => cpus,
-    };
-    (shared / 4).max(1)
+    (shared_of(cpus) / 4).max(1)
 }
 
-/// The parallelism of a medium or large job, one of `sharing` that run.
+/// The parallelism of a medium job on `cpus` CPUs, one of `sharing` medium
+/// ones that run.
 fn share_of(cpus: usize, sharing: usize) -> usize {
-    (cpus / sharing).max(2.min(cpus))
+    let shared = shared_of(cpus);
+    (shared / sharing).max(2.min(shared))
 }
 
 #[test]
 fn limit_off_restores_the_default() {
     let e = Env::new();
-    let default_limit = default_medium_limit(cpu_count(&probe_values()));
+    let default_limit = default_medium_limit(cpu_count(&settled()));
     let file = e.state.join("medium-limit");
     assert_eq!(e.limit("medium", &["1"]), "1");
     assert_eq!(fs::read_to_string(&file).unwrap(), "1\n");
@@ -3747,18 +3706,16 @@ fn waiting_on_another_measurement_does_not_use_up_the_drain() {
     }
 }
 
-/// A job's parallelism in normal mode is an even share of the CPUs between
-/// the medium and large jobs running as it starts, itself included.
+/// A job's parallelism in normal mode is an even share of the shared CPUs
+/// between the medium jobs running as it starts, itself included.
 #[test]
 fn parallelism_shrinks_as_more_jobs_run() {
     let e = Env::new();
     assert_eq!(e.limit("medium", &["4"]), "4");
+    let cpus = cpu_count(&settled());
     let mut held = Vec::new();
     for sharing in 1..=4 {
         let name = format!("p{sharing}");
-        // Counted each time: a suite run as a gatr job has its CPUs changed
-        // as other jobs come and go.
-        let cpus = cpu_count(&probe_values());
         let probe = e.probe_job(&name, true);
         let want = share_of(cpus, sharing).to_string();
         for var in PARALLELISM {
@@ -3775,64 +3732,6 @@ fn parallelism_shrinks_as_more_jobs_run() {
         e.release(&gate);
         assert_eq!(e.wait(idx), 0, "{}", e.log(&gate));
     }
-}
-
-/// On Linux, normal mode's CPU pinning narrows both jobs into
-/// disjoint CPU slices when a 2nd job starts, and widens the remaining job
-/// back to all its original CPUs when the 2nd job exits.
-#[cfg(target_os = "linux")]
-#[test]
-fn normal_dynamic_cpu_pinning_narrows_and_widens() {
-    let own = probe_values();
-    let all_cpus = cpu_set(field(&own, "cpus"));
-    if all_cpus.len() < 4 {
-        eprintln!("note: too few CPUs here for two slices of them");
-        return;
-    }
-    let e = Env::new();
-    assert_eq!(e.limit("medium", &["2"]), "2");
-    let a = e.spawn(
-        "a",
-        e.gatr_helper(&["job", "--what", "a", "--"], "probes", "a"),
-    );
-    let a0 = e.probe("a.0.probe");
-    assert_eq!(
-        cpu_set(field(&a0, "cpus")),
-        all_cpus,
-        "solo job starts on all CPUs"
-    );
-
-    // Start 2nd job: it inherits its narrower slice immediately and rebalances job a.
-    let b = e.spawn(
-        "b",
-        e.gatr_helper(&["job", "--what", "b", "--"], "probes", "b"),
-    );
-    let b0 = e.probe("b.0.probe");
-    e.touch("a.1.ask");
-    let a1 = e.probe("a.1.probe");
-    let a_slice = cpu_set(field(&a1, "cpus"));
-    let b_slice = cpu_set(field(&b0, "cpus"));
-    let expected_len = all_cpus.len() / 2;
-    assert_eq!(a_slice.len(), expected_len, "a narrowed: {a_slice:?}");
-    assert_eq!(b_slice.len(), expected_len, "b narrowed: {b_slice:?}");
-    assert!(
-        a_slice.iter().all(|c| !b_slice.contains(c)),
-        "slices must be disjoint: a={a_slice:?}, b={b_slice:?}"
-    );
-
-    // Exit 2nd job: remaining job a widens back to all CPUs.
-    e.release("b");
-    assert_eq!(e.wait(b), 0, "{}", e.log("b"));
-    e.touch("a.2.ask");
-    let a2 = e.probe("a.2.probe");
-    assert_eq!(
-        cpu_set(field(&a2, "cpus")),
-        all_cpus,
-        "a widened back after b exited"
-    );
-
-    e.release("a");
-    assert_eq!(e.wait(a), 0, "{}", e.log("a"));
 }
 
 /// `gatr perf` continues to stall new regular jobs and drain running ones in

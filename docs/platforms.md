@@ -15,10 +15,22 @@ compiles neither the Windows nor the macOS arms: only CI checks them.
 - Listing `/proc/<pid>/task` while other threads exit can skip entries, so no
   unit test asserts that a thread is listed: one was flaky under the parallel
   test runner. `limit` looks again while a look still changes something.
-- Which threads `gatr mode` and the rebalancing move is decided by their CPUs
-  alone (`limit::is_gatr_affinity`), not by who set them, so
-  [a thread that chose a run of CPUs is moved](backlog/chosen-cpu-runs-moved.md).
-  A job recorded without `cpus` keeps its CPUs.
+- Which threads `gatr mode` moves is decided by their CPUs alone
+  (`limit::change_thread`), not by who set them: those on exactly the set `gatr`
+  gives. A thread that chose that very set cannot be told apart, so one that
+  chose the 2 highest CPUs itself is moved to its job's by `gatr mode normal`. A
+  job recorded without `cpus` keeps its CPUs.
+- The kernel leaves an offline CPU out of the affinity it reports, so a switch
+  does not move a job whose recorded CPUs include one that went offline since it
+  started: the sets differ. In low compute mode it still gets the lowest
+  priority. Reasoned, not run.
+- Niceness only weighs a process against others in its own cgroup (where the cpu
+  controller is on) or autogroup, so where a desktop runs each app in a scope of
+  its own, a job's niceness may do little for them. The CPUs kept free of jobs
+  do not depend on it.
+- `sys::linux::core_siblings` reads which logical CPUs are one core from
+  `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list`. Where that is
+  missing, the desktop keeps the lowest CPUs without regard to cores.
 
 ## Linux and macOS
 
@@ -65,12 +77,19 @@ compiles neither the Windows nor the macOS arms: only CI checks them.
 - The `gatr job` wrapper is a member of its own job object
   (`sys::windows::JobObject` says why). When the name outlives the handle the
   wrapper closes as it finishes, the wrapper counts itself as live and leaves
-  its entry for the next drain or `clean`. Low compute mode's limits on that job
-  object apply to the idle wrapper too.
-- Lifting low compute mode's limits first sets the processes to the Normal
-  priority class on the recorded CPUs through the same limits, on the
-  assumption, which Microsoft's documentation does not state, that removing a
-  limit leaves each process where the limit put it.
+  its entry for the next drain or `clean`. The limits on that job object apply
+  to the idle wrapper too.
+- Every thread of a job runs within the job object's affinity. No process in the
+  job can change that (Microsoft's `JOBOBJECT_BASIC_LIMIT_INFORMATION` page),
+  and a thread can only pick some of those CPUs, so unlike on Linux a switch
+  overrides a thread's own choice.
+- A small job has no priority class of its own, so `gatr mode normal` lifts the
+  limit on it, and first sets its processes to the Normal class through that
+  same limit, on the assumption, which Microsoft's documentation does not state,
+  that removing a limit leaves each process where the limit put it.
+- The desktop's CPUs (`share::cpus_of`) are the lowest without asking for the
+  topology, on the assumption that Windows numbers the logical CPUs of a core
+  one after another. Not checked on a machine.
 - Considered and not done: exporting the job object handle's value to the
   command (`GATR_JOB_HANDLE`), so that a script could drop out of the job as a
   Unix one does with `GATR_JOB_FD`. No Windows shell can close an inherited

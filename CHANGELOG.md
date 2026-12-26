@@ -26,7 +26,11 @@ and this project adheres to
   has `size` in place of `slots`, and one started inside another job that it has
   left has `nested_in`, that job's id.
 - Upgrade every `gatr` on a machine together: 0.2.0 still keeps the lock beside
-  this version, but knows nothing of sizes and their limits.
+  this version, but knows nothing of sizes and their limits. It also still moves
+  this version's running jobs to other CPUs whenever one of its own starts or
+  ends, with the risk of a crash described under Fixed. Let the jobs 0.2.0
+  started finish before upgrading: on Linux, `gatr mode` of this version does
+  not move one that shares the CPUs with others, and only lowers its priority.
 
 ### Added
 
@@ -38,14 +42,36 @@ and this project adheres to
 
 ### Changed
 
-- Jobs split the CPUs evenly (parallelism, and CPU pinning on Linux and Windows)
-  whether or not a limit is set. Before, a set job budget turned the pinning off
-  and gave each job a fixed share.
+- A job's size decides its CPUs (Linux, Windows) and its priority. Small jobs
+  run on the 2 highest CPUs; medium and large ones share the rest, except
+  `CPUs / 16` (at least 1) that no job runs on, so that the desktop does not
+  lag. These are of the CPUs `gatr` itself may use. Where fewer than 6 would be
+  left, nothing is set aside. Medium jobs run at niceness 5 and large ones at
+  10, on Windows in the Below normal and Idle priority classes. A measurement
+  still has every CPU, at normal priority.
+- The parallelism of a medium or large job is its share of those shared CPUs
+  among the jobs running as it starts, a large job counting twice, whether or
+  not a limit is set: 28 for a job alone on 32 CPUs, where it was 32.
+- `gatr mode normal` puts running jobs back on the CPUs, and on Windows at the
+  priority class, of their size.
+- On Linux, `gatr mode` moves only threads that are on exactly the CPUs `gatr`
+  gave the job. Before, it also moved a thread that had chosen a run of two or
+  more CPUs itself.
 - Low compute mode runs at most 1 medium and 1 large job at a time, in place of
   2 job slots, and does not limit how many small ones run.
 
 ### Fixed
 
+- Two `gatr mode` commands at once can no longer leave running jobs in the mode
+  that was set first. A switch now holds the new `mode.lock` in the state
+  directory until the jobs follow it. One that finds another stopped there gives
+  up after 10 seconds, changing nothing (exit 2).
+- `gatr mode` with the mode that is on already has the running jobs follow it
+  again, so that it repairs what a killed switch left undone.
+- A running job's CPUs no longer change as other jobs start and end, on Linux
+  and Windows. Changing them could crash a program that asks for its CPUs more
+  than once: `rust-lld` wrote out of bounds, so that builds failed at the link.
+  Only `gatr mode` still changes them.
 - A damaged record of a running job (`jobs/<id>.json`) that still parses no
   longer breaks other commands. On Linux a CPU number out of range in it could
   make another `gatr job` panic before its command started, or lose that

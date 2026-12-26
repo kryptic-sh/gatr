@@ -599,6 +599,7 @@ mod tests {
             started: 0,
             job_object: None,
             cpus: None,
+            job_cpus: None,
             size: None,
             nested_in: None,
             slots: None,

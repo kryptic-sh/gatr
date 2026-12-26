@@ -22,6 +22,7 @@ mod rank;
 #[cfg(any(windows, test))]
 mod resolve;
 mod run;
+mod share;
 mod size;
 mod state;
 #[allow(unsafe_code)]

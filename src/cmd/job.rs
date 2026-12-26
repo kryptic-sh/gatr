@@ -4,14 +4,15 @@ use std::ffi::OsString;
 use std::process::Command;
 
 use super::{Status, setup};
-use crate::budget::{self, Admitted, Place};
+use crate::budget::{Admitted, Place};
 use crate::exit;
-use crate::gate::{self, Job, inside_job, inside_perf, named_job_running};
+use crate::gate::{self, Job, JobView, inside_job, inside_perf, named_job_running};
 use crate::identity;
 use crate::limit;
 use crate::log::log;
-use crate::mode::{Mode, read_mode_quietly};
+use crate::mode::{LOW_COMPUTE_PARALLELISM, Mode, read_mode_quietly};
 use crate::run;
+use crate::share;
 use crate::size::Size;
 use crate::state::{Owner, Paths, with_perf_mutex};
 
@@ -38,9 +39,9 @@ pub fn job(
     }
     // Started from inside a job this process is no longer part of: it
     // registers, but its parent holds the place (see `Owner::nested_in`).
-    let nested_in = named_job_running(&paths);
-    let size = match (&nested_in, size) {
-        (Some(parent), size) => {
+    let parent = named_job_running(&paths);
+    let size = match (&parent, size) {
+        (Some(JobView { id: parent, .. }), size) => {
             log!(
                 "nested in job {parent}, which this process has left: \
                  it holds no place in a lane, and waits for none{}",
@@ -57,10 +58,13 @@ pub fn job(
     };
     let host = identity::host();
     let id = identity::new_id(&host);
+    let (cpus, job_cpus) =
+        limit::cpus_to_record(size, parent.as_ref().and_then(|p| p.owner.as_ref()));
     let owner = Owner {
-        cpus: limit::own_cpus(),
+        cpus,
+        job_cpus,
         size,
-        nested_in,
+        nested_in: parent.map(|p| p.id),
         ..identity::owner(id.clone(), host, what, command)
     };
     let Admitted { job: entry, place } = gate::enter_job(&paths, &owner).map_err(|err| {
@@ -72,28 +76,23 @@ pub fn job(
     let status = run::run(command, |cmd| {
         cmd.env("GATR_JOB_ID", &id);
         start_in_mode(&paths, &entry, &owner, place, cmd);
-        // Beside others: their shares narrow as this one takes its own.
-        if place.is_some_and(|p| p.sharing > 1) {
-            limit::rebalance_normal(&paths);
-        }
         entry.share(cmd)
     });
     drop(entry);
-    if place.is_some() {
-        limit::rebalance_normal(&paths);
-    }
     Ok(status)
 }
 
-/// In low compute mode, limit the job before its command starts; in normal
-/// mode, cap its parallelism at a medium or large job's share of the CPUs, or
-/// at a small one's [`budget::SMALL_PARALLELISM`]. A nested job keeps what its
-/// parent's environment says. Read once registered, so that `gatr mode`
-/// turning it on from here on finds the entry; and under the `perf.lock` mutex
-/// `gatr mode` switches under, so that a switch back to normal either comes
-/// first (the job starts in normal mode) or finds the job already limited, and
-/// lifts it. Nothing is logged until the mutex is let go: a write to a stderr
-/// nobody reads could block, and every measurement, switch and job with it.
+/// Limit the job before its command starts, as [`limit::job_start`] does, and
+/// cap its parallelism: at [`LOW_COMPUTE_PARALLELISM`] in low compute mode, and
+/// in normal mode at a medium or large job's share of the CPUs, or a small
+/// one's [`share::SMALL_PARALLELISM`]. In normal mode a nested job keeps what
+/// it has from its parent. The mode is read once registered, so that
+/// `gatr mode` turning it on from here on finds the entry; and under the
+/// `perf.lock` mutex `gatr mode` switches under, so that a switch either comes
+/// first (the job starts in the new mode) or finds the job already limited,
+/// and changes it. Nothing is logged until the mutex is let go: a write to a
+/// stderr nobody reads could block, and every measurement, switch and job with
+/// it.
 fn start_in_mode(
     paths: &Paths,
     entry: &Job,
@@ -104,24 +103,25 @@ fn start_in_mode(
     let mut apply = || -> Vec<String> {
         let (mode, warning) = read_mode_quietly(paths);
         let mut said: Vec<String> = warning.into_iter().collect();
-        match (mode, place) {
-            (Mode::LowCompute, _) => said.push(limit::job_start(entry, cmd)),
-            (Mode::Normal, Some(place)) => {
-                let cpus = limit::cpu_count(owner.cpus.as_deref());
-                let n = budget::parallelism(cpus, place.sharing);
-                let parallelism = limit::cap_parallelism(cmd, n);
-                said.push(format!(
-                    "{} job: {} of {} running, {parallelism}",
+        let (start, parallelism) = match (mode, place, owner.job_size()) {
+            (Mode::LowCompute, ..) => ("low compute mode: ".to_owned(), LOW_COMPUTE_PARALLELISM),
+            (Mode::Normal, Some(place), _) => (
+                format!(
+                    "{} job: {} of {} running, ",
                     place.lane, place.running, place.limit
-                ));
-            }
-            (Mode::Normal, None) => {
-                if let Some(size) = owner.job_size() {
-                    let parallelism = limit::cap_parallelism(cmd, budget::SMALL_PARALLELISM);
-                    said.push(format!("{size} job: {parallelism}"));
-                }
-            }
-        }
+                ),
+                share::parallelism(
+                    place.lane,
+                    limit::cpu_count(owner.cpus.as_deref()),
+                    place.total_weight,
+                ),
+            ),
+            (Mode::Normal, None, Some(size)) => (format!("{size} job: "), share::SMALL_PARALLELISM),
+            (Mode::Normal, None, None) => return said,
+        };
+        let mut applied = vec![limit::cap_parallelism(cmd, parallelism)];
+        applied.extend(limit::job_start(entry, owner, mode));
+        said.push(format!("{start}{}", applied.join(", ")));
         said
     };
     let said = with_perf_mutex(paths, || Ok(apply())).unwrap_or_else(|err| {

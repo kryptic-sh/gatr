@@ -640,16 +640,16 @@ pub fn inside_job(paths: &Paths) -> Option<String> {
     member_of_job(paths, &id).ok()?.then_some(id)
 }
 
-/// Whether `GATR_JOB_ID` names a job that is running, whether or not this
-/// process is part of it.
-pub fn named_job_running(paths: &Paths) -> Option<String> {
+/// The job `GATR_JOB_ID` names, if it is running, whether or not this process
+/// is part of it.
+pub fn named_job_running(paths: &Paths) -> Option<JobView> {
     let id = env_job_id()?;
     let mut said = Vec::new();
     let view = look(paths, &id, false, &mut said);
     for line in said {
         log!("{line}");
     }
-    (view?.state == JobState::Running).then_some(id)
+    view.filter(|view| view.state == JobState::Running)
 }
 
 /// `GATR_JOB_ID`, if it is an id `gatr` makes.

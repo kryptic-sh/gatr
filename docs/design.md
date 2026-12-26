@@ -48,6 +48,16 @@ and `serde_json` for the records; `rustix` on Unix; `windows-sys` on Windows;
   would stand idle, for up to the whole `--drain`, and the measurement might
   still give up, while the jobs that start meanwhile mostly overlap the run of
   the one it waits for.
+- A switch of mode holds `mode.lock` from before it writes the mode until the
+  running jobs follow it, and takes `perf.lock` inside it only to write. Holding
+  `perf.lock` throughout would keep every job from starting meanwhile. A job
+  that read the old mode has limited itself before the switch could write, so
+  the switch finds it; one that comes later reads the new mode. A switch stopped
+  while the jobs follow it therefore keeps only other switches waiting, which
+  give up after `SWITCH_WAIT`; one stopped in the instant of the write still
+  [blocks every job](backlog/budget-mutex-stall.md). One killed after the write,
+  before every job follows, leaves jobs behind, which setting the mode again
+  repairs.
 - `clean` and a drain remove a dead entry without taking `gate`. Declined:
   having whoever removes one take `gate` exclusive first, to guard the instant
   between a job creating its lock file and locking it. Instead the job creates
@@ -57,7 +67,35 @@ and `serde_json` for the records; `rustix` on Unix; `windows-sys` on Windows;
   go past a lapsed measurement register safely without `gate`. Renaming an open
   file on Windows needs `FILE_SHARE_DELETE`, which std passes by default.
 
+## CPUs and priority
+
+- **A running job's CPUs do not change,** except by `gatr mode`. gatr 0.2.0 gave
+  each job a slice of its own and resized it as others started and ended, so
+  that they never shared a CPU. That crashed builds: rust-lld reads its affinity
+  several times in one link, sizes its per-thread memory by one answer and its
+  threads by a later one, and writes out of bounds when the set grew in between
+  (reproduced on 2026-12-26: 12 of 12 links crashed, none with a fixed set).
+  Medium and large jobs now have the same CPUs, and the kernel divides them by
+  their niceness or priority class.
+- **Switching the mode still moves running jobs,** and growing the set as low
+  compute mode goes off keeps that risk, once per switch: a job left on 2 CPUs
+  would crawl to its end.
+- **One division of the CPUs** (`src/share.rs`) gives the default limits, the
+  parallelism and the CPU numbers, so that they cannot disagree. A job records
+  the numbers it got (`Owner::job_cpus`), and `gatr mode` uses those rather than
+  working them out again.
+- **The desktop keeps the lowest CPUs, by whole cores.** A CPU whose SMT sibling
+  runs a build is only half free. The highest are taken by the small jobs and
+  low compute mode, and Intel's hybrid processors number their fast cores first.
+  With one CPU to keep, its sibling still runs jobs.
+
 ## Not tested
+
+- A limit the system refuses (`limit::limit_start` says so and goes on): no test
+  makes the system refuse one.
+- That the desktop keeps whole cores, in CI:
+  `the_desktop_keeps_both_cpus_of_a_core` checks nothing on fewer than 32 CPUs,
+  where the desktop has only one, and CI's runners have fewer.
 
 No test can stop a process or switch the mode in these instants:
 

@@ -7,7 +7,7 @@ use crate::budget::{effective_limit, read_limit, running, write_limit};
 use crate::cli::{LimitArg, LimitCommand};
 use crate::exit;
 use crate::gate::scan_jobs;
-use crate::limit::{cpu_count, own_cpus};
+use crate::limit::cpu_count_outside;
 use crate::log::log;
 use crate::mode::read_mode;
 use crate::size::Lane;
@@ -48,8 +48,7 @@ fn lane_limit(lane: Lane, want: Option<LimitArg>) -> Result<Status, Status> {
 /// Say when more jobs of `lane` run than it allows with `set` as its limit:
 /// the default when none is set, and low compute mode's own while that is on.
 fn say_if_over(paths: &Paths, lane: Lane, set: Option<u32>) {
-    let cpus = cpu_count(own_cpus().as_deref());
-    let limit = effective_limit(lane, set, read_mode(paths), cpus);
+    let limit = effective_limit(lane, set, read_mode(paths), cpu_count_outside(paths));
     match scan_jobs(paths, false) {
         Ok(jobs) => {
             let running = running(&jobs, lane, limit);

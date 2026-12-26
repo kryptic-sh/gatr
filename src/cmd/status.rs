@@ -11,7 +11,7 @@ use super::{Status, paths};
 use crate::budget::{self, ahead_in_lane, read_limit_quietly};
 use crate::exit;
 use crate::gate::{JobState, JobView, gate_held, holder, scan_jobs};
-use crate::limit;
+use crate::limit::cpu_count_outside;
 use crate::log::log;
 use crate::mode::{Mode, read_mode};
 use crate::queue::{
@@ -161,7 +161,7 @@ pub fn status(json: bool) -> Result<Status, Status> {
     let mode = read_mode(&paths);
     let views = scan_jobs(&paths, false)
         .map_err(|e| fail(format!("cannot read {}", paths.jobs.display()), e))?;
-    let cpus = limit::cpu_count(limit::own_cpus().as_deref());
+    let cpus = cpu_count_outside(&paths);
     let lanes = Lanes {
         medium: lane_view(&paths, Lane::Medium, mode, cpus, &views),
         large: lane_view(&paths, Lane::Large, mode, cpus, &views),

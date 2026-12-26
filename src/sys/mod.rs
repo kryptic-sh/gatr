@@ -1,8 +1,8 @@
 //! What differs between operating systems: detaching the `perf-acquire`
 //! holder, signal and console-control handling while a command runs, reading
-//! a command's exit status, the priority, CPU and process-listing calls low
-//! compute mode needs, telling a network filesystem (`network_fs`), and the
-//! machine's memory (`total_memory`). The only module allowed `unsafe`.
+//! a command's exit status, the priority, CPU and process-listing calls a job's
+//! limits need, telling a network filesystem (`network_fs`), and the machine's
+//! memory (`total_memory`). The only module allowed `unsafe`.
 
 #[cfg(unix)]
 mod unix;

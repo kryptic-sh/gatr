@@ -13,6 +13,7 @@ use std::path::Path;
 
 use crate::cli::Command;
 use crate::exit;
+use crate::gate::{JobView, named_job_running};
 use crate::log::log;
 use crate::state::Paths;
 use crate::sys;
@@ -109,8 +110,8 @@ fn warn_if_network(dir: &Path) {
 /// script that closed `GATR_JOB_FD` still runs under that job, and would wait
 /// for it until `--drain` gives up.
 fn refuse_inside_job(paths: &Paths) -> Result<(), Status> {
-    match crate::gate::named_job_running(paths) {
-        Some(id) => {
+    match named_job_running(paths) {
+        Some(JobView { id, .. }) => {
             log!("a measurement inside job {id} would wait for that job forever");
             Err(exit::USAGE.into())
         }

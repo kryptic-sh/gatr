@@ -17,8 +17,9 @@ work with a single command. Part of the [kryptic.sh](https://kryptic.sh) suite.
 - **Parallel agent work without thrashing:** Multiple coding agents running
   builds and tests at the same time share the machine: each job says whether it
   is small, medium or large, medium and large ones each have a limit and a queue
-  of their own, and parallelism caps and CPU pinning follow the load — instead
-  of oversubscribing cores or triggering OOMs.
+  of their own, each job runs on the CPUs and at the priority of its size, and
+  some CPUs are left to the desktop — instead of oversubscribing cores or
+  triggering OOMs.
 - **Clean performance measurements:** `gatr perf` takes an exclusive lock,
   stalls new jobs, and drains running ones so benchmarks and profiles run on a
   quiet machine.
@@ -90,24 +91,25 @@ locking and scheduling primitives. Two design boundaries are worth knowing up
 front:
 
 - **macOS (no hard CPU affinity):** XNU does not expose a hard CPU affinity mask
-  API (even as `root`), so `gatr` cannot pin jobs to specific CPU cores or
-  dynamically shrink and expand a running job's CPU mask on macOS. Instead,
-  macOS enforces the job limits, startup parallelism environment caps
-  (`CARGO_BUILD_JOBS`, `MAKEFLAGS`, etc.), and in low compute mode sets
-  `niceness 19` plus `PRIO_DARWIN_BG` (routing work to efficiency cores on Apple
-  Silicon and throttling I/O).
+  API (even as `root`), so `gatr` cannot keep jobs to some of the CPUs on macOS.
+  Instead, macOS enforces the job limits, each size's niceness, startup
+  parallelism environment caps (`CARGO_BUILD_JOBS`, `MAKEFLAGS`, etc.), and in
+  low compute mode sets `niceness 19` plus `PRIO_DARWIN_BG` (routing work to
+  efficiency cores on Apple Silicon and throttling I/O).
 - **Unprivileged by design (Linux, macOS, Windows):** `gatr` intentionally runs
   without `root` or Administrator privileges so non-interactive agent workflows
   never hit `sudo` or UAC prompts and never leave root-owned build artifacts. On
   Unix (Linux and macOS), an unprivileged process cannot lower its niceness back
-  from `19` when switching from `low-compute` back to `normal` mode, so already
-  running jobs remain at niceness `19` until they exit.
+  from `19` to that of its size when switching from `low-compute` back to
+  `normal` mode, so already running jobs remain at niceness `19` until they
+  exit.
 
 | Capability                                | Linux                                                       | macOS                                                  | Windows                            |
 | :---------------------------------------- | :---------------------------------------------------------- | :----------------------------------------------------- | :--------------------------------- |
 | Limits on medium & large jobs             | Yes                                                         | Yes                                                    | Yes                                |
 | Build-tool parallelism env caps           | Yes                                                         | Yes                                                    | Yes                                |
-| CPU pinning & dynamic rebalancing         | Yes (affinity masks)                                        | No (XNU has no affinity API)                           | Yes (job object affinity)          |
+| CPUs by job size, fixed while it runs     | Yes (affinity masks)                                        | No (XNU has no affinity API)                           | Yes (job object affinity)          |
+| Priority by job size                      | niceness                                                    | niceness                                               | Priority class                     |
 | Priority & I/O throttling (`low-compute`) | `nice 19` + lowest best-effort I/O                          | `nice 19` + `PRIO_DARWIN_BG` (E-cores & throttled I/O) | Idle priority class                |
 | Restoring priority on `mode normal`       | CPU mask restored; `nice 19` & I/O priority stay until exit | `PRIO_DARWIN_BG` & `nice 19` stay until exit           | Priority class & CPU mask restored |
 | Runs unprivileged (no `sudo` / UAC)       | Yes                                                         | Yes                                                    | Yes                                |
@@ -283,8 +285,8 @@ While it is on:
   the queue in arrival order, as under any limit (see [Job sizes](#job-sizes)).
   Turning low compute mode on stops no running job.
 
-- **Every job that starts** runs at the lowest priority, with the build tools'
-  parallelism variables (`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`,
+- **Every job that starts,** of any size, runs at the lowest priority, with the
+  build tools' parallelism variables (`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`,
   `RAYON_NUM_THREADS`, `GOMAXPROCS`, `CMAKE_BUILD_PARALLEL_LEVEL`) capped at 1:
   anything other than 1 becomes 1. `MAKEFLAGS` gets a `-j1` after make's own
   flags and before any ` -- VAR=value` part, unless it already holds a count of
@@ -306,18 +308,16 @@ While it is on:
   system refuses (in a container, say) is logged, and the job runs without it.
   The job's log line says what was applied and what was not.
 
-- **Jobs already running follow the mode** when it changes (switching to the
-  mode already on does nothing). `gatr mode low-compute` puts the same limits on
-  every process of every registered job; `gatr mode normal` lifts what can be
-  lifted:
+- **Jobs already running follow the mode** when it changes.
+  `gatr mode low-compute` puts the same limits on every process of every
+  registered job; `gatr mode normal` lifts what can be lifted:
   - **Linux:** a job's processes are those holding its entry lock through the
     open file description its `gatr job` locked (the one the command and what it
     starts inherit), and everything they started; each of their threads gets
-    niceness 19 and the I/O priority, and is pinned to the 2 highest of the
-    job's CPUs if it is on CPUs `gatr` could have given it: all of the job's, or
-    a contiguous run of two or more of them. `gatr mode normal` puts threads
-    still on those 2 back on the job's CPUs. A thread on any other set keeps it;
-    one that chose such a run itself is moved as if `gatr` had put it there.
+    niceness 19 and the I/O priority, and is pinned to the 2 highest CPUs if it
+    is on exactly the CPUs of the job's size. `gatr mode normal` puts threads on
+    exactly those 2 back on the CPUs of the job's size. A thread on any other
+    set chose it, and keeps it.
   - **macOS:** a job's processes are its `gatr job` and every process holding
     its entry lock through a descriptor that survives `exec`, and everything
     they started; each gets niceness 19 and the background band.
@@ -327,20 +327,29 @@ While it is on:
     the job: it then misses the limits, and no process outside the job is
     changed for it.
   - **Windows:** the job object's limits change in place; `gatr mode normal`
-    restores the Normal priority class on the CPUs the job's `gatr` recorded as
-    it started (the caller's own CPUs only for an entry that recorded none).
+    restores the priority class (Normal for a small job) and the CPUs of the
+    job's size. A process in a job object cannot choose CPUs or a priority class
+    against it, so a switch also moves threads that chose their CPUs.
 
   A Unix process cannot lower its niceness again without privilege, so running
   jobs stay at niceness 19 until they end, and no running process's environment
   can change, so they keep the parallelism caps; `gatr mode normal` says so.
-  Each process is checked to be the one found (its start time) just before it is
-  changed, and a child is followed only if it started no earlier than its
-  parent, so a parent's pid reused during the look does not adopt another
-  process's children. What can still be changed outside a job: on macOS a
-  process that opened a job's entry lock file without close-on-exec, and
-  descendants of it; and on any Unix a process whose pid or thread id is given
-  up and reused in the instant between that check and the change, which
-  `gatr mode` reports when it notices afterwards.
+  Turning the mode off gives running jobs more CPUs, the one time `gatr` does: a
+  program that asks for its CPUs twice, and gets the two answers around the
+  switch, may misbehave (see [Job sizes](#job-sizes)). Each process is checked
+  to be the one found (its start time) just before it is changed, and a child is
+  followed only if it started no earlier than its parent, so a parent's pid
+  reused during the look does not adopt another process's children. Setting the
+  mode that is on already has the running jobs follow it again, which repairs
+  what a switch killed on its way left undone. Two switches at once take turns
+  (the file `mode.lock` in the state directory); one that waits 10 seconds for
+  another, stopped on its way, gives up with status 2 and changes nothing. Jobs
+  and measurements do not wait for a switch to finish with the running jobs.
+  What can still be changed outside a job: on macOS a process that opened a
+  job's entry lock file without close-on-exec, and descendants of it; and on any
+  Unix a process whose pid or thread id is given up and reused in the instant
+  between that check and the change, which `gatr mode` reports when it notices
+  afterwards.
 
 - **Measurements are refused:** `perf` and `perf-acquire` exit 5. One still
   waiting for the lock or for the jobs to drain when the mode comes on gives up
@@ -369,11 +378,12 @@ as its test build.
 Neither waits for the other's, so a queue of test suites holds up no linter. By
 default the limits follow from the CPUs:
 
-- Some CPUs are counted as not theirs: the desktop's (`CPUs / 16`, at least 1)
-  and 2 for the small jobs. Where fewer than 6 would be left, none are.
-- Half of the rest over 2 is the medium limit, and half of it over 4 the large
-  one, each rounded down and at least 1. On 32 CPUs that is 28 left, and at most
-  7 medium and 3 large jobs at once.
+- Of the CPUs `gatr` itself may use, medium and large jobs share those left
+  after the desktop's (`CPUs / 16`, at least 1) and 2 for the small jobs. Where
+  fewer than 6 would be left, nothing is set aside, and they share them all.
+- Half of the shared CPUs over 2 is the medium limit, and half of it over 4 the
+  large one, each rounded down and at least 1. On 32 CPUs that is 28 shared, and
+  at most 7 medium and 3 large jobs at once.
 
 `gatr limit medium N` and `gatr limit large N` set a limit (the files
 `medium-limit` and `large-limit` in the state directory), and `off` returns to
@@ -398,20 +408,41 @@ the limit it held. Low compute mode allows 1 of each, whatever is set.
   entry being in place, and `gatr limit` changes a limit under the same mutex.
   So jobs started at the same instant are admitted one after another, each
   seeing the entries of those before it, and never exceed a limit together.
-- **Parallelism and CPU pinning:** in normal mode the running medium and large
-  jobs split the CPUs evenly between them. As one starts, its build tools'
-  parallelism variables (`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`,
-  `RAYON_NUM_THREADS`, `GOMAXPROCS`, `CMAKE_BUILD_PARALLEL_LEVEL`, and `-j` in
-  `MAKEFLAGS`) are capped at its share, rounded down and at least 2 where there
-  are as many: on 32 CPUs, 32 for a job alone, 16 each for two, 4 each for
-  eight. They stay what they were at its start. Its log line says so:
-  `medium job: R of N running, parallelism P`. On Linux and Windows the jobs are
-  also pinned to contiguous runs of CPUs of that size, narrowed as jobs start
-  and widened as they end (on Linux, a thread on CPUs `gatr` could not have
-  given it, such as a single one, is never moved, while one that chose a
-  contiguous run of two or more of the job's CPUs is; macOS has no CPU affinity
-  API). Small jobs take no share: theirs are capped at 1, and they are not
-  pinned.
+- **CPUs and priority:** a job's size also decides where and how it runs. Both
+  are set once, before its command starts, and stay the same while it runs,
+  however many jobs start and end beside it; only `gatr mode` changes them. (Up
+  to 0.2.0 running jobs were given fewer or more CPUs as others came and went,
+  which could crash a program that asks for its CPUs twice, such as the linker
+  `rust-lld`.)
+
+  |                          | Small         | Medium          | Large           |
+  | ------------------------ | ------------- | --------------- | --------------- |
+  | CPUs (Linux, Windows)    | the 2 highest | the shared CPUs | the shared CPUs |
+  | Niceness (Linux, macOS)  | unchanged     | 5               | 10              |
+  | Priority class (Windows) | unchanged     | Below normal    | Idle            |
+  | Parallelism              | 1             | its share       | its share       |
+
+  Where CPUs are set aside (see above), no job runs on the desktop's, not even
+  one running alone; a measurement has every CPU, at normal priority. The
+  desktop's are the lowest-numbered, with both logical CPUs of a core before the
+  next core's: CPUs 0 and 16 where those are one core of 32 CPUs. A niceness
+  already higher is kept. Which cores the shared CPUs are can matter on a
+  processor with cores of different speeds.
+
+- **Parallelism:** a job's build tools' parallelism variables
+  (`CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `RAYON_NUM_THREADS`, `GOMAXPROCS`,
+  `CMAKE_BUILD_PARALLEL_LEVEL`, and `-j` in `MAKEFLAGS`) are capped as it
+  starts, and stay what they were then. A medium or large job gets its share of
+  the shared CPUs among the jobs running at that moment, a large one counting
+  twice, rounded down and at least 2 for a medium and 4 for a large job where
+  there are as many: on 32 CPUs, 28 for a job alone, 14 each for two medium
+  ones, and 18 for a large job started beside a medium one. A lower count
+  already set is kept.
+- **What a job was given** is in its log line, with any limit the system
+  refused, which the job then runs without:
+  `medium job: 1 of 7 running, parallelism 28, niceness 5, pinned to CPUs 1-15,17-29`.
+  A job inside another has the limits of the outer one. Work a job hands to a
+  container daemon runs outside it, so none of this reaches it.
 - **Setting or lowering a limit stops nothing:** it applies to the jobs that
   start from then on. While more run than it allows, `gatr limit` and `status`
   say so, and no job of that size starts until fewer do.

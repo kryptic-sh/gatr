@@ -1,7 +1,7 @@
 //! Windows: a detached holder, a console control handler while a command
-//! runs, the job objects that keep a job's entry alive and carry low compute
-//! mode's limits, the kind of drive the state lives on, where the Windows
-//! directory is, and the machine's memory.
+//! runs, the job objects that keep a job's entry alive and carry its limits,
+//! the kind of drive the state lives on, where the Windows directory is, and
+//! the machine's memory.
 //!
 //! Not run locally: CI's windows runner is the only verification.
 
@@ -34,7 +34,8 @@ use windows_sys::Win32::System::SystemInformation::{
     GetSystemWindowsDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessAffinityMask, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetProcessAffinityMask, IDLE_PRIORITY_CLASS,
+    NORMAL_PRIORITY_CLASS,
 };
 use windows_sys::core::BOOL;
 
@@ -47,9 +48,6 @@ const DRIVE_REMOTE: u32 = 4;
 // Job object access rights (winnt.h), fixed by the Win32 ABI.
 const JOB_OBJECT_SET_ATTRIBUTES: u32 = 0x0002;
 const JOB_OBJECT_QUERY: u32 = 0x0004;
-
-/// The limits low compute mode puts on a job object.
-const LOW_COMPUTE_LIMITS: u32 = JOB_OBJECT_LIMIT_AFFINITY | JOB_OBJECT_LIMIT_PRIORITY_CLASS;
 
 /// Ctrl+C and Ctrl+Break reach every process on the console, the command too:
 /// gatr outlives them and reports the command's status. Close, logoff and
@@ -187,10 +185,9 @@ impl JobObject {
         Ok(JobObject { handle })
     }
 
-    /// Put low compute mode's limits on this job object: every process in it
-    /// runs at the Idle priority class, on the CPUs of `affinity` only.
-    pub fn limit_low_compute(&self, affinity: usize) -> io::Result<()> {
-        limit_low_compute(&self.handle, affinity)
+    /// Hold every process in this job object to `limits`.
+    pub fn limit(&self, limits: &JobLimits) -> io::Result<()> {
+        set_limits(&self.handle, limits).map(drop)
     }
 }
 
@@ -244,83 +241,66 @@ fn set_basic_limits(job: &OwnedHandle, info: &JOBOBJECT_BASIC_LIMIT_INFORMATION)
     Ok(())
 }
 
-/// Add low compute mode's limits to `job`'s, keeping any others it has.
-fn limit_low_compute(job: &OwnedHandle, affinity: usize) -> io::Result<()> {
-    let mut info = basic_limits(job)?;
-    info.LimitFlags |= LOW_COMPUTE_LIMITS;
-    info.Affinity = affinity;
-    info.PriorityClass = IDLE_PRIORITY_CLASS;
-    set_basic_limits(job, &info)
+/// A priority class a job object can hold its processes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PriorityClass {
+    BelowNormal,
+    Idle,
 }
 
-/// Lift low compute mode's limits from `job`, if it has them, and return
-/// whether it had. Its processes are first set to the Normal priority class
-/// on the CPUs of `affinity`, through the same limits, since lifting a limit
-/// leaves each process where the limit put it.
-fn lift_low_compute(job: &OwnedHandle, affinity: usize) -> io::Result<bool> {
+/// What a job object holds its processes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobLimits {
+    /// The CPUs of this affinity mask. `None` leaves them as they are.
+    pub affinity: Option<usize>,
+    /// This priority class. `None` holds them to none, and puts them back at
+    /// Normal if the job object did.
+    pub priority: Option<PriorityClass>,
+}
+
+/// Set `job`'s limits to `limits`, keeping those they do not name. Returns
+/// whether that changed any.
+fn set_limits(job: &OwnedHandle, limits: &JobLimits) -> io::Result<bool> {
     let mut info = basic_limits(job)?;
-    if info.LimitFlags & LOW_COMPUTE_LIMITS == 0 {
+    let before = (info.LimitFlags, info.Affinity, info.PriorityClass);
+    if let Some(affinity) = limits.affinity {
+        info.LimitFlags |= JOB_OBJECT_LIMIT_AFFINITY;
+        info.Affinity = affinity;
+    }
+    let class = match limits.priority {
+        Some(PriorityClass::BelowNormal) => Some(BELOW_NORMAL_PRIORITY_CLASS),
+        Some(PriorityClass::Idle) => Some(IDLE_PRIORITY_CLASS),
+        // Through the same limit first, since lifting one leaves each
+        // process where the limit put it.
+        None if info.LimitFlags & JOB_OBJECT_LIMIT_PRIORITY_CLASS != 0 => {
+            Some(NORMAL_PRIORITY_CLASS)
+        }
+        None => None,
+    };
+    if let Some(class) = class {
+        info.LimitFlags |= JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+        info.PriorityClass = class;
+    }
+    let lift = limits.priority.is_none() && class.is_some();
+    if !lift && (info.LimitFlags, info.Affinity, info.PriorityClass) == before {
         return Ok(false);
     }
-    info.LimitFlags |= LOW_COMPUTE_LIMITS;
-    info.Affinity = affinity;
-    info.PriorityClass = NORMAL_PRIORITY_CLASS;
     set_basic_limits(job, &info)?;
-    info.LimitFlags &= !LOW_COMPUTE_LIMITS;
-    info.Affinity = 0;
-    info.PriorityClass = 0;
-    set_basic_limits(job, &info)?;
+    if lift {
+        info.LimitFlags &= !JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+        info.PriorityClass = 0;
+        set_basic_limits(job, &info)?;
+    }
     Ok(true)
 }
 
-/// Set `job`'s affinity limit to `affinity`, keeping any other limits it has.
-fn set_affinity(job: &OwnedHandle, affinity: usize) -> io::Result<()> {
-    let mut info = basic_limits(job)?;
-    info.LimitFlags |= JOB_OBJECT_LIMIT_AFFINITY;
-    info.Affinity = affinity;
-    set_basic_limits(job, &info)
-}
-
-/// Lift `JOB_OBJECT_LIMIT_AFFINITY` from `job`, if it has it, first restoring
-/// its processes to `affinity` while leaving any other limits untouched.
-fn lift_affinity(job: &OwnedHandle, affinity: usize) -> io::Result<bool> {
-    let mut info = basic_limits(job)?;
-    if info.LimitFlags & JOB_OBJECT_LIMIT_AFFINITY == 0 {
-        return Ok(false);
-    }
-    info.Affinity = affinity;
-    set_basic_limits(job, &info)?;
-    info.LimitFlags &= !JOB_OBJECT_LIMIT_AFFINITY;
-    info.Affinity = 0;
-    set_basic_limits(job, &info)?;
-    Ok(true)
-}
-
-/// What [`follow_mode`] should do to a job object.
-pub enum JobLimits {
-    /// Low compute mode's limits, on the CPUs of this affinity mask.
-    Low(usize),
-    /// None of them, back on the CPUs of this affinity mask.
-    Lifted(usize),
-    /// Normal-mode dynamic CPU affinity slice, without changing priority class.
-    Affinity(usize),
-    /// Lift normal-mode dynamic CPU affinity back to this affinity mask.
-    LiftAffinity(usize),
-}
-
-/// Change the limits of the running job object `name` to `limits`. `None` when
-/// there is no such job object; else whether its limits changed (lifting
-/// changes nothing on a job object that has none).
-pub fn follow_mode(name: &str, limits: JobLimits) -> io::Result<Option<bool>> {
+/// Set the running job object `name`'s limits to `limits`. `None` when
+/// there is no such job object, else whether that changed any.
+pub fn limit_job_object(name: &str, limits: &JobLimits) -> io::Result<Option<bool>> {
     let Some(job) = open_job_object(name, JOB_OBJECT_QUERY | JOB_OBJECT_SET_ATTRIBUTES)? else {
         return Ok(None);
     };
-    match limits {
-        JobLimits::Low(affinity) => limit_low_compute(&job, affinity).map(|()| Some(true)),
-        JobLimits::Lifted(affinity) => lift_low_compute(&job, affinity).map(Some),
-        JobLimits::Affinity(affinity) => set_affinity(&job, affinity).map(|()| Some(true)),
-        JobLimits::LiftAffinity(affinity) => lift_affinity(&job, affinity).map(Some),
-    }
+    set_limits(&job, limits).map(Some)
 }
 
 /// The job object `name`, opened with `access`, or `None` if there is none.
@@ -458,7 +438,11 @@ mod tests {
         let name = r"Local\gatr-test-no-such-job-object";
         assert!(!job_object_running(name).unwrap());
         assert!(!in_job_object(name).unwrap());
-        assert!(follow_mode(name, JobLimits::Lifted(1)).unwrap().is_none());
+        let limits = JobLimits {
+            affinity: Some(1),
+            priority: None,
+        };
+        assert!(limit_job_object(name, &limits).unwrap().is_none());
     }
 
     #[test]

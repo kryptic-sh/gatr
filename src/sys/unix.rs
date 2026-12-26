@@ -259,16 +259,16 @@ pub struct ProcInfo {
 pub const LOWEST_NICENESS: i32 = 19;
 
 /// Lower process `pid`'s priority (this process, or on Linux this thread, for
-/// `None`; on Linux a `pid` is a thread id) to niceness
-/// [`LOWEST_NICENESS`], absolutely rather than by an increment. A niceness
-/// already there or above (macOS allows 20) is left as it is. Returns
-/// whether it changed anything.
-pub fn lowest_niceness(pid: Option<rustix::process::Pid>) -> io::Result<bool> {
+/// `None`; on Linux a `pid` is a thread id) to `niceness`, absolutely rather
+/// than by an increment. A niceness already there or above is left as it is,
+/// since an unprivileged process cannot go back down. Returns whether it
+/// changed anything.
+pub fn raise_niceness(pid: Option<rustix::process::Pid>, niceness: i32) -> io::Result<bool> {
     use rustix::process::{getpriority_process, setpriority_process};
-    if getpriority_process(pid)? >= LOWEST_NICENESS {
+    if getpriority_process(pid)? >= niceness {
         return Ok(false);
     }
-    setpriority_process(pid, LOWEST_NICENESS)?;
+    setpriority_process(pid, niceness)?;
     Ok(true)
 }
 

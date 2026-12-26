@@ -1,6 +1,6 @@
-//! Linux: CPU affinity and I/O priority, and the processes found through
-//! `/proc`, for low compute mode; the filesystem the state lives on; and the
-//! machine's memory.
+//! Linux: CPU affinity, cores and I/O priority, and the processes found
+//! through `/proc`, for a job's limits; the filesystem the state lives on; and
+//! the machine's memory.
 
 use std::fs;
 use std::io;
@@ -96,6 +96,26 @@ pub fn pin(tid: Option<Pid>, cpus: &[usize]) -> io::Result<()> {
         set.set(cpu);
     }
     sched_setaffinity(tid, &set).map_err(io::Error::from)
+}
+
+/// The logical CPUs of `cpu`'s core, itself included; none where the system
+/// does not say.
+pub fn core_siblings(cpu: usize) -> Vec<usize> {
+    let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|list| parse_cpu_list(&list))
+        .unwrap_or_default()
+}
+
+/// The CPUs a list like `0-3,8` names, as the kernel writes them.
+fn parse_cpu_list(list: &str) -> Option<Vec<usize>> {
+    let mut cpus = Vec::new();
+    for part in list.trim().split(',') {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        cpus.extend(first.parse::<usize>().ok()?..=last.parse().ok()?);
+    }
+    Some(cpus)
 }
 
 /// Set thread `tid` (this thread for 0) to the lowest best-effort I/O
@@ -309,6 +329,18 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn a_core_names_its_own_cpus() {
+        assert_eq!(parse_cpu_list("0,16\n"), Some(vec![0, 16]));
+        assert_eq!(parse_cpu_list("2-3,8"), Some(vec![2, 3, 8]));
+        assert_eq!(parse_cpu_list("\n"), None);
+        assert_eq!(parse_cpu_list("0-x"), None);
+        let cpu = allowed_cpus(None).unwrap()[0];
+        let siblings = core_siblings(cpu);
+        assert!(siblings.is_empty() || siblings.contains(&cpu));
+        assert_eq!(core_siblings(usize::MAX), Vec::<usize>::new());
     }
 
     #[test]

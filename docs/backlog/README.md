@@ -6,7 +6,7 @@ deletes its file and its line.
 
 ## Waiting on the owner
 
-- [Keep a desktop session responsive beside jobs](desktop-session-room.md)
+- [Hold jobs back while the disk is busy](desktop-session-room.md)
 - [The lock does not reach every process on a machine](lock-reach.md)
 - [Settle where the publish secrets live](publish-secrets-home.md)
 - [Answer the refactor plan's questions](refactor-plan-decisions.md)
@@ -26,7 +26,6 @@ deletes its file and its line.
 
 ## CPU limits and low compute mode
 
-- [`gatr` moves a thread that chose a run of CPUs](chosen-cpu-runs-moved.md)
 - [`gatr mode normal` leaves macOS jobs in the background band](macos-background-band.md)
 
 ## Windows
