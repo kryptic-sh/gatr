@@ -36,14 +36,14 @@ it can place its own.
 
 `gatr job --size small|medium|large`, recorded in the job's entry and ticket.
 
-|                          | Small                 | Medium              | Large               |
-| ------------------------ | --------------------- | ------------------- | ------------------- |
-| CPUs                     | the 2 highest, shared | a share, 2 at least | a share, 4 at least |
-| At once                  | no limit              | its lane's limit    | its lane's limit    |
-| Share weight             | none                  | 1                   | 2                   |
-| Niceness (Unix)          | unchanged             | 5                   | 10                  |
-| Priority class (Windows) | unchanged             | below normal        | idle                |
-| Parallelism variables    | 1                     | its CPU share       | its CPU share       |
+|                          | Small                 | Medium           | Large            |
+| ------------------------ | --------------------- | ---------------- | ---------------- |
+| CPUs                     | the 2 highest, shared | the shared CPUs  | the shared CPUs  |
+| At once                  | no limit              | its lane's limit | its lane's limit |
+| Share weight             | none                  | 1                | 2                |
+| Niceness (Unix)          | unchanged             | 5                | 10               |
+| Priority class (Windows) | unchanged             | below normal     | idle             |
+| Parallelism variables    | 1                     | its CPU share    | its CPU share    |
 
 - **Lanes.** Medium and large each have a limit and a queue of their own, and
   neither waits for the other's slots, so a queue of test suites holds up no
@@ -59,10 +59,22 @@ it can place its own.
   medium and over 8 GiB for large, at least 1. A 15 GiB machine gets 1 and 1, a
   60 GiB one keeps 7 and 3. The figures are a first guess; measure real jobs
   before the release. A limit the user sets is taken as it is.
-- **Shares** follow the weights and are redone as jobs start and end, as
-  `limit::rebalance_normal` does today; a lone job has every shared CPU. This
-  settles the backlog item on slots and CPU slices. A job's parallelism
-  variables stay what they were at its start.
+- **A job's CPUs are set once, before its command starts, and never changed
+  while it runs.** Small jobs get their 2, medium and large ones all the shared
+  CPUs, a lone job no more than that. The kernel's scheduler divides them, with
+  the niceness per size. v0.2.0 gave each job a slice of its own and resized it
+  as others started and ended. That can crash a program that asks for its CPUs
+  more than once: rust-lld sizes its per-thread memory from one answer and its
+  thread pool from a later one, and writes out of bounds when the set grew in
+  between (reproduced by the crcbl session on 2026-12-26: 12 of 12 links crash,
+  none with a fixed set). `limit::rebalance_normal` goes.
+- **The parallelism variables** hold a medium or large job to its share as it
+  starts: the shared CPUs by weight among the jobs then running, at least its
+  size's least CPUs.
+- **Switching the mode** still moves running jobs: onto the 2 CPUs, and back to
+  the CPUs of their size when it is turned off. Growing the set there keeps the
+  same small risk, once per switch, since a job left on 2 CPUs would crawl to
+  its end. The README says so.
 - **Low compute mode:** every size runs on the same 2 CPUs with parallelism 1
   and the mode's limits, at most 1 medium and 1 large at a time.
 - **Measurements** wait for the jobs of every size, and jobs of every size wait
@@ -158,7 +170,8 @@ is still on v0.1.1.
 
 1. Sizes and lanes: `--size`, the two limits, admission, low compute's 1 and 1,
    the usage errors for the old flags.
-2. CPUs, niceness and priority class per size, weighted shares and the headroom.
+2. CPUs, niceness and priority class per size, fixed for the job's run, and the
+   headroom.
 3. Priority: ordering, ageing, `gatr priority`, the rule for measurements.
 4. Fairness between sessions and the memory limit.
 5. The GPU lock ([plan](gpu-lock.md)).
