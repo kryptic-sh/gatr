@@ -82,25 +82,36 @@ it. `gatr priority ID LEVEL` changes that of a waiting job or measurement.
   starts only when no job that ranks before it in its lane still waits. Nothing
   running is stopped or slowed for one that waits.
 - **Fair between sessions:** among waiters of the same effective priority, the
-  one whose session has the fewest medium and large jobs running goes first, a
-  large one counting double, then arrival decides. So a session that queues ten
-  jobs does not hold up one that queues its first. Work without a session id
-  counts by repository. With nobody else waiting, a session may use everything.
+  one whose session has the fewest jobs running in the lane goes first, then the
+  one whose session was served longest ago in it (never, before any time), then
+  arrival. So a session that queues ten jobs does not hold up one that queues
+  its first, also where a lane has one slot and nobody has a job running as it
+  frees. Work without a session id counts by repository. With nobody else
+  waiting, a session may use everything.
+- **When a session was last served** in each lane is kept in one small file,
+  written under `budget.lock` as a job is admitted. Old lines are dropped then.
+  A missing or damaged file means that nobody was served.
 - **Ageing:** a waiter's effective priority rises one level for every
-  `PRIORITY_AGE` it has waited, up to high. One interval after it has reached
-  high it is overdue: it goes before every waiter that is not, fairness
-  included, and overdue waiters go in arrival order. So nobody waits forever
-  behind urgent jobs or behind sessions with fewer running. The interval is a
-  constant, to be set and tested here; 20 minutes to start with.
+  `PRIORITY_AGE`, up to high, counted from its arrival or from when its session
+  was last served in the lane, whichever is later. So a session that gets
+  nothing rises until it is served, and the rest of a long backlog does not
+  outrank newcomers just by being long. A session that keeps queueing normal
+  work can hold back its own low jobs, and only those. The interval is a
+  constant, 20 minutes to start with.
 - **Between jobs and measurements** arrival order stays, with one addition: a
   measurement also lets a later job go first when that job's effective priority
-  is higher than its own. Ageing bounds how long that can go on, and `--drain`
-  still bounds the whole wait. A high measurement goes before other
-  measurements, never before a job queued earlier.
+  is higher than its own. A high measurement goes before other measurements,
+  never before a job queued earlier. Measurements age from their arrival.
+- **While a measurement waits,** a job that does not go before the first one in
+  line also waits behind the jobs of its lane that do. Otherwise a low job that
+  the measurement waits for could be passed by later normal ones until `--drain`
+  gives up. No job ever waits for a measurement that is still queued, which is
+  what rules out a deadlock.
 - Ranks move with time, so two readers can disagree for an instant. Admissions
   are serialized under `budget.lock`, so the worst case is one job overtaking
   another as it ages; it must never leave both waiting.
-- A clock step backwards must not lower or freeze a rank for good.
+- After a clock step backwards, a waiter that finds its own arrival in the
+  future sets it to now, and a last-served time in the future counts as now.
 - Priority is on trust, as the lock itself is: `status` shows it, and who
   changed it when that was another session.
 
@@ -198,8 +209,11 @@ the model: a short landing page, with the reference in `docs/`.
 - High before normal before low within a lane and among measurements; raising a
   waiting job; an aged low job starts before later high ones, and a stream of
   high jobs cannot hold it back past the bound.
-- A session with jobs running lets another session's first job go before its own
-  queued ones; an overdue waiter goes before both.
+- In lanes of one slot and of several: a session's first job goes before the
+  backlog of another, and a high one before a backlog that has waited for hours;
+  a session that is served nothing starts within a stated bound.
+- A measurement gets its turn while later jobs of a higher rank than a waiting
+  low one keep arriving.
 - No job of any size runs on the headroom CPUs, alone or among others, and a
   measurement may.
 - A measurement lets go for the jobs above and no others, and starts in the end.
