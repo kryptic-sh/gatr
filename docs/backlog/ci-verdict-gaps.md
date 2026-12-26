@@ -15,5 +15,7 @@ fails when an output is neither `true` nor `false`, as dsplr's `ci` job does.
 `workflow_dispatch` on a tag ref publishes, while `tag-release-status` requires
 a push, so nothing checks that run's release jobs. `github-release` refuses to
 overwrite assets, so on an already released tag the run fails there before
-anything else publishes. Fix: gate the publish jobs on the event too, or let
+anything else publishes. On a tag that is still releasing, the dispatched run
+goes beside the tag's own run, so it can publish first and unwatched, while the
+tag's run goes red. Fix: gate the publish jobs on the event too, or let
 `tag-release-status` run for `workflow_dispatch`.
