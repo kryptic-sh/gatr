@@ -53,9 +53,11 @@ beside it. It
 is up, `gatr` names the jobs that still run and exits with 4, having measured
 nothing. Step 1 has no limit, and holds up no job.
 
-`--expires` says how long the lock is held at most, 60 minutes unless you say
-otherwise, counted from the end of step 2. A measurement that takes much longer
-[loses the lock](locking.md#a-measurement-that-takes-too-long).
+`--expires` says by when the measurement should be done: 60 minutes after the
+end of step 2, unless you say otherwise. Nothing stops it then, and jobs still
+wait for a while, but one that takes
+[much longer](locking.md#a-measurement-that-takes-too-long) no longer keeps them
+out.
 
 Build what you want to compare before you measure, under `gatr job`. The lock
 holds back what runs under `gatr`, not the desktop's own programs.
@@ -76,11 +78,11 @@ gatr perf-release "$id"
 Set `GATR_PERF_ID` for each command of the measurement. Without it, a `gatr job`
 inside them would wait for the measurement it is part of.
 
-- **`perf-extend ID`** makes the lock expire `--expires` minutes from now (60
-  without it). While jobs are queued behind the measurement, it can only be made
-  to expire earlier: a later time is refused with 6, naming the jobs, and the
-  lock keeps the time it had. It works for a `gatr perf` too, whose id its
-  command finds in `GATR_PERF_ID`.
+- **`perf-extend ID`** sets that time anew, to `--expires` minutes from now (60
+  without it). While jobs are queued behind the measurement, it can only be
+  moved earlier: a later time is refused with 6, naming the jobs, and the lock
+  keeps the time it had. It works for a `gatr perf` too, whose id its command
+  finds in `GATR_PERF_ID`.
 - **`perf-release ID`** gives the lock back, and returns once it is free. If the
   process that keeps it does not react within 30 seconds, because it is stopped
   say, `perf-release` exits with 2, and the lock is freed when that process

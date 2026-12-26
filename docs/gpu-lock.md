@@ -22,9 +22,9 @@ The sessions of a machine have to agree on the names. `gatr` cannot check which
 card a command uses, nor that two names mean the same one: `vulkan0` and `card1`
 do not keep each other out. If in doubt, leave the name out.
 
-Use a short name in plain ASCII letters and digits. Upper and lower case are the
-same, and spaces around the name are dropped. An empty name, a very long one or
-one with control characters is refused.
+A name is 1 to 64 ASCII letters, digits, `.`, `_`, `-` or `:`. Upper and lower
+case are the same. Anything else is refused, a space before or after the name
+too.
 
 ## Waiting for a card
 
@@ -33,10 +33,12 @@ one with control characters is refused.
   waits for the card, later jobs of its size go past it.
 - **The order** for a card is the same as
   [for a place](sizes-and-priority.md#whose-turn-it-is), but across all sizes. A
+  session with small and large jobs for one card gets a turn for each size. A
   job that waits for every card is not passed by later ones that want just one.
 - **A card can stand idle:** a GPU job that is the next of its size but waits
   for a place holds its card back from later jobs. Otherwise others could take
-  the place and the card in turns, and it would never get both.
+  the place and the card in turns, and it would never get both. One further back
+  in its size holds no card back.
 - **The card is free** when the job
   [has ended](locking.md#how-long-a-job-counts), however it ended. A running job
   whose record cannot be read counts as holding every card.

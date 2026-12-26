@@ -46,7 +46,8 @@ A script that runs under `gatr job` may call `gatr` again:
 A process can lose the inherited file and still have the outer job's
 `GATR_JOB_ID`: Python's `subprocess` closes such files. A `gatr job` from there
 says that it is nested. It counts in no limit and waits for none, as the outer
-job has the place already, but it does wait for a measurement.
+job has the place already, but it does wait for a measurement. `gatr perf` and
+`perf-acquire` are refused there too, for as long as the outer job runs.
 
 ## Stopping a job
 
@@ -74,8 +75,9 @@ is longer, and go past it; `gatr status` marks it as stalled. When it goes on,
 it has its old place again.
 
 Setting the clock, or suspending the machine, does not make anyone lose their
-place. The exception is a short suspend on Windows, with an unusual
-[`GATR_POLL`](backlog/windows-queue-suspend.md).
+place. The exception is
+[a short suspend on Windows](backlog/windows-queue-suspend.md), with an unusual
+[`GATR_POLL`](commands.md#environment-variables).
 
 For contributors: the figures are `STALL_LOOKS` and `STALL_MIN` in
 `src/queue.rs`, and `STALE_MARGIN_MIN` in `src/state.rs`.

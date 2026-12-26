@@ -40,8 +40,10 @@ cargo install gatr
 | macOS 11 and later   | `.tar.gz` for Apple Silicon                       |
 | Windows              | `.zip` for x86_64 and aarch64                     |
 
-The `gnu` archives need glibc 2.28 or later; the `musl` ones need no glibc. On
-an Intel Mac, install with Cargo.
+The `gnu` archives need glibc 2.28 or later; the `musl` ones need no glibc.
+Debian 11, Ubuntu 20.04 and older
+[refuse the amd64 `.deb`](backlog/linux-packages.md): use a plain archive there.
+On an Intel Mac, install with Cargo.
 
 ## Shell completions and man pages
 

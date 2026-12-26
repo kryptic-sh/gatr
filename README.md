@@ -4,10 +4,12 @@
 [![crates.io](https://img.shields.io/crates/v/gatr.svg)](https://crates.io/crates/gatr)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-`gatr` lets several AI coding agents (Claude Code, Codex, opencode, Cursor and
-others) share one computer: you put it in front of heavy commands, and it
-decides how many of them run at once. It also gives benchmarks the machine to
-themselves, and hands the machine back to you with one command.
+AI coding agents (Claude Code, Codex, opencode, Cursor and others) that build
+and test at the same time slow each other down, can run the computer out of
+memory, and spoil each other's benchmarks. `gatr` lets them share it: you put it
+in front of heavy commands, and it decides how many of them run at once. It also
+gives benchmarks the machine to themselves, and hands the machine back to you
+with one command.
 
 [Quick start](#quick-start) · [Highlights](#highlights) ·
 [Job sizes](#job-sizes) · [Rules for your agents](#rules-for-your-agents) ·
@@ -66,6 +68,8 @@ gatr mode normal
 
 There is no server and nothing to configure. Everything started by one user on
 one machine shares the same lock, whichever agent or terminal it comes from.
+WSL, virtual machines and containers have
+[a lock of their own](https://github.com/kryptic-sh/gatr/blob/main/docs/locking.md#where-the-lock-does-not-reach).
 
 ## Highlights
 
@@ -124,18 +128,23 @@ best into the global ones:
   `gatr job --size <size> --what "<short description>" -- <command>`. The size
   is what it costs: `small` for a formatter or a docs change, `medium` for a
   linter or one package's build, `large` for a full test suite or a workspace
-  build.
+  build. For anything else, such as a fuzzer or a download, go by the cost, and
+  take `medium` when unsure.
 - Run light commands (reading and editing files, `git`, a formatter over the few
   files you changed) without `gatr`.
 - Give each step (lint, build, test) a `gatr job` of its own, one after the
   other, so that other agents get their turn in between.
-- Add `--gpu` to every command that uses the GPU. Name the card (`--gpu=<card>`)
-  only if the command uses that one card and every session on this machine calls
-  it the same.
+- Add `--gpu` to every `gatr job` whose command uses the GPU (`gatr perf` runs
+  alone and does not take it). Name the card (`--gpu=<card>`) only if the
+  command uses that one card and every session on this machine calls it the
+  same.
 - Add `--priority high` only to work that is really urgent, such as a security
   fix.
 - Run benchmarks and profiles as
-  `gatr perf --what "<short description>" -- <command>`.
+  `gatr perf --what "<short description>" -- <command>`. Build first, under
+  `gatr job`. If it takes several commands, put them in one script, or take the
+  lock with `gatr perf-acquire`, which prints an id, set `GATR_PERF_ID=<id>` for
+  each command, and end with `gatr perf-release <id>`.
 - A job can wait a long time for its turn: give the call a long timeout or run
   it in the background. `gatr status` shows what it waits for.
 - Check `gatr mode` before heavy work. If it says `low-compute`, the user needs

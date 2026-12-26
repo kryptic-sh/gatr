@@ -98,7 +98,8 @@ fn warn_if_network(dir: &Path) {
     match sys::network_fs(existing) {
         Ok(Some(kind)) => log!(
             "WARNING: the state directory {} is on {kind}, where file locks may \
-             not hold (see README.md); set GATR_DIR to a local directory",
+             not hold; set GATR_DIR to a local directory (see \
+             https://github.com/kryptic-sh/gatr/blob/main/docs/locking.md#network-filesystems)",
             dir.display()
         ),
         Ok(None) => {}

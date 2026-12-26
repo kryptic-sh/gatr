@@ -15,8 +15,9 @@ gatr mode normal
 - **Few jobs run:** at most 1 medium and 1 large one at a time, whatever
   `gatr limit` has set. The others wait in the queue. Any number of small ones
   still run.
-- **They run slowly:** every job shares the same 2 CPUs at the lowest priority,
-  and [build tools are held](sizes-and-priority.md#parallelism) to 1 thread or
+- **They run slowly:** every job runs at the lowest priority, on Linux and
+  Windows all on the same 2 CPUs, and
+  [build tools are held](sizes-and-priority.md#parallelism) to 1 thread or
   process each.
 - **No measurements:** `gatr perf` and `perf-acquire` exit with 5. One that
   still waits, for its turn or for the jobs to finish, gives up with 5 too. One
