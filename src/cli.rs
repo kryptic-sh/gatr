@@ -9,6 +9,7 @@ use clap::error::{ContextKind, ContextValue};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 
+use crate::rank::Priority;
 use crate::size::Size;
 
 /// `gatr`'s command line. Its `--help` summary is the package `description` in
@@ -48,6 +49,11 @@ pub enum Command {
         /// limit`).
         #[arg(long, value_enum, value_name = "SIZE")]
         size: Option<Size>,
+
+        /// How soon the job is needed; normal without it. Among the jobs
+        /// waiting for the same limit, the higher ones start first.
+        #[arg(long, value_enum, value_name = "LEVEL")]
+        priority: Option<Priority>,
 
         /// The command to run, with its arguments. Options stop at `--` or at
         /// the first word that is not an option.
@@ -96,6 +102,15 @@ pub enum Command {
         /// The id `perf-acquire` printed.
         id: String,
     },
+    /// Change the priority of a job or measurement that still waits.
+    Priority {
+        /// Its id, as `status` shows it.
+        id: String,
+
+        /// The priority to give it.
+        #[arg(value_enum, value_name = "LEVEL")]
+        level: Priority,
+    },
     /// Show the compute mode, who holds the measurement lock, and which jobs
     /// are running.
     Status {
@@ -138,11 +153,16 @@ pub struct MeasureOpts {
     #[arg(long, value_name = "MIN", value_parser = parse_minutes)]
     pub expires: Option<u32>,
 
-    /// Minutes to wait for jobs before giving up: the jobs queued before the
-    /// measurement, then the running ones, on one clock that stops while it
-    /// waits on another measurement.
+    /// Minutes to wait for the running jobs before giving up, counted from
+    /// when no queued job goes before the measurement any more.
     #[arg(long, value_name = "MIN", value_parser = parse_minutes)]
     pub drain: Option<u32>,
+
+    /// How soon the measurement is needed; normal without it. It lets the
+    /// queued jobs of a higher priority go first, and those of its own that
+    /// came before it.
+    #[arg(long, value_enum, value_name = "LEVEL")]
+    pub priority: Option<Priority>,
 }
 
 /// The limits `gatr limit` shows and sets.
@@ -158,7 +178,7 @@ pub enum LimitCommand {
 #[derive(Debug, Clone, Args)]
 pub struct LimitOpts {
     /// A number of jobs, or `off` for the default, which follows from the
-    /// number of CPUs; omit it to show the limit set.
+    /// CPUs and the memory of the machine; omit it to show the limit set.
     #[arg(value_name = "N|off", value_parser = parse_limit)]
     pub limit: Option<LimitArg>,
 }
@@ -535,6 +555,45 @@ mod tests {
                 .kind(),
             ErrorKind::InvalidValue
         );
+    }
+
+    #[test]
+    fn a_priority_is_one_of_three_levels() {
+        let given = |args: &[&str]| match parse(args).unwrap() {
+            Command::Job { priority, .. } => priority,
+            Command::Perf { opts, .. } | Command::PerfAcquire { opts } | Command::Hold { opts } => {
+                opts.priority
+            }
+            Command::Priority { level, .. } => Some(level),
+            other => panic!("{other:?} takes no priority"),
+        };
+        for (name, level) in [
+            ("low", Priority::Low),
+            ("normal", Priority::Normal),
+            ("high", Priority::High),
+        ] {
+            let level = Some(level);
+            for args in [
+                &["job", "--priority", name, "true"][..],
+                &["perf", "--priority", name, "true"],
+                &["perf-acquire", "--priority", name],
+                &[HOLD_SUBCOMMAND, "--priority", name],
+                &["priority", "id", name],
+            ] {
+                assert_eq!(given(args), level, "{args:?}");
+            }
+        }
+        assert_eq!(given(&["job", "true"]), None);
+        assert_eq!(given(&["perf", "true"]), None);
+        for args in [
+            &["job", "--priority", "urgent", "true"][..],
+            &["perf", "--priority", "High", "true"],
+            &["priority", "id", ""],
+        ] {
+            let kind = parse(args).unwrap_err().kind();
+            assert_eq!(kind, ErrorKind::InvalidValue, "{args:?}");
+        }
+        assert!(parse(&["priority", "id"]).is_err());
     }
 
     #[test]

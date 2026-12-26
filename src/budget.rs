@@ -19,34 +19,42 @@
 //! one could wait for itself.
 //!
 //! **Admission.** A medium or large job starts only while fewer jobs than the
-//! limit run in its lane, and no job of the lane queued before it still waits.
-//! One that has to wait takes a job ticket in the queue (`queue.rs`), and looks
-//! again on every poll.
+//! limit run in its lane, and no job of the lane that goes before it still
+//! waits: the lane's queue is served by priority, then in turns between the
+//! sessions, then by arrival (`rank.rs`, applied by `turns.rs`). One that has
+//! to wait takes a job ticket in the queue (`queue.rs`), and looks again on
+//! every poll. Whoever is admitted, a small job too, is noted as its session's
+//! last service.
+//!
+//! The order moves with time, so a job judges it by one reading of the clock.
+//! Two jobs that read it an instant apart can disagree, which lets one overtake
+//! the other as it ages, but never leaves both waiting: the later look sees
+//! the order as it is by then.
 //!
 //! Every admission happens holding the `budget.lock` mutex, from its read of
 //! the limits to its entry being in place ([`admit`]), and `gatr limit`
-//! changes a limit under the same mutex. So admissions are serialized from
-//! their look to their registration: each one reads the entries of every job
-//! admitted before it, and an entry is removed only once its job has ended.
-//! The jobs it counts are therefore never fewer than those running, and two
-//! admitted at the same instant cannot exceed a limit together. The admission
-//! also holds `gate` shared, as every registration does (`gate.rs`); the mutex
-//! is taken after `gate` and never the other way round, nothing waits for
-//! anything while holding it, and nothing is written to stderr until it is let
-//! go (what a look has to say, and a half-made entry or ticket whose removal
-//! may log, are handed back to the caller). A job that has to wait lets go of
-//! both, and waits holding neither.
+//! changes a limit, and `gatr priority` a ticket, under the same mutex. So
+//! admissions are serialized from their look to their registration: each one
+//! reads the entries of every job admitted before it, and an entry is removed
+//! only once its job has ended. The jobs it counts are therefore never fewer
+//! than those running, and two admitted at the same instant cannot exceed a
+//! limit together. The admission also holds `gate` shared, as every
+//! registration does (`gate.rs`); the mutex is taken after `gate` and never the
+//! other way round, nothing waits for anything while holding it, and nothing is
+//! written to stderr until it is let go (what a look has to say, and a
+//! half-made entry or ticket whose removal may log, are handed back to the
+//! caller). A job that has to wait lets go of both, and waits holding neither.
 //!
-//! **Measurements.** A measurement that has taken `gate` lets go for every job
-//! queued before it, whatever its lane and whether or not it can start yet, and
-//! not for a job queued after it ([`jobs_first`]). It waits outside `gate`
-//! while those get their places, which its drain would have waited for anyway.
-//! No job waits for a measurement that is still queued, only for one that holds
-//! `gate`: a later job starts meanwhile where its lane has room, so that no
-//! lane stands idle. Such jobs cannot hold the measurement back: once the
-//! earlier ones have started it takes `gate`, and drains whatever runs.
-//! `--drain` bounds the wait and the drain together, on one clock (see
-//! `Measurement::acquire` in `gate.rs`).
+//! **Measurements.** A measurement that has taken `gate` lets go for every
+//! queued job that goes before it, whatever its lane and whether or not it can
+//! start yet, and for no other ([`Turns::jobs_first`]): a nested one always,
+//! else one of a higher priority than its own by then, or of the same one that
+//! aged longer. It waits outside `gate` while those get their places. No job
+//! waits for a measurement that is still queued, only for one that holds
+//! `gate`: any other job starts meanwhile where its lane has room, so that no
+//! lane stands idle, and none of them can hold the measurement back. Once those
+//! before it have started it takes `gate`, and drains whatever runs, which is
+//! all that `--drain` bounds.
 //!
 //! Lowering or setting a limit stops nothing: it applies to admissions from
 //! then on, and `status` says when more jobs run than it allows.
@@ -54,28 +62,73 @@
 use std::fs;
 use std::io;
 
-use crate::gate::{Job, JobState, JobView, Unregistered, scan_jobs_quietly};
+use crate::gate::{Job, JobState, JobView, Unregistered};
 use crate::log::log;
+use crate::memory_limit::{LARGE_JOB_BYTES, MEDIUM_JOB_BYTES, lower_to_memory, total_bytes};
 use crate::mode::{LOW_COMPUTE_LANE_LIMIT, Mode, read_mode_quietly};
-use crate::queue::{self, Key, Ticket, TicketView, WaiterKind, Watched, last_before, queued_jobs};
+use crate::queue::{Ticket, WaiterKind, Watched};
+use crate::rank::Waiter;
 use crate::share::{least_cpus, shared_cpus, weight};
 use crate::size::Lane;
 use crate::state::{Owner, Paths, remove_if_exists, with_budget_mutex, write_atomic};
+use crate::turns::Turns;
 
 /// The limit a damaged limit file reads as: a damaged file must not lift the
 /// limit it held.
 const DAMAGED_LIMIT: u32 = 1;
 
-/// `lane`'s limit when none is set, on a machine with `cpus` logical CPUs:
-/// half the [`shared_cpus`] over the lane's [`least_cpus`], at least 1.
-pub fn default_limit(lane: Lane, cpus: usize) -> u32 {
-    u32::try_from((shared_cpus(cpus) / 2 / least_cpus(lane)).max(1)).unwrap_or(u32::MAX)
+/// `lane`'s limit when none is set, on a machine with `cpus` logical CPUs and
+/// `memory` bytes of memory, if that is known: half the [`shared_cpus`] over
+/// the lane's [`least_cpus`], at least 1, and no more than the memory has room
+/// for ([`lower_to_memory`]).
+fn default_limit(lane: Lane, cpus: usize, memory: Option<u64>) -> u32 {
+    let job_bytes = match lane {
+        Lane::Medium => MEDIUM_JOB_BYTES,
+        Lane::Large => LARGE_JOB_BYTES,
+    };
+    let by_cpus = (shared_cpus(cpus) / 2 / least_cpus(lane)).max(1);
+    lower_to_memory(
+        u32::try_from(by_cpus).unwrap_or(u32::MAX),
+        memory,
+        job_bytes,
+    )
 }
 
-/// The limit in force on `lane` under `mode`, where `set` is the one set.
-pub fn effective_limit(lane: Lane, set: Option<u32>, mode: Mode, cpus: usize) -> u32 {
+/// What the limits in force follow from beside the files: made only by
+/// [`with_cpus`](Self::with_cpus), so that nobody leaves out the memory.
+#[derive(Debug, Clone, Copy)]
+pub struct Machine {
+    cpus: usize,
+    memory: Option<u64>,
+}
+
+impl Machine {
+    /// This machine, reading its memory, for a `gatr` that counts `cpus`
+    /// logical CPUs. May log, so for a caller holding no lock.
+    pub fn with_cpus(cpus: usize) -> Self {
+        Self {
+            cpus,
+            memory: total_bytes(),
+        }
+    }
+
+    /// The limit in force on `lane` under `mode`, where `set` is the one set.
+    pub fn limit(self, lane: Lane, set: Option<u32>, mode: Mode) -> u32 {
+        effective_limit(lane, set, mode, self.cpus, self.memory)
+    }
+}
+
+/// [`Machine::limit`], with `cpus` and `memory` as [`default_limit`] takes
+/// them.
+fn effective_limit(
+    lane: Lane,
+    set: Option<u32>,
+    mode: Mode,
+    cpus: usize,
+    memory: Option<u64>,
+) -> u32 {
     match mode {
-        Mode::Normal => set.unwrap_or_else(|| default_limit(lane, cpus)),
+        Mode::Normal => set.unwrap_or_else(|| default_limit(lane, cpus, memory)),
         Mode::LowCompute => LOW_COMPUTE_LANE_LIMIT,
     }
 }
@@ -177,7 +230,7 @@ fn share_weight(owner: Option<&Owner>) -> usize {
 /// Why a job waits to be admitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Waiting {
-    /// Behind a job of its lane queued before it that still waits: its
+    /// Behind a job of its lane that goes before it and still waits: its
     /// ticket's id and description.
     Behind { id: String, describe: String },
     /// For a place in its lane: `running` jobs hold those `limit` allows.
@@ -218,19 +271,6 @@ pub enum Admission {
     Waiting(Waiting),
 }
 
-/// The job of `lane` queued last before `key` that still waits, to a reader
-/// that has `watched`: the one a job of the lane waits behind.
-pub fn ahead_in_lane<'a>(
-    queue: &'a [TicketView],
-    lane: Lane,
-    key: &Key,
-    watched: Option<Watched>,
-) -> Option<&'a TicketView> {
-    last_before(queue, key, watched, |t| {
-        t.kind == WaiterKind::Job && t.record.as_ref().and_then(|r| r.owner.lane()) == Some(lane)
-    })
-}
-
 /// What a job has to wait for, or that it may start.
 enum Look {
     /// It may start, in its place if it has one.
@@ -264,53 +304,50 @@ impl Deferred {
             })
     }
 
-    /// Look whether `owner`'s job, whose place in the queue is `key`, may
-    /// start, keeping what the look says.
+    /// Look whether `owner`'s job, `me` in the queue, may start as the `turns`
+    /// are, on `machine`, keeping what the look says.
     fn look(
         &mut self,
         paths: &Paths,
         owner: &Owner,
-        key: &Key,
-        watched: Option<Watched>,
-    ) -> io::Result<Look> {
+        me: Waiter<'_>,
+        turns: &Turns,
+        machine: Machine,
+    ) -> Look {
         let Some(lane) = owner.lane() else {
-            return Ok(Look::Start(None));
+            return Look::Start(None);
         };
-        let (queue, looks) = queue::scan_queue_quietly(paths, false)?;
-        self.said.extend(looks);
-        if let Some(ahead) = ahead_in_lane(&queue, lane, key, watched) {
-            return Ok(Look::Wait(Waiting::Behind {
+        if let Some(ahead) = turns.job_ahead(owner, me) {
+            return Look::Wait(Waiting::Behind {
                 id: ahead.id.clone(),
                 describe: ahead.describe(),
-            }));
+            });
         }
         let (set, warning) = read_limit_quietly(paths, lane);
         self.said.extend(warning);
         let (mode, warning) = read_mode_quietly(paths);
         self.said.extend(warning);
-        let cpus = crate::limit::cpu_count(owner.cpus.as_deref());
-        let limit = effective_limit(lane, set, mode, cpus);
-        let (jobs, looks) = scan_jobs_quietly(paths, false)?;
-        self.said.extend(looks);
-        let running = running(&jobs, lane, limit);
+        let limit = machine.limit(lane, set, mode);
+        let running = running(&turns.jobs, lane, limit);
         if running >= u64::from(limit) {
-            return Ok(Look::Wait(Waiting::Full {
+            return Look::Wait(Waiting::Full {
                 lane,
                 running,
                 limit,
-            }));
+            });
         }
-        let others: usize = jobs
+        let others: usize = turns
+            .jobs
             .iter()
             .filter(|j| j.state != JobState::Ended)
             .map(|j| share_weight(j.owner.as_ref()))
             .sum();
-        Ok(Look::Start(Some(Place {
+        Look::Start(Some(Place {
             lane,
             running: running + 1,
             limit,
             total_weight: others + weight(lane),
-        })))
+        }))
     }
 }
 
@@ -318,40 +355,49 @@ impl Deferred {
 /// (see the module doc). Called holding `gate` shared, or past a lapsed
 /// measurement.
 ///
-/// `ticket` is the job's place in the queue: its key orders it against the
-/// jobs queued before it, and one is taken here, under the mutex, on the
-/// first look that has to wait, unless `queued` says one was tried already
-/// (as [`Ticket::join`] does, it then waits without one). Taken under the
-/// mutex, a ticket is in the queue before the next admission looks, so a job
-/// that arrives later always queues behind it. Without a ticket yet, the job
-/// arrives now.
+/// `ticket` is the job's place in the queue: one is taken here, under the
+/// mutex, on the first look that has to wait, unless `queued` says when one was
+/// tried already (as [`Ticket::join`] does, it then waits without one, from
+/// that time). Taken under the mutex, a ticket is in the queue before the next
+/// admission looks, so none that has to go behind it overlooks it. Before that,
+/// the job arrives now. `machine` is made from the CPUs that `owner` records.
+///
+/// A job admitted past a lapsed measurement may be taken back (`enter_job` in
+/// `gate.rs`); its session still counts as served then, and waits a turn.
 ///
 /// Returns what it would log, for the caller to write once it holds no lock.
 pub fn admit(
     paths: &Paths,
     owner: &Owner,
     ticket: &mut Option<Ticket>,
-    queued: &mut bool,
+    queued: &mut Option<u64>,
     watched: Option<Watched>,
+    machine: Machine,
 ) -> (io::Result<Admission>, Vec<String>) {
     let mut deferred = Deferred::default();
     let mut decide = |deferred: &mut Deferred| -> io::Result<Admission> {
-        let key = ticket
-            .as_ref()
-            .map_or_else(|| Key::now(&owner.id), |t| t.key().clone());
-        let waiting = match deferred.look(paths, owner, &key, watched)? {
+        if owner.job_size().is_none() {
+            // Nested: it takes no place and no turn.
+            return Ok(Admission::Admitted(Admitted {
+                job: deferred.register(paths, owner)?,
+                place: None,
+            }));
+        }
+        let (turns, looks) = Turns::read(paths, watched, false)?;
+        deferred.said.extend(looks);
+        let me = turns.myself(owner, ticket.as_ref().map(Ticket::arrived).or(*queued));
+        let waiting = match deferred.look(paths, owner, me, &turns, machine) {
             Look::Start(place) => {
-                return Ok(Admission::Admitted(Admitted {
-                    job: deferred.register(paths, owner)?,
-                    place,
-                }));
+                let job = deferred.register(paths, &turns.with_own_priority(owner))?;
+                deferred.said.extend(turns.serve(paths, owner));
+                return Ok(Admission::Admitted(Admitted { job, place }));
             }
             Look::Wait(waiting) => waiting,
         };
-        if !*queued {
-            let joined = Ticket::join_quietly(paths, owner, WaiterKind::Job);
+        if queued.is_none() {
+            let joined = Ticket::join_quietly(paths, owner, WaiterKind::Job, me.arrived_nanos);
             *ticket = joined.ticket;
-            *queued = true;
+            *queued = Some(me.arrived_nanos);
             deferred.said.extend(joined.said);
             deferred.ticket = joined.leftover;
         }
@@ -368,27 +414,13 @@ pub fn admit(
     (decided, said)
 }
 
-/// The queued jobs a measurement that has taken `gate` lets go first (rule 1
-/// in `gate.rs`), to a reader that has `watched`, for a measurement whose
-/// place in the queue is `key`: every job queued before it, whatever its lane
-/// and whether or not it can start yet (see the module doc). A job ticket
-/// without a record yet has no known place: it counts as queued before, for
-/// the instant until its record lands.
-pub fn jobs_first<'a>(
-    queue: &'a [TicketView],
-    key: &Key,
-    watched: Option<Watched>,
-) -> Vec<&'a TicketView> {
-    queued_jobs(queue, watched)
-        .into_iter()
-        .filter(|t| t.record.as_ref().is_none_or(|r| &r.key() < key))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::queue::now_nanos;
+    use crate::rank::{LastServed, Priority};
     use crate::size::Size;
+    use crate::state::{read_json, tmp_path};
     use std::cell::RefCell;
     use std::sync::mpsc;
     use std::thread;
@@ -411,6 +443,8 @@ mod tests {
             cpus: None,
             job_cpus: None,
             size,
+            priority: Some(Priority::default()),
+            priority_set_by: None,
             nested_in: None,
             slots: None,
         }
@@ -629,21 +663,45 @@ mod tests {
             (32, 7, 3),
             (64, 14, 7),
         ] {
-            assert_eq!(default_limit(Lane::Medium, cpus), medium, "{cpus} CPUs");
-            assert_eq!(default_limit(Lane::Large, cpus), large, "{cpus} CPUs");
+            assert_eq!(
+                default_limit(Lane::Medium, cpus, None),
+                medium,
+                "{cpus} CPUs"
+            );
+            assert_eq!(default_limit(Lane::Large, cpus, None), large, "{cpus} CPUs");
         }
-        assert_eq!(default_limit(Lane::Medium, usize::MAX), u32::MAX);
+        assert_eq!(default_limit(Lane::Medium, usize::MAX, None), u32::MAX);
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn default_limits_are_lowered_to_what_the_memory_holds() {
+        for (memory, medium, large) in [(15, 1, 1), (32, 4, 2), (60, 7, 3), (512, 7, 3)] {
+            let memory = Some(memory * GIB);
+            assert_eq!(
+                default_limit(Lane::Medium, 32, memory),
+                medium,
+                "{memory:?}"
+            );
+            assert_eq!(default_limit(Lane::Large, 32, memory), large, "{memory:?}");
+        }
     }
 
     #[test]
     fn low_compute_mode_holds_each_lane_to_one_job() {
         for lane in [Lane::Medium, Lane::Large] {
             for set in [None, Some(1), Some(4)] {
-                assert_eq!(effective_limit(lane, set, Mode::LowCompute, 32), 1);
+                assert_eq!(effective_limit(lane, set, Mode::LowCompute, 32, None), 1);
             }
-            assert_eq!(effective_limit(lane, Some(4), Mode::Normal, 32), 4);
+            // One that is set is taken as it is, whatever the memory holds.
+            let memory = Some(GIB);
+            assert_eq!(effective_limit(lane, Some(4), Mode::Normal, 32, memory), 4);
         }
-        assert_eq!(effective_limit(Lane::Medium, None, Mode::Normal, 32), 7);
+        assert_eq!(
+            effective_limit(Lane::Medium, None, Mode::Normal, 32, None),
+            7
+        );
     }
 
     #[test]
@@ -689,10 +747,25 @@ mod tests {
         assert_eq!(share_weight(None), 2);
     }
 
-    /// One look of job `owner` past `gate`, with what it says.
+    /// One look of job `owner` past `gate`, with what it says, on a machine
+    /// whose memory is not known.
     fn look(paths: &Paths, owner: &Owner, ticket: &mut Option<Ticket>) -> (Admission, Vec<String>) {
-        let mut queued = ticket.is_some();
-        let (admission, said) = admit(paths, owner, ticket, &mut queued, None);
+        look_with(paths, owner, ticket, None)
+    }
+
+    /// [`look`] on a machine with `memory`.
+    fn look_with(
+        paths: &Paths,
+        owner: &Owner,
+        ticket: &mut Option<Ticket>,
+        memory: Option<u64>,
+    ) -> (Admission, Vec<String>) {
+        let mut queued = ticket.as_ref().map(Ticket::arrived);
+        let machine = Machine {
+            cpus: crate::limit::cpu_count(owner.cpus.as_deref()),
+            memory,
+        };
+        let (admission, said) = admit(paths, owner, ticket, &mut queued, None, machine);
         (admission.unwrap(), said)
     }
 
@@ -710,6 +783,22 @@ mod tests {
         match look(paths, owner, &mut ticket).0 {
             Admission::Admitted(_) => panic!("{} was admitted", owner.id),
             Admission::Waiting(why) => (why, ticket.expect("a waiting job has a ticket")),
+        }
+    }
+
+    /// So many CPUs that the memory of any machine lowers what they allow.
+    #[test]
+    #[cfg_attr(miri, ignore = "reads the machine's memory")]
+    fn the_limits_in_force_follow_the_memory_of_the_machine() {
+        let cpus = 1_000_000;
+        let memory = crate::sys::total_memory().unwrap();
+        for (lane, job_bytes) in [
+            (Lane::Medium, MEDIUM_JOB_BYTES),
+            (Lane::Large, LARGE_JOB_BYTES),
+        ] {
+            let limit = Machine::with_cpus(cpus).limit(lane, None, Mode::Normal);
+            assert_eq!(limit, lower_to_memory(u32::MAX, Some(memory), job_bytes));
+            assert!(limit < default_limit(lane, cpus, None), "{lane}");
         }
     }
 
@@ -753,28 +842,37 @@ mod tests {
         ignore = "takes the blocking budget.lock flock, which Miri cannot emulate"
     )]
     fn the_default_limits_hold_the_next_job_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths::at(dir.path().join("state"));
-        paths.ensure().unwrap();
-        let on_32_cpus = |id: String, size| Owner {
-            cpus: Some((0..32).collect()),
-            ..owner(&id, Some(size))
-        };
-        let mut held = Vec::new();
-        for (size, lane, limit) in [
-            (Size::Medium, Lane::Medium, 7),
-            (Size::Large, Lane::Large, 3),
-        ] {
-            for i in 0..limit {
-                held.push(admitted(&paths, &on_32_cpus(format!("{size}{i}"), size)));
-            }
-            let (why, _) = waits(&paths, &on_32_cpus(format!("{size}-next"), size));
-            let full = Waiting::Full {
-                lane,
-                running: limit.into(),
-                limit,
+        for (memory, medium, large) in [(None, 7, 3), (Some(15 * GIB), 1, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = Paths::at(dir.path().join("state"));
+            paths.ensure().unwrap();
+            let on_32_cpus = |id: String, size| Owner {
+                cpus: Some((0..32).collect()),
+                ..owner(&id, Some(size))
             };
-            assert_eq!(why, full);
+            let mut held = Vec::new();
+            for (size, lane, limit) in [
+                (Size::Medium, Lane::Medium, medium),
+                (Size::Large, Lane::Large, large),
+            ] {
+                for i in 0..limit {
+                    let job = on_32_cpus(format!("{size}{i}"), size);
+                    match look_with(&paths, &job, &mut None, memory).0 {
+                        Admission::Admitted(admitted) => held.push(admitted),
+                        Admission::Waiting(why) => panic!("{} waits: {why:?}", job.id),
+                    }
+                }
+                let next = on_32_cpus(format!("{size}-next"), size);
+                let full = Waiting::Full {
+                    lane,
+                    running: limit.into(),
+                    limit,
+                };
+                match look_with(&paths, &next, &mut None, memory).0 {
+                    Admission::Admitted(_) => panic!("{} was admitted", next.id),
+                    Admission::Waiting(why) => assert_eq!(why, full),
+                }
+            }
         }
     }
 
@@ -842,6 +940,98 @@ mod tests {
             Ticket::join(&paths, &owner("m", None), WaiterKind::Measurement).unwrap();
         for size in [Size::Small, Size::Medium, Size::Large] {
             admitted(&paths, &owner("late", Some(size)));
+        }
+    }
+
+    /// When the session of `owner` was last served, by the file.
+    fn served(paths: &Paths, owner: &Owner) -> Option<u64> {
+        let served: LastServed<Size> = read_json(&paths.last_served).unwrap().unwrap_or_default();
+        served.time(&owner.job_size()?, &owner.fairness_key(), now_nanos())
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "takes the blocking budget.lock flock, which Miri cannot emulate"
+    )]
+    fn a_job_whose_ticket_cannot_be_written_keeps_its_arrival() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().join("state"));
+        write_limit(&paths, Lane::Medium, Some(1)).unwrap();
+        let running = admitted(&paths, &owner("running", Some(Size::Medium)));
+        // In the way of its record.
+        fs::create_dir(tmp_path(&paths.queue.join("first.job.json"))).unwrap();
+        let first = owner("first", Some(Size::Medium));
+        let (mut ticket, mut queued) = (None, None);
+        let machine = Machine::with_cpus(1);
+        let mut look_first = || {
+            let (admission, _) = admit(&paths, &first, &mut ticket, &mut queued, None, machine);
+            assert!(ticket.is_none());
+            admission.unwrap()
+        };
+        assert!(matches!(look_first(), Admission::Waiting(_)));
+        let (_, _second) = waits(&paths, &owner("second", Some(Size::Medium)));
+        drop(running);
+        assert!(
+            matches!(look_first(), Admission::Admitted(_)),
+            "it arrived anew behind the second"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "takes the blocking budget.lock flock, which Miri cannot emulate"
+    )]
+    fn every_admission_but_a_nested_one_is_its_sessions_last_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().join("state"));
+        write_limit(&paths, Lane::Medium, Some(1)).unwrap();
+        let nested = Owner {
+            nested_in: Some("parent".into()),
+            ..owner("nested", None)
+        };
+        let _nested = admitted(&paths, &nested);
+        assert!(!paths.last_served.exists(), "a nested job took a turn");
+        let mut held = Vec::new();
+        for size in [Size::Small, Size::Medium, Size::Large] {
+            let job = owner(&size.to_string(), Some(size));
+            held.push(admitted(&paths, &job));
+            assert!(served(&paths, &job).is_some(), "{size}");
+        }
+        let before = fs::read(&paths.last_served).unwrap();
+        waits(&paths, &owner("next", Some(Size::Medium)));
+        let after = fs::read(&paths.last_served).unwrap();
+        assert_eq!(before, after, "a job that waits was served");
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "takes the blocking budget.lock flock, which Miri cannot emulate"
+    )]
+    fn a_damaged_last_served_file_is_replaced_and_one_that_cannot_be_written_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::at(dir.path().join("state"));
+        paths.ensure().unwrap();
+        fs::write(&paths.last_served, "[{").unwrap();
+        let first = owner("first", Some(Size::Small));
+        let (admission, said) = look(&paths, &first, &mut None);
+        assert!(matches!(admission, Admission::Admitted(_)));
+        assert!(said.concat().contains("taking no session as served"));
+        assert!(served(&paths, &first).is_some(), "it was not replaced");
+
+        // In the way of the new file, before it takes the place of the old.
+        let before = fs::read(&paths.last_served).unwrap();
+        fs::create_dir(tmp_path(&paths.last_served)).unwrap();
+        for id in ["second", "third"] {
+            let (admission, said) = look(&paths, &owner(id, Some(Size::Small)), &mut None);
+            assert!(matches!(admission, Admission::Admitted(_)));
+            let said = said.concat();
+            for want in ["last-served.json", "can hold a measurement back"] {
+                assert!(said.contains(want), "{id} does not say {want:?}: {said}");
+            }
+            assert_eq!(fs::read(&paths.last_served).unwrap(), before);
         }
     }
 }

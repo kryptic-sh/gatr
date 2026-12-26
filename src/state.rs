@@ -20,6 +20,8 @@
 //!   every job's admission and every change of a limit take (see `budget.rs`).
 //! - `budget`: the job budget of gatr 0.2.0 and older, ignored; `clean`
 //!   removes it.
+//! - `last-served.json`: when each session was last served a job of each size
+//!   (`rank.rs`), written under `budget.lock` too.
 //! - `.NAME.tmp`: a record being written, renamed over `NAME` when complete.
 
 use std::borrow::Cow;
@@ -35,6 +37,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::rank::{FairnessKey, Priority};
 use crate::size::{Lane, Size};
 use crate::time;
 
@@ -68,6 +71,8 @@ pub struct Paths {
     /// The job budget gatr 0.2.0 and older kept: only `clean` looks at it.
     pub old_budget: PathBuf,
     pub budget_mutex: PathBuf,
+    /// When each session was last served (see `turns.rs`).
+    pub last_served: PathBuf,
 }
 
 /// Why the state directory could not be found.
@@ -115,6 +120,7 @@ impl Paths {
             mode: dir.join("mode"),
             old_budget: dir.join("budget"),
             budget_mutex: dir.join("budget.lock"),
+            last_served: dir.join("last-served.json"),
             dir,
         }
     }
@@ -320,7 +326,8 @@ pub fn with_perf_mutex<T>(paths: &Paths, f: impl FnOnce() -> io::Result<T>) -> i
 
 /// Run `f` holding the `budget.lock` mutex, which every job's admission takes
 /// from its look at the lanes to its entry being in place, and every change
-/// of a lane's limit takes (see `budget.rs`).
+/// of a lane's limit or of a waiter's ticket takes, as does a measurement's
+/// look at the queue (see `budget.rs`).
 pub fn with_budget_mutex<T>(paths: &Paths, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     with_mutex(&paths.budget_mutex, f)
 }
@@ -376,6 +383,14 @@ fn with_mutex<T>(path: &Path, f: impl FnOnce() -> io::Result<T>) -> io::Result<T
     result
 }
 
+/// Who changed a waiter's priority (`gatr priority`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangedBy {
+    pub agent: String,
+    pub session: String,
+    pub repo: String,
+}
+
 /// Who holds a lock and what for: the part of a record that describes a job
 /// or a measurement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -411,6 +426,15 @@ pub struct Owner {
     /// [`job_size`](Self::job_size).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<Size>,
+    /// How soon it is needed (`--priority`, or `gatr priority` since): normal
+    /// for a nested job, which has none of its own. `None` for one recorded by
+    /// gatr 0.2.0 or older, which goes by arrival (see `turns.rs`), and stays
+    /// so when the record is written again: see [`priority`](Self::priority()).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
+    /// Who set that priority, when it was another session than its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority_set_by: Option<ChangedBy>,
     /// The running job a nested one was started from inside, and is no longer
     /// part of (a process that closed the inherited `GATR_JOB_FD`, as
     /// Python's `close_fds` does). Its parent already holds a place in a
@@ -439,9 +463,19 @@ impl Owner {
         self.nested_in.is_some() || self.slots == Some(0)
     }
 
+    /// Its priority: normal for one that records none.
+    pub fn priority(&self) -> Priority {
+        self.priority.unwrap_or_default()
+    }
+
     /// The lane the job this describes runs in, if it is in one.
     pub fn lane(&self) -> Option<Lane> {
         self.job_size().and_then(Size::lane)
+    }
+
+    /// Who it is counted for among the waiters (see `rank.rs`).
+    pub fn fairness_key(&self) -> FairnessKey {
+        FairnessKey::new(&self.session, &self.repo)
     }
 
     /// `AGENT (ID, session SESSION) in REPO on HOST: WHAT`, [`sanitize`]d for
@@ -601,6 +635,8 @@ mod tests {
                 cpus: None,
                 job_cpus: None,
                 size: None,
+                priority: Some(Priority::default()),
+                priority_set_by: None,
                 nested_in: None,
                 slots: None,
             },

@@ -1,12 +1,8 @@
 //! How many medium and large jobs the machine's memory has room for: a bound
 //! on the default limits that the CPUs give.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the default limits do not use it yet")
-)]
-
-use crate::sys;
+use crate::log::log;
+use crate::{state, sys};
 
 /// The memory a medium job is taken to need.
 pub const MEDIUM_JOB_BYTES: u64 = 4 << 30;
@@ -16,10 +12,23 @@ pub const LARGE_JOB_BYTES: u64 = 8 << 30;
 /// for the desktop, the page cache and the jobs of the other sizes.
 const MEMORY_DIVISOR: u64 = 2;
 
+/// Test knob: the bytes of memory to take the machine to have, so that a test
+/// of the default limits does not depend on where it runs.
+const TEST_MEMORY_VAR: &str = "GATR_TEST_MEMORY_BYTES";
+
 /// The machine's memory, or `None` when it cannot be read. The error is
 /// dropped on purpose: the limits then follow the CPUs alone, as they would
 /// without this bound.
 pub fn total_bytes() -> Option<u64> {
+    if let Some(raw) = state::env_nonempty(TEST_MEMORY_VAR) {
+        if let Some(bytes) = raw.to_str().and_then(|s| s.parse().ok()) {
+            return Some(bytes);
+        }
+        log!(
+            "ignoring {TEST_MEMORY_VAR}={}: not a number of bytes",
+            raw.to_string_lossy()
+        );
+    }
     sys::total_memory().ok()
 }
 

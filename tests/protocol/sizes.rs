@@ -50,12 +50,13 @@ fn finish(e: &Env, idx: usize, name: &str) {
 }
 
 /// Rewrite the record at `path` as gatr 0.2.0 wrote it: with `slots` job slots
-/// (0 for a nested job), and none of the fields job sizes brought.
+/// (0 for a nested job), and none of the fields that came later.
 pub fn as_0_2_0_wrote_it(path: &Path, slots: u32) {
     let mut record: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     let fields = record.as_object_mut().unwrap();
-    let removed = ["size", "nested_in", "job_cpus"].map(|key| fields.remove(key));
-    assert_ne!(removed, [None, None, None], "already as 0.2.0 wrote it");
+    // The first is in every record since.
+    let removed = ["priority", "size", "nested_in", "job_cpus"].map(|key| fields.remove(key));
+    assert!(removed[0].is_some(), "already as 0.2.0 wrote it");
     fields.insert("slots".to_owned(), slots.into());
     let tmp = path.with_extension("rewritten");
     fs::write(&tmp, serde_json::to_vec(&record).unwrap()).unwrap();
@@ -93,7 +94,7 @@ fn neither_lane_waits_for_the_other() {
 }
 
 #[test]
-fn a_lane_is_served_in_arrival_order() {
+fn jobs_of_one_session_and_priority_go_in_arrival_order() {
     let e = Env::new();
     assert_eq!(e.limit("large", &["1"]), "1");
     let a = e.bg_job("a", "large");
@@ -236,6 +237,44 @@ fn low_compute_mode_runs_one_medium_and_one_large_job() {
     }
 }
 
+/// Little memory lowers the default limits for whoever asks: `status`,
+/// `gatr limit` and a job that wants to start. One that is set stays.
+#[test]
+fn little_memory_lowers_the_default_limits_everywhere() {
+    let e = Env::new();
+    let little = |name: &str, args: &[&str]| {
+        let mut cmd = e.gatr();
+        cmd.args(args).env(MEMORY, "1");
+        assert_eq!(e.run(name, cmd), 0, "{}", e.log(name));
+        e.log(name)
+    };
+    for size in ["medium", "large"] {
+        assert_eq!(e.limit(size, &["2"]), "2");
+        assert!(little("status", &["status"]).contains(&format!("{size}: 0 of 2 running\n")));
+        let names = ["1", "2", "3"].map(|n| format!("{size}{n}"));
+        let running = [&names[0], &names[1]].map(|name| (e.bg_job(name, size), name));
+        e.wait_until("both jobs run", || {
+            running.iter().all(|(_, name)| e.started(name))
+        });
+        let said = little("off", &["limit", size, "off"]);
+        assert!(said.contains("until fewer than 1 run"), "{said}");
+        let status = little("status", &["status"]);
+        let line = format!("{size}: 2 of 1 running (default) [OVER: ");
+        assert!(status.contains(&line), "{status}");
+        let mut cmd = e.gatr_helper(&["job", "--size", size, "--"], "gate", &names[2]);
+        cmd.env(MEMORY, "1");
+        let next = e.spawn(&names[2], cmd);
+        e.wait_until("the next one waits for the lowered limit", || {
+            e.logged(&names[2], &format!("waiting: 2 of 1 {size} job(s) running"))
+        });
+        for (idx, name) in running {
+            finish(&e, idx, name);
+        }
+        e.wait_until("it starts once none runs", || e.started(&names[2]));
+        finish(&e, next, &names[2]);
+    }
+}
+
 /// `gatr limit` compares what runs with the limit in force, not only with one
 /// it was given: low compute mode's here, shown, set or taken away.
 #[test]
@@ -264,10 +303,10 @@ fn limit_says_when_more_jobs_run_than_low_compute_mode_allows() {
     }
 }
 
-/// A measurement waits for the job queued before it to start, while jobs that
-/// arrive later start wherever their lanes have room; and however many of them
-/// keep coming, it takes the lock once that job has started, and then drains
-/// them all.
+/// A measurement waits for the job that goes before it to start, while jobs
+/// that arrive later start wherever their lanes have room; and however many of
+/// them keep coming, it takes the lock once that job has started, and then
+/// drains them all.
 #[test]
 fn later_jobs_start_beside_a_waiting_measurement_and_never_hold_it_back() {
     let e = Env::new();
@@ -389,6 +428,7 @@ fn an_entry_and_a_ticket_of_0_2_0_read_as_medium() {
     as_0_2_0_wrote_it(&e.job_json("old"), 1);
     let json = e.status_json();
     assert_eq!(json["jobs"][0]["size"], "medium", "{json:#}");
+    assert_eq!(json["jobs"][0]["priority"], "normal", "{json:#}");
     assert_eq!(json["lanes"]["medium"]["running"], 1, "{json:#}");
     assert_eq!(json["lanes"]["large"]["running"], 0, "{json:#}");
     let l1 = e.bg_job("l1", "large");
@@ -403,15 +443,13 @@ fn an_entry_and_a_ticket_of_0_2_0_read_as_medium() {
     as_0_2_0_wrote_it(&e.state.join("queue").join(format!("{id}.job.json")), 1);
     let json = e.status_json();
     assert_eq!(json["queue"][0]["size"], "medium", "{json:#}");
+    assert_eq!(json["queue"][0]["priority"], "normal", "{json:#}");
     let next = e.bg_job("next", "medium");
-    e.wait_until("a medium job queues behind the old ticket", || {
-        e.logged("next", "waiting: queued behind job ") && e.logged("next", ": waiter\n")
+    e.wait_until("a medium job waits for the old entry", || {
+        e.logged("next", "waiting: 1 of 1 medium job(s) running")
     });
     finish(&e, l1, "l1");
     e.wait_until("the waiter runs", || e.started("waiter"));
-    e.wait_until("the medium job then waits for the old entry", || {
-        e.logged("next", "waiting: 1 of 1 medium job(s) running")
-    });
     finish(&e, waiter, "waiter");
     assert!(!e.started("next"), "a job started beside the old one");
     finish(&e, old, "old");
@@ -499,7 +537,7 @@ fn a_nested_job_that_left_its_parent_has_no_size() {
     let e = Env::new();
     assert_eq!(e.limit("large", &["1"]), "1");
     let script = format!(
-        r#"eval "exec ${{GATR_JOB_FD}}>&-"; exec "$GATR_TEST_BIN" job --size large --what inner -- "$0" {}"#,
+        r#"eval "exec ${{GATR_JOB_FD}}>&-"; exec "$GATR_TEST_BIN" job --size large --priority high --what inner -- "$0" {}"#,
         HELPER_ARGS.join(" ")
     );
     let mut cmd = e.gatr();
@@ -510,11 +548,14 @@ fn a_nested_job_that_left_its_parent_has_no_size() {
         .env(NAME, "j");
     let j = e.spawn("j", cmd);
     e.wait_until("the nested job runs", || e.started("j"));
-    assert!(e.logged("j", "(ignoring --size large)"), "{}", e.log("j"));
+    let ignored = "(ignoring --size large --priority high)";
+    assert!(e.logged("j", ignored), "{}", e.log("j"));
     let json = e.status_json();
     let jobs = json["jobs"].as_array().unwrap();
     let find = |what: &str| jobs.iter().find(|j| j["record"]["what"] == what).unwrap();
     assert_eq!(find("inner")["size"], Value::Null, "{json:#}");
+    assert_eq!(find("inner")["priority"], Value::Null, "{json:#}");
+    assert_eq!(find("inner")["record"]["priority"], "normal", "{json:#}");
     assert_eq!(find("inner")["record"]["nested_in"], find("outer")["id"]);
     assert_eq!(json["lanes"]["large"]["running"], 1, "{json:#}");
     finish(&e, j, "j");

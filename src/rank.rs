@@ -54,9 +54,9 @@
 
 use std::cmp::Reverse;
 use std::fmt;
-use std::str::FromStr;
 use std::time::Duration;
 
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 /// How long a waiter waits for each level its effective priority rises, and how
@@ -71,7 +71,18 @@ pub const SERVED_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How soon a job or a measurement is needed. Ordered from low to high.
 #[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    ValueEnum,
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum Priority {
@@ -106,17 +117,6 @@ impl Priority {
 impl fmt::Display for Priority {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
-    }
-}
-
-impl FromStr for Priority {
-    type Err = String;
-
-    fn from_str(name: &str) -> Result<Self, Self::Err> {
-        [Self::Low, Self::Normal, Self::High]
-            .into_iter()
-            .find(|priority| priority.name() == name)
-            .ok_or_else(|| "expected high, normal or low".to_owned())
     }
 }
 

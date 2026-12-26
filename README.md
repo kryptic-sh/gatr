@@ -117,11 +117,12 @@ front:
 ## Usage
 
 ```
-gatr job  [--size small|medium|large] [--what TEXT] [--] COMMAND...
-gatr perf [--what TEXT] [--expires MIN] [--drain MIN] [--] COMMAND...
-gatr perf-acquire [--what TEXT] [--expires MIN] [--drain MIN]   (prints the id)
+gatr job  [--size small|medium|large] [--priority LEVEL] [--what TEXT] [--] COMMAND...
+gatr perf [--priority LEVEL] [--what TEXT] [--expires MIN] [--drain MIN] [--] COMMAND...
+gatr perf-acquire [--priority LEVEL] [--what TEXT] [--expires MIN] [--drain MIN]   (prints the id)
 gatr perf-extend ID [--expires MIN]
 gatr perf-release ID
+gatr priority ID LEVEL
 gatr status [--json]
 gatr clean
 gatr mode [normal | low-compute | gaming]
@@ -132,20 +133,21 @@ gatr limit large [N | off]
 Options stop at `--` or at the first word that is not an option, so
 `gatr job cargo test --release` passes `--release` to `cargo`. `--expires` and
 `--drain` take whole minutes. `gaming` is another name for `low-compute`.
+`LEVEL` is `high`, `normal` or `low`.
 
 - **`job`** runs heavy work. `--size` says what it costs the machine; without it
   the job is medium, and says so. Medium and large jobs each wait their turn
   under a limit of their own, and any number of small ones run (see
   [Job sizes](#job-sizes)). A job of any size waits while a measurement holds
-  the lock, and then runs.
+  the lock, and then runs. `--priority` says how soon it is needed, `normal`
+  without it (see [Whose turn it is](#whose-turn-it-is)).
 - **`perf`** runs a measurement: it takes the lock (new jobs wait), waits for
   the running jobs to finish, runs the command alone, and releases the lock.
-  `--drain` minutes (30 by default) bound its whole wait for jobs: the jobs
-  queued before it that it lets go first, then the running ones. The clock
-  starts the first time it waits for jobs, and stops while it waits on another
-  measurement instead, to start afresh at its next wait for jobs. When it runs
-  out the measurement gives up, naming the jobs still queued or running, and
-  exits 4 having measured nothing. The lock holds for `--expires` minutes (60 by
+  `--drain` minutes (30 by default) bound the wait for the running jobs, counted
+  from when no queued job goes before the measurement any more. When they run
+  out it gives up, naming the jobs still running, and exits 4 having measured
+  nothing. Its wait in the queue before that has no limit, and holds up no job;
+  later measurements wait for it. The lock holds for `--expires` minutes (60 by
   default), counted from the end of that wait.
 - **`perf-acquire`** takes the lock the same way for a measurement that spans
   several commands, and prints its id once it holds it. A detached process keeps
@@ -158,10 +160,16 @@ Options stop at `--` or at the first word that is not an option, so
 - **`perf-release ID`** releases it, and returns once the lock is free. If the
   holder has not let go within 30 seconds (it is stopped or hung), it says so
   and exits 2; the holder lets go when it next looks.
+- **`priority ID LEVEL`** changes the priority of a job or measurement that
+  still waits, for work that has become urgent; `status` shows the ids. When it
+  belongs to another session, its record says who changed it. An id that nobody
+  waits under, one that has started already, a job that is part of another and a
+  waiter of gatr 0.2.0, which goes by arrival, are refused with 2.
 - **`status`** shows the mode, who holds the measurement lock, the running jobs,
   how many medium and large jobs run of how many may, and the queue: each
-  waiting job and measurement in turn, with its size, what it waits on and since
-  when. `--json` prints the same as one JSON object.
+  waiting job and measurement in the order they stand in now (each start can
+  change it), with its size, priority, what it waits on and since when. `--json`
+  prints the same as one JSON object.
 - **`clean`** removes what processes that ended left behind. Nothing else ever
   needs it: the kernel frees a dead process's locks at once, and the next
   measurement removes what it finds ended.
@@ -196,23 +204,20 @@ still waits until the first one has exited.
 
 Waiters take turns rather than racing for the lock when it is released. Each
 takes a ticket in the state directory's `queue/`: a job when it first has to
-wait, a measurement before it first tries for the lock. Measurements take the
-lock in the order they arrived, each only once every job queued before it has
-started, and then drain the running ones as usual. So measurements run back to
-back never starve a job, and need no pause between runs. Of the measurements, a
-job waits only for one that holds the lock, never for one still queued, and one
-that arrives after a measurement does not hold it back, so jobs that keep
-arriving never starve a measurement. A ticket holds others back only while its
-waiter is alive and still looking: each waiter restamps its ticket on every
-look. One that stops (a stopped process) is stalled once the waiter behind it, a
-job or a measurement, has itself watched it go several of its polls without
-looking (`STALL_LOOKS` in `src/queue.rs`, never less than `STALL_MIN`), so a
-clock step stalls no one, nor, with the clocks Rust's standard library uses
-today, does a suspend of the machine on Linux or macOS; on Windows only a
-suspend longer than the watching waiter's own allowance is told apart. A stalled
-ticket holds nobody back, and `status` marks it, until its waiter looks again.
-One a killed waiter left holds nobody back either, and the next look (or
-`clean`) removes it.
+wait, a measurement before it first tries for the lock.
+[Whose turn it is](#whose-turn-it-is) follows from their priorities and how long
+they have waited, so neither jobs nor measurements that keep arriving starve the
+other, and measurements need no pause between runs. A ticket holds others back
+only while its waiter is alive and still looking: each waiter restamps its
+ticket on every look. One that stops (a stopped process) is stalled once the
+waiter behind it, a job or a measurement, has itself watched it go several of
+its polls without looking (`STALL_LOOKS` in `src/queue.rs`, never less than
+`STALL_MIN`), so a clock step stalls no one, nor, with the clocks Rust's
+standard library uses today, does a suspend of the machine on Linux or macOS; on
+Windows only a suspend longer than the watching waiter's own allowance is told
+apart. A stalled ticket holds nobody back, and `status` marks it, until its
+waiter looks again. One a killed waiter left holds nobody back either, and the
+next look (or `clean`) removes it.
 
 A job stays registered for as long as its command runs, even when `gatr` itself
 is killed. On Unix the command inherits the entry's lock, as a descriptor whose
@@ -255,6 +260,33 @@ terminal or reorder the line; `status --json` keeps them, escaped.
 `gatr --man-dir DIR` writes `gatr.1` and a man page for each subcommand into an
 existing directory.
 
+### Whose turn it is
+
+- **Priority first,** `high` before `normal` before `low`. Waiting raises it by
+  one level an hour, up to `high`, counted for a job from when its session was
+  last served if that is later. So work waits for good only behind more urgent
+  work of its own session. Nothing that runs is stopped or slowed for one that
+  waits.
+- **Then the sessions take turns.** Of the jobs of one size and priority, one of
+  a session that was not served within the last hour goes first; among those
+  that were, the session with the fewest running, then the one served longest
+  ago. So the first job of a session does not wait behind ten of another. A
+  session is what `GATR_SESSION` or the harness names; without one, the jobs of
+  a repository count together.
+- **Then arrival.** Within a session, the priority a job was given decides
+  before that.
+- **A measurement lets the queued jobs that go before it start first,** those of
+  a higher priority and those of its own that have waited longer, counted the
+  same way, and those started from inside a running job, which may be waiting
+  for them. It takes the lock while the rest still wait. No job waits for a
+  measurement that is itself still queued. Measurements go among themselves by
+  priority, then arrival.
+
+`last-served.json` in the state directory notes when each session was last
+served. Without it, or if it is damaged, nobody counts as served, and the next
+job writes it anew. A job that cannot write it runs, and says so: while that
+lasts, sessions that keep queueing urgent jobs can hold a measurement back.
+
 ### Network filesystems
 
 Keep the state directory on a local disk. Everything gatr does rests on the
@@ -281,8 +313,8 @@ the machine back to the agents.
 While it is on:
 
 - **At most 1 medium and 1 large job run at once**, whatever `gatr limit` has
-  set, beside any number of small jobs. The other medium and large ones wait in
-  the queue in arrival order, as under any limit (see [Job sizes](#job-sizes)).
+  set, beside any number of small jobs. The other medium and large ones wait
+  their turn in the queue, as under any limit (see [Job sizes](#job-sizes)).
   Turning low compute mode on stops no running job.
 
 - **Every job that starts,** of any size, runs at the lowest priority, with the
@@ -374,9 +406,10 @@ Go by the cost, not by the tool's name: the test suite of a small repository can
 be medium, and a lint that compiles a whole workspace from nothing is as heavy
 as its test build.
 
-**Medium and large jobs each have a limit and a first-come queue of their own.**
-Neither waits for the other's, so a queue of test suites holds up no linter. By
-default the limits follow from the CPUs:
+**Medium and large jobs each have a limit and a queue of their own,** served in
+turn (see [Whose turn it is](#whose-turn-it-is)). Neither waits for the other's,
+so a queue of test suites holds up no linter. By default the limits follow from
+the CPUs and the memory:
 
 - Of the CPUs `gatr` itself may use, medium and large jobs share those left
   after the desktop's (`CPUs / 16`, at least 1) and 2 for the small jobs. Where
@@ -384,6 +417,8 @@ default the limits follow from the CPUs:
 - Half of the shared CPUs over 2 is the medium limit, and half of it over 4 the
   large one, each rounded down and at least 1. On 32 CPUs that is 28 shared, and
   at most 7 medium and 3 large jobs at once.
+- Less memory lowers them: to half of the machine's over 4 GiB for medium jobs
+  and over 8 GiB for large ones, at least 1.
 
 `gatr limit medium N` and `gatr limit large N` set a limit (the files
 `medium-limit` and `large-limit` in the state directory), and `off` returns to
@@ -446,25 +481,23 @@ the limit it held. Low compute mode allows 1 of each, whatever is set.
 - **Setting or lowering a limit stops nothing:** it applies to the jobs that
   start from then on. While more run than it allows, `gatr limit` and `status`
   say so, and no job of that size starts until fewer do.
-- **Measurements:** `gatr perf` and `perf-acquire` let every job queued before
-  them go first, whatever its size, even one still waiting for its limit, and
-  wait (without the lock) until those have started. A job that arrives meanwhile
-  starts if its own limit has room, and is not waited for before the lock is
-  taken. Then jobs of every size wait, and the running ones drain as usual.
-  `--drain` bounds the whole of that, waiting for the jobs queued before it
-  included: behind a job that cannot start in time (a long build holds its
-  place), it gives up and exits 4, naming the queued jobs.
+- **Measurements:** `gatr perf` and `perf-acquire` let the queued jobs that go
+  before them start first, whatever their size, even those still waiting for
+  their limit, and wait (without the lock) until they have. Any other job starts
+  meanwhile if its own limit has room. Then jobs of every size wait, and the
+  running ones drain, for `--drain` minutes at most.
 
 `status` shows a line for each limit, `medium: R of N running`, noting
 `(default)` when none is set, and `(low compute mode)` or
-`(low compute mode; set: N)` while that mode decides; and each job's size. A job
-waiting for its limit is `waiting for a place in the medium lane` (or the large
-one), or `waiting on` the job of its size queued before it, or on the
-measurement holding the lock while one does. A measurement waits on the
-measurement queued before it, else the one holding the lock, else the job queued
-just before it. `status --json` has a `lanes` object with `medium` and `large`,
-each with its `limit`, the limit `set` (or null), `running`, `over` and
-`damaged`, and gives each job and waiter its `size`.
+`(low compute mode; set: N)` while that mode decides; and each job's size and
+priority. A job waiting for its limit is
+`waiting for a place in the medium lane` (or the large one), or `waiting on` the
+job of its size that goes before it, or on the measurement holding the lock
+while one does. A measurement waits on the measurement that goes before it, else
+the one holding the lock, else the last job that goes before it. `status --json`
+has a `lanes` object with `medium` and `large`, each with its `limit`, the limit
+`set` (or null), `running`, `over` and `damaged`, and gives each job and waiter
+its `size` and `priority`.
 
 ## Environment variables
 
@@ -472,7 +505,7 @@ each with its `limit`, the limit `set` (or null), `running`, `over` and
 | :------------- | :--------------------------------------------------------------------------------------------------------------------------- |
 | `GATR_DIR`     | State directory path. Defaults to `~/.cache/gatr` (`$XDG_CACHE_HOME/gatr` when set, on Unix). Must be on a local filesystem. |
 | `GATR_AGENT`   | Overrides the agent name recorded in job/measurement entries and shown by `status`.                                          |
-| `GATR_SESSION` | Overrides the session identifier recorded in job/measurement entries and shown by `status`.                                  |
+| `GATR_SESSION` | Overrides the session identifier recorded in job/measurement entries and shown by `status`; waiting jobs take turns by it.   |
 | `GATR_POLL`    | Seconds between polls while waiting for a lock or for a job's turn (default: `1`).                                           |
 | `GATR_PERF_ID` | Set to the ID returned by `perf-acquire` so nested `gatr job` calls run directly under the measurement.                      |
 | `GATR_JOB_ID`  | Set automatically inside a running `gatr job` to identify the enclosing job (refuses nested `perf` / `perf-acquire`).        |

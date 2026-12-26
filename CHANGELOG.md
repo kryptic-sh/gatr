@@ -17,28 +17,49 @@ and this project adheres to
   set with gatr 0.2.0 is ignored: set the new limits instead. `gatr clean`
   removes the old `budget` file.
 - The default limit on jobs has changed. It was `CPUs / 2` jobs of any kind; now
-  medium and large jobs have one each, 7 and 3 on 32 CPUs (the README says how
-  they are counted), so fewer run at once except on a machine with few CPUs. A
-  job without `--size` is medium.
+  medium and large jobs have one each, 7 and 3 on 32 CPUs with enough memory
+  (the README says how they are counted), so fewer run at once except on a
+  machine with few CPUs. A job without `--size` is medium.
 - `gatr status` shows a `medium:` and a `large:` line in place of `budget:`, and
   `--json` a `lanes` object in place of `budget`. Each entry of `jobs` and
   `queue` has a `size`, null for a measurement or a nested job. A job's record
   has `size` in place of `slots`, and one started inside another job that it has
   left has `nested_in`, that job's id.
+- Waiting jobs and measurements go by priority, then in turns or by arrival,
+  where they went by arrival alone. A measurement lets only the queued jobs that
+  go before it start first, and takes the lock while the others still wait.
+- `--drain` bounds only a measurement's wait for the running jobs, counted from
+  when no queued job goes before it any more. It used to count its wait behind
+  queued jobs too, so behind a backlog longer than the drain it gave up every
+  time.
 - Upgrade every `gatr` on a machine together: 0.2.0 still keeps the lock beside
   this version, but knows nothing of sizes and their limits. It also still moves
   this version's running jobs to other CPUs whenever one of its own starts or
   ends, with the risk of a crash described under Fixed. Let the jobs 0.2.0
   started finish before upgrading: on Linux, `gatr mode` of this version does
-  not move one that shares the CPUs with others, and only lowers its priority.
+  not move one that shares the CPUs with others, and only lowers its priority. A
+  job or measurement of 0.2.0 that still waits goes by arrival: `gatr priority`
+  refuses it, and one of this version of the same kind does not wait behind it.
 
 ### Added
 
 - `gatr job --size small|medium|large` says what a job costs. Medium and large
-  jobs each have a limit and a first-come queue of their own, so queued test
-  suites hold up no linter; any number of small jobs run, each with its build
-  tools held to a parallelism of 1. Without `--size` a job is medium and names
-  the choices on stderr.
+  jobs each have a limit and a queue of their own, so queued test suites hold up
+  no linter; any number of small jobs run, each with its build tools held to a
+  parallelism of 1. Without `--size` a job is medium and names the choices on
+  stderr.
+- `--priority high|normal|low` on `job`, `perf` and `perf-acquire`, normal
+  without it, says how soon the work is needed. `gatr priority ID LEVEL` changes
+  that of one that still waits, and records who did when it was another session.
+  Waiting raises a priority by one level an hour, up to high.
+- Waiting jobs of the same size and priority take turns by session (by
+  repository where there is no session id), so a session's first job no longer
+  waits behind the whole backlog of another. When each session was last served
+  is kept in `last-served.json` in the state directory.
+- `gatr status` shows the priority of every job and measurement and lists the
+  queue in the order it stands in now, not by arrival. `--json` has a `priority`
+  for each entry of `jobs` and `queue`, null for a nested job, and records have
+  `priority`, and `priority_set_by` where another session set it.
 
 ### Changed
 
@@ -57,6 +78,8 @@ and this project adheres to
 - On Linux, `gatr mode` moves only threads that are on exactly the CPUs `gatr`
   gave the job. Before, it also moved a thread that had chosen a run of two or
   more CPUs itself.
+- The default limits also follow the machine's memory: at most half of it over 4
+  GiB medium and over 8 GiB large jobs. A limit you set is taken as it is.
 - Low compute mode runs at most 1 medium and 1 large job at a time, in place of
   2 job slots, and does not limit how many small ones run.
 

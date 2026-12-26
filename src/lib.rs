@@ -14,10 +14,6 @@ mod log;
 mod memory_limit;
 mod mode;
 mod queue;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the queue does not order by priority yet")
-)]
 mod rank;
 #[cfg(any(windows, test))]
 mod resolve;
@@ -28,5 +24,6 @@ mod state;
 #[allow(unsafe_code)]
 mod sys;
 mod time;
+mod turns;
 
 pub use cmd::{Status, run};

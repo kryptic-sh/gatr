@@ -21,11 +21,17 @@
 //! alone, a suspend of the machine or a clock step would make every ticket
 //! look stalled at once on resume, before any waiter had a chance to look.
 //!
+//! A record is written again in two cases, both under the `budget.lock` mutex
+//! ([`rewrite_record`]): `gatr priority` changes its priority, and a waiter
+//! that finds its own arrival ahead of the clock, which was set back, sets it
+//! to now ([`Ticket::look`]). So a waiter goes by its record, not by what it
+//! first wrote.
+//!
 //! Looks probe a ticket's lock shared, for an instant: only its owner ever
 //! holds it exclusive, so any number of processes may look at once, and only
 //! the owner makes a look find it held.
 //!
-//! The rules the queue serves are in `gate.rs`.
+//! The rules the queue serves are in `gate.rs`, and the order in `rank.rs`.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -37,7 +43,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::gate;
 use crate::log::log;
-use crate::state::{self, Owner, Paths, read_json, remove_if_exists, write_json};
+use crate::rank::Waiter;
+use crate::state::{
+    self, Owner, Paths, read_json, remove_if_exists, with_budget_mutex, write_json,
+};
 
 /// Looks a waiter may miss before its ticket counts as stalled.
 pub const STALL_LOOKS: u32 = 10;
@@ -176,30 +185,11 @@ fn split_name(stem: &str) -> Option<(String, WaiterKind)> {
     Some((id.to_owned(), WaiterKind::from_name(kind)?))
 }
 
-/// A waiter's place in the queue: when it arrived, then its id, so that two
-/// arriving at the same instant are ordered the same way by every reader.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Key {
-    /// Nanoseconds since the Unix epoch.
-    arrived: u64,
-    id: String,
-}
-
-impl Key {
-    /// The key of `id` arriving now.
-    pub fn now(id: &str) -> Key {
-        Key {
-            arrived: now_nanos(),
-            id: id.to_owned(),
-        }
-    }
-}
-
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 
 /// Nanoseconds since the Unix epoch (0 if the clock reads before it, the
 /// largest `u64` past 2554).
-fn now_nanos() -> u64 {
+pub fn now_nanos() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
@@ -212,8 +202,7 @@ pub struct TicketRecord {
     pub owner: Owner,
     /// Unix seconds when it started waiting.
     pub since: u64,
-    /// Nanoseconds since the Unix epoch when it started waiting: with the id,
-    /// its place in the queue ([`Key`]).
+    /// Nanoseconds since the Unix epoch when it started waiting.
     pub arrived: u64,
     /// Milliseconds its deadline is stamped ahead of each look
     /// ([`stall_allowance`]).
@@ -221,12 +210,27 @@ pub struct TicketRecord {
 }
 
 impl TicketRecord {
-    pub fn key(&self) -> Key {
-        Key {
-            arrived: self.arrived,
-            id: self.owner.id.clone(),
-        }
+    /// Set when it started waiting to `nanos`.
+    fn arrive(&mut self, nanos: u64) {
+        self.arrived = nanos;
+        self.since = nanos / NANOS_PER_SEC;
     }
+}
+
+/// Rewrite the record of ticket `id` of `kind` with `change`. An error of the
+/// kind `NotFound` when it has none (any more). The caller holds the
+/// `budget.lock` mutex, so that no two rewrites interleave and every admission
+/// reads the old record or the new one.
+pub fn rewrite_record(
+    paths: &Paths,
+    id: &str,
+    kind: WaiterKind,
+    change: impl FnOnce(&mut TicketRecord),
+) -> io::Result<()> {
+    let path = json_path(paths, id, kind);
+    let mut record = read_json::<TicketRecord>(&path)?.ok_or(io::ErrorKind::NotFound)?;
+    change(&mut record);
+    write_json(&path, &record)
 }
 
 /// Stamp `lock` with when its ticket stops counting unless stamped again.
@@ -246,17 +250,25 @@ pub struct Ticket {
     lock: File,
     paths: Paths,
     kind: WaiterKind,
-    key: Key,
+    id: String,
+    /// When it arrived, as its record last said.
+    arrived: u64,
     /// A stamp failed and was said: later failures are not.
     stamp_failed: bool,
+    /// Setting a future arrival to now failed and was said, as above.
+    arrival_failed: bool,
 }
 
 impl Ticket {
-    /// Queue `owner` as a waiter of `kind`, arriving now. On a failure a
-    /// ticket made so far comes back with the error, for the caller to drop
-    /// (which removes it, and may log).
-    fn place(paths: &Paths, owner: &Owner, kind: WaiterKind) -> Result<Ticket, Unplaced> {
-        let key = Key::now(&owner.id);
+    /// Queue `owner` as a waiter of `kind` that arrived at `arrived`
+    /// (nanoseconds). On a failure a ticket made so far comes back with the
+    /// error, for the caller to drop (which removes it, and may log).
+    fn place(
+        paths: &Paths,
+        owner: &Owner,
+        kind: WaiterKind,
+        arrived: u64,
+    ) -> Result<Ticket, Unplaced> {
         let lock = state::create_locked_with(&lock_path(paths, &owner.id, kind), stamp_file)
             .map_err(|err| Unplaced { err, ticket: None })?;
         // From here the ticket is visible: dropped on failure, it removes
@@ -265,13 +277,15 @@ impl Ticket {
             lock,
             paths: paths.clone(),
             kind,
-            key,
+            id: owner.id.clone(),
+            arrived,
             stamp_failed: false,
+            arrival_failed: false,
         };
         let record = TicketRecord {
             owner: owner.clone(),
-            since: ticket.key.arrived / NANOS_PER_SEC,
-            arrived: ticket.key.arrived,
+            since: arrived / NANOS_PER_SEC,
+            arrived,
             stall_ms: u64::try_from(stall_allowance().as_millis()).unwrap_or(u64::MAX),
         };
         match write_json(&json_path(paths, &owner.id, kind), &record) {
@@ -283,12 +297,12 @@ impl Ticket {
         }
     }
 
-    /// Queue `owner` as a waiter of `kind`, arriving now ([`place`](Self::place)),
-    /// or `None` with the failure logged: the waiter
-    /// then waits without a place in the queue, as it would have before
-    /// there was one.
+    /// Queue `owner` as a waiter of `kind`, arriving now
+    /// ([`place`](Self::place)), or `None` with the failure logged: the waiter
+    /// then waits without a place in the queue, as it would have before there
+    /// was one.
     pub fn join(paths: &Paths, owner: &Owner, kind: WaiterKind) -> Option<Ticket> {
-        let joined = Ticket::join_quietly(paths, owner, kind);
+        let joined = Ticket::join_quietly(paths, owner, kind, now_nanos());
         drop(joined.leftover);
         if let Some(said) = joined.said {
             log!("{said}");
@@ -296,12 +310,13 @@ impl Ticket {
         joined.ticket
     }
 
-    /// [`join`](Self::join), returning what it would log rather than writing
-    /// it: for a caller holding the `budget.lock` mutex, which writes nothing
-    /// until it has let go. A ticket made before a failure comes back as
+    /// [`join`](Self::join) for a waiter that arrived at `arrived`
+    /// (nanoseconds), returning what it would log rather than writing it: for
+    /// a caller holding the `budget.lock` mutex, which writes nothing until it
+    /// has let go. A ticket made before a failure comes back as
     /// [`Joined::leftover`], for the caller to drop once it has let go.
-    pub fn join_quietly(paths: &Paths, owner: &Owner, kind: WaiterKind) -> Joined {
-        match Ticket::place(paths, owner, kind) {
+    pub fn join_quietly(paths: &Paths, owner: &Owner, kind: WaiterKind, arrived: u64) -> Joined {
+        match Ticket::place(paths, owner, kind, arrived) {
             Ok(ticket) => Joined {
                 ticket: Some(ticket),
                 said: None,
@@ -318,20 +333,52 @@ impl Ticket {
         }
     }
 
-    pub fn key(&self) -> &Key {
-        &self.key
+    /// When it arrived, in nanoseconds since the Unix epoch.
+    pub fn arrived(&self) -> u64 {
+        self.arrived
     }
 
-    /// Say that this waiter is still looking: called on every look. The
-    /// first failure is logged; the ticket then counts as stalled until a
-    /// stamp succeeds.
-    pub fn stamp(&mut self) {
+    /// What this waiter does before every look, holding no lock: say that it
+    /// is still looking, and set its arrival to now if that is ahead of the
+    /// clock, which went back. Left as it is, it would stand behind everyone
+    /// who arrives until the clock gets there.
+    pub fn look(&mut self) {
+        self.stamp();
+        let path = json_path(&self.paths, &self.id, self.kind);
+        // One that cannot be read leaves what it said last.
+        if let Ok(Some(record)) = read_json::<TicketRecord>(&path) {
+            self.arrived = record.arrived;
+        }
+        let now = now_nanos();
+        if self.arrived <= now {
+            return;
+        }
+        self.arrived = now;
+        let rewritten = with_budget_mutex(&self.paths, || {
+            rewrite_record(&self.paths, &self.id, self.kind, |r| r.arrive(now))
+        });
+        match rewritten {
+            Ok(()) => self.arrival_failed = false,
+            Err(err) if !self.arrival_failed => {
+                log!(
+                    "cannot rewrite {} ({err}): this waiter keeps an arrival ahead of the clock",
+                    path.display()
+                );
+                self.arrival_failed = true;
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Say that this waiter is still looking. The first failure is logged;
+    /// the ticket then counts as stalled until a stamp succeeds.
+    fn stamp(&mut self) {
         match stamp_file(&self.lock) {
             Ok(()) => self.stamp_failed = false,
             Err(err) if !self.stamp_failed => {
                 log!(
                     "cannot stamp {} ({err}): this waiter may count as stalled",
-                    lock_path(&self.paths, &self.key.id, self.kind).display()
+                    lock_path(&self.paths, &self.id, self.kind).display()
                 );
                 self.stamp_failed = true;
             }
@@ -360,7 +407,7 @@ impl Drop for Ticket {
     fn drop(&mut self) {
         // The record first, as a look takes a record without its lock file
         // for one a waiter left.
-        let id = &self.key.id;
+        let id = &self.id;
         let lock = lock_path(&self.paths, id, self.kind);
         for path in [json_path(&self.paths, id, self.kind), lock.clone()] {
             if let Err(err) = remove_if_exists(&path) {
@@ -387,17 +434,16 @@ pub struct TicketView {
 
 impl TicketView {
     /// Whether `watched` saw its live waiter stall. Never on a reader's
-    /// first look (`None`), nor for a ticket whose deadline or record cannot
-    /// be read: it then holds others back, as a live one should.
+    /// first look (`None`), nor for a ticket whose deadline cannot be read: it
+    /// then holds others back, as a live one should. One without a readable
+    /// record gets the reader's own [`stall_allowance`].
     pub fn stalled(&self, watched: Option<Watched>) -> bool {
         let allowance = self
             .record
             .as_ref()
-            .map(|r| Duration::from_millis(r.stall_ms));
-        match (watched, self.deadline, allowance) {
-            (Some(w), Some(deadline), Some(allowance)) => {
-                self.live && w.saw_stall(deadline, allowance)
-            }
+            .map_or_else(stall_allowance, |r| Duration::from_millis(r.stall_ms));
+        match (watched, self.deadline) {
+            (Some(w), Some(deadline)) => self.live && w.saw_stall(deadline, allowance),
             _ => false,
         }
     }
@@ -408,6 +454,23 @@ impl TicketView {
         self.live && !self.stalled(watched)
     }
 
+    /// What its record says of its waiter, for `rank.rs`.
+    pub fn waiter(&self) -> Option<Waiter<'_>> {
+        self.record.as_ref().map(|r| Waiter {
+            priority: r.owner.priority(),
+            arrived_nanos: r.arrived,
+            id: &self.id,
+        })
+    }
+
+    /// Whether gatr 0.2.0 or older wrote it, which records no priority: its
+    /// waiter goes by arrival, whatever its record says since.
+    pub fn goes_by_arrival(&self) -> bool {
+        self.record
+            .as_ref()
+            .is_some_and(|r| r.owner.priority.is_none())
+    }
+
     pub fn describe(&self) -> String {
         self.record.as_ref().map_or_else(
             || format!("{} (queuing)", state::sanitize(&self.id)),
@@ -416,8 +479,7 @@ impl TicketView {
     }
 }
 
-/// The jobs in `queue` that hold measurements back (rule 1), to a reader that
-/// has `watched`.
+/// The jobs in `queue` that count to a reader that has `watched`.
 pub fn queued_jobs(queue: &[TicketView], watched: Option<Watched>) -> Vec<&TicketView> {
     queue
         .iter()
@@ -425,39 +487,10 @@ pub fn queued_jobs(queue: &[TicketView], watched: Option<Watched>) -> Vec<&Ticke
         .collect()
 }
 
-/// The measurement queued last before `key` that holds it back (rule 2), if
-/// any, to a reader that has `watched`. One without a record yet has no known
-/// place, so it holds nobody back.
-pub fn ahead_of<'a>(
-    queue: &'a [TicketView],
-    key: &Key,
-    watched: Option<Watched>,
-) -> Option<&'a TicketView> {
-    last_before(queue, key, watched, |t| t.kind == WaiterKind::Measurement)
-}
-
-/// The waiter queued last before `key` that counts, to a reader that has
-/// `watched`, among those `holds_back` picks. One without a record yet is
-/// never picked.
-pub fn last_before<'a>(
-    queue: &'a [TicketView],
-    key: &Key,
-    watched: Option<Watched>,
-    holds_back: impl Fn(&TicketView) -> bool,
-) -> Option<&'a TicketView> {
-    queue
-        .iter()
-        .filter(|t| t.counts(watched) && holds_back(t))
-        .filter_map(|t| Some((t.record.as_ref()?.key(), t)))
-        .filter(|(k, _)| k < key)
-        .max_by(|(a, _), (b, _)| a.cmp(b))
-        .map(|(_, t)| t)
-}
-
-/// Look at every ticket under `queue/`, in queue order (those without a
-/// record last), with what the looks would log. With `remove_dead`, the files
-/// of every ticket whose waiter is gone are removed, as are records left
-/// without a lock file. A stalled ticket is never removed: its waiter is
+/// Look at every ticket under `queue/`, in the order they arrived (those
+/// without a record last), with what the looks would log. With `remove_dead`,
+/// the files of every ticket whose waiter is gone are removed, as are records
+/// left without a lock file. A stalled ticket is never removed: its waiter is
 /// alive.
 ///
 /// For a caller holding the `perf.lock` mutex, which writes nothing until it
@@ -503,7 +536,8 @@ pub fn scan_queue_quietly(
             }
         }
     }
-    views.sort_by_key(|v| (v.record.is_none(), v.record.as_ref().map(TicketRecord::key)));
+    // By id already, which decides between arrivals at the same instant.
+    views.sort_by_key(|v| v.record.as_ref().map_or(u64::MAX, |r| r.arrived));
     Ok((views, said))
 }
 
@@ -584,6 +618,7 @@ fn look(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rank::Priority;
 
     fn owner(id: &str) -> Owner {
         Owner {
@@ -601,6 +636,8 @@ mod tests {
             cpus: None,
             job_cpus: None,
             size: None,
+            priority: Some(Priority::default()),
+            priority_set_by: None,
             nested_in: None,
             slots: None,
         }
@@ -608,7 +645,7 @@ mod tests {
 
     /// A ticket for `owner` of `kind`, which must be placed.
     fn take(paths: &Paths, owner: &Owner, kind: WaiterKind) -> Ticket {
-        match Ticket::place(paths, owner, kind) {
+        match Ticket::place(paths, owner, kind, now_nanos()) {
             Ok(ticket) => ticket,
             Err(unplaced) => panic!("cannot place a ticket: {}", unplaced.err),
         }
@@ -622,21 +659,11 @@ mod tests {
     }
 
     #[test]
-    fn keys_order_by_arrival_then_id() {
-        let key = |arrived, id: &str| Key {
-            arrived,
-            id: id.to_owned(),
-        };
-        assert!(key(1, "b") < key(2, "a"));
-        assert!(key(1, "a") < key(1, "b"));
-    }
-
-    #[test]
     fn a_ticket_is_live_while_held_and_gone_once_dropped() {
         let (_dir, paths) = queue_dir();
         let first = take(&paths, &owner("first"), WaiterKind::Measurement);
         let second = take(&paths, &owner("second"), WaiterKind::Job);
-        assert!(first.key() < second.key());
+        assert!(first.arrived() <= second.arrived());
         let views = scan_queue(&paths, true).unwrap();
         let seen: Vec<_> = views
             .iter()
@@ -650,8 +677,6 @@ mod tests {
             ]
         );
         assert_eq!(queued_jobs(&views, None).len(), 1);
-        assert_eq!(ahead_of(&views, second.key(), None).unwrap().id, "first");
-        assert!(ahead_of(&views, first.key(), None).is_none());
         drop(first);
         drop(second);
         assert!(scan_queue(&paths, true).unwrap().is_empty());
@@ -673,6 +698,21 @@ mod tests {
             queued_jobs(&scan_queue(&paths, true).unwrap(), wall).len(),
             1
         );
+    }
+
+    #[test]
+    fn a_ticket_without_a_record_stalls_too() {
+        let view = |deadline| TicketView {
+            id: "w".into(),
+            kind: WaiterKind::Job,
+            live: true,
+            deadline: Some(deadline),
+            record: None,
+        };
+        let now = SystemTime::now();
+        let wall = Some(Watched::wall_clock(now));
+        assert!(view(UNIX_EPOCH).stalled(wall));
+        assert!(!view(now + STALL_MIN).stalled(wall));
     }
 
     #[test]

@@ -57,14 +57,14 @@ fn session(name: &str) -> FairnessKey {
 fn a_priority_reads_back_from_its_name_and_its_json() {
     for (priority, name) in [(Low, "low"), (Normal, "normal"), (High, "high")] {
         assert_eq!(priority.to_string(), name);
-        assert_eq!(name.parse(), Ok(priority));
+        assert_eq!(Priority::from_str(name, false), Ok(priority));
         let json = format!("\"{name}\"");
         assert_eq!(serde_json::to_string(&priority).unwrap(), json);
         assert_eq!(serde_json::from_str::<Priority>(&json).unwrap(), priority);
     }
     assert_eq!(Priority::default(), Normal);
     for wrong in ["", "High", "urgent", " low"] {
-        assert!(wrong.parse::<Priority>().is_err(), "{wrong:?}");
+        assert!(Priority::from_str(wrong, false).is_err(), "{wrong:?}");
     }
 }
 

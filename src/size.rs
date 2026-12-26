@@ -40,8 +40,8 @@ impl fmt::Display for Size {
     }
 }
 
-/// A lane: jobs of one size, with a limit on how many run at once and a
-/// first-come queue of their own (see `budget.rs`).
+/// A lane: jobs of one size, with a limit on how many run at once and a queue
+/// of their own (see `budget.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lane {
     Medium,

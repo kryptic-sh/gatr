@@ -2,8 +2,8 @@
 
 Why the locks, the dependencies and CI are the way they are, what no test
 reaches, and what was declined. The lock protocol itself is the module doc of
-`src/gate.rs`, the lanes' and their limits' that of `src/budget.rs` and the
-queue's that of `src/queue.rs`.
+`src/gate.rs`, the lanes' and their limits' that of `src/budget.rs`, the queue's
+that of `src/queue.rs` and the order of the waiters' that of `src/rank.rs`.
 
 ## Replacing agent-lock
 
@@ -38,16 +38,24 @@ and `serde_json` for the records; `rustix` on Unix; `windows-sys` on Windows;
   back (a kernel lock cannot be taken from a live holder) and it is not killed.
   It exits `LOST` (3) when it notices, and a second measurement still waits for
   it to exit.
-- A measurement lets every job queued before it start first (chosen in review on
-  2026-12-12; no record says by whom). Letting a measurement wait only for the
-  first queued job, and only while that job could start, broke the queue's
-  guarantee: with a limit of 1 and back-to-back measurements, jobs queued during
-  one hold went out one per hold.
-- No job waits for a measurement that is still queued. Declined: holding later
+- A measurement lets the queued jobs that rank before it start first, however
+  many, and whether or not they can start yet. Letting a measurement wait only
+  for the first queued job, and only while that job could start, broke the
+  queue's guarantee: with a limit of 1 and back-to-back measurements, jobs
+  queued during one hold went out one per hold. Letting every job queued before
+  it go first, as 0.2.0 did, made it wait for the whole backlog of a session,
+  low priorities included.
+- `--drain` does not count the wait in the queue. Counted, a measurement behind
+  a backlog longer than its drain gave up every time and lost its place, though
+  that wait stops no job.
+- A nested job has no rank, as it takes no turn. It goes before every queued
+  measurement, whatever their priority and whichever came first: its parent
+  runs, and the measurement would wait for the parent, which can be waiting for
+  it.
+- No job waits for a measurement that is still queued. Declined: holding other
   jobs back while the measurement waits for one in a full lane. The other lane
-  would stand idle, for up to the whole `--drain`, and the measurement might
-  still give up, while the jobs that start meanwhile mostly overlap the run of
-  the one it waits for.
+  would stand idle for as long as that takes, while the jobs that start
+  meanwhile mostly overlap the run of the one it waits for.
 - A switch of mode holds `mode.lock` from before it writes the mode until the
   running jobs follow it, and takes `perf.lock` inside it only to write. Holding
   `perf.lock` throughout would keep every job from starting meanwhile. A job

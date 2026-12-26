@@ -22,7 +22,6 @@ deletes its file and its line.
 - [Confirm the harness markers gatr reads](agent-harness-markers.md)
 - [A process stopped inside a mutex blocks every job](budget-mutex-stall.md)
 - [Two ways a nested job goes wrong](nested-jobs.md)
-- [A measurement without a ticket resets an older one's drain clock](ticketless-measurement-drain-clock.md)
 
 ## CPU limits and low compute mode
 

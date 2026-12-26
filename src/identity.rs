@@ -1,11 +1,13 @@
 //! Who is asking: the agent, its session, the repository it works in, and the
-//! host. All of it is for display; none of it decides anything.
+//! host. It is for display, but for one thing: waiting jobs take turns by
+//! session, or by repository without one (`rank::FairnessKey`).
 
 use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::rank::Priority;
 use crate::state::{Owner, env_nonempty};
 use crate::time;
 
@@ -230,6 +232,8 @@ pub fn owner(id: String, host: String, what: Option<String>, command: &[OsString
         cpus: None,
         job_cpus: None,
         size: None,
+        priority: Some(Priority::default()),
+        priority_set_by: None,
         nested_in: None,
         slots: None,
     }

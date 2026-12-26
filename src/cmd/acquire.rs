@@ -31,7 +31,7 @@ use crate::identity;
 use crate::log::{self, PARENT_LOG_PREFIX, log};
 use crate::queue::{TicketView, Watched, queued_jobs, scan_queue_quietly};
 use crate::state::{
-    DRAIN_MIN, PERF_EXPIRES_MIN, PerfKind, PerfRecord, read_json, remove_if_exists,
+    DRAIN_MIN, Owner, PERF_EXPIRES_MIN, PerfKind, PerfRecord, read_json, remove_if_exists,
     set_gate_deadline, with_perf_mutex, write_json,
 };
 use crate::sys;
@@ -79,6 +79,9 @@ pub fn perf_acquire(opts: MeasureOpts) -> Result<Status, Status> {
     }
     if let Some(drain) = opts.drain {
         cmd.arg(format!("--drain={drain}"));
+    }
+    if let Some(priority) = opts.priority {
+        cmd.arg(format!("--priority={priority}"));
     }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -188,12 +191,15 @@ pub fn hold(opts: MeasureOpts) -> Result<Status, Status> {
     }
 
     let host = identity::host();
-    let owner = identity::owner(
-        identity::new_id(&host),
-        host,
-        opts.what,
-        &[OsString::from("perf-acquire")],
-    );
+    let owner = Owner {
+        priority: Some(opts.priority.unwrap_or_default()),
+        ..identity::owner(
+            identity::new_id(&host),
+            host,
+            opts.what,
+            &[OsString::from("perf-acquire")],
+        )
+    };
     let measurement = Measurement::acquire(
         &paths,
         owner,

@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 
 use super::{Status, paths};
-use crate::budget::{effective_limit, read_limit, running, write_limit};
+use crate::budget::{Machine, read_limit, running, write_limit};
 use crate::cli::{LimitArg, LimitCommand};
 use crate::exit;
 use crate::gate::scan_jobs;
@@ -48,7 +48,8 @@ fn lane_limit(lane: Lane, want: Option<LimitArg>) -> Result<Status, Status> {
 /// Say when more jobs of `lane` run than it allows with `set` as its limit:
 /// the default when none is set, and low compute mode's own while that is on.
 fn say_if_over(paths: &Paths, lane: Lane, set: Option<u32>) {
-    let limit = effective_limit(lane, set, read_mode(paths), cpu_count_outside(paths));
+    let machine = Machine::with_cpus(cpu_count_outside(paths));
+    let limit = machine.limit(lane, set, read_mode(paths));
     match scan_jobs(paths, false) {
         Ok(jobs) => {
             let running = running(&jobs, lane, limit);

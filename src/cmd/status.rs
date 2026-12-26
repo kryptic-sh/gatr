@@ -8,18 +8,18 @@ use std::time::SystemTime;
 use serde::Serialize;
 
 use super::{Status, paths};
-use crate::budget::{self, ahead_in_lane, read_limit_quietly};
+use crate::budget::{self, Machine, read_limit_quietly};
 use crate::exit;
 use crate::gate::{JobState, JobView, gate_held, holder, scan_jobs};
 use crate::limit::cpu_count_outside;
 use crate::log::log;
 use crate::mode::{Mode, read_mode};
-use crate::queue::{
-    TicketRecord, TicketView, WaiterKind, Watched, ahead_of, last_before, scan_queue,
-};
+use crate::queue::{TicketView, WaiterKind, Watched, scan_queue};
+use crate::rank::Priority;
 use crate::size::{Lane, Size};
 use crate::state::{Owner, Paths, PerfRecord, sanitize};
 use crate::time;
+use crate::turns::Turns;
 
 /// The measurement lock's state, as `--json` spells it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -67,6 +67,8 @@ struct JobEntry {
     /// `None` while the job registers, and for a nested one, which is part of
     /// its parent ([`Owner::job_size`]).
     size: Option<Size>,
+    /// `None` when `size` is.
+    priority: Option<Priority>,
     /// `None` while the job registers.
     record: Option<Owner>,
 }
@@ -94,7 +96,7 @@ struct Lanes {
     large: LaneView,
 }
 
-/// A waiter, in queue order.
+/// A waiter, in the order they stand in now ([`Turns::in_order`]).
 #[derive(Serialize)]
 struct QueueEntry {
     id: String,
@@ -102,15 +104,18 @@ struct QueueEntry {
     /// Its waiter has stopped looking: it holds nobody back until it looks
     /// again.
     stalled: bool,
-    /// The id of what it waits for. A measurement: the measurement queued just
-    /// before it that holds it back, else the measurement holding the lock,
-    /// else the job queued just before it. A job: the measurement holding the
-    /// lock, else the job of its lane queued just before it. `None` when there
-    /// is none of these (a medium or large job then waits for a place in its
-    /// lane), or the holder has no record.
+    /// The id of what it waits for. A measurement: the last of the
+    /// measurements that go before it, else the measurement holding the lock,
+    /// else the last of the jobs that go before it. A job: the measurement
+    /// holding the lock, else the last job of its lane that goes before it.
+    /// `None` when there is none of these (a medium or large job then waits
+    /// for a place in its lane), or the holder has no record.
     waiting_on: Option<String>,
     /// A job's size; `None` for a measurement or a nested job.
     size: Option<Size>,
+    /// The priority it was given; `None` for a nested job, or without a
+    /// record.
+    priority: Option<Priority>,
     /// When it started waiting (Unix seconds).
     since: Option<u64>,
     record: Option<Owner>,
@@ -161,12 +166,25 @@ pub fn status(json: bool) -> Result<Status, Status> {
     let mode = read_mode(&paths);
     let views = scan_jobs(&paths, false)
         .map_err(|e| fail(format!("cannot read {}", paths.jobs.display()), e))?;
-    let cpus = cpu_count_outside(&paths);
+    let machine = Machine::with_cpus(cpu_count_outside(&paths));
     let lanes = Lanes {
-        medium: lane_view(&paths, Lane::Medium, mode, cpus, &views),
-        large: lane_view(&paths, Lane::Large, mode, cpus, &views),
+        medium: lane_view(&paths, Lane::Medium, mode, machine, &views),
+        large: lane_view(&paths, Lane::Large, mode, machine, &views),
     };
-    let jobs = views
+    let tickets = scan_queue(&paths, false)
+        .map_err(|e| fail(format!("cannot read {}", paths.queue.display()), e))?;
+    let holder_id = perf.record.as_ref().map(|r| r.owner.id.clone());
+    // Judged by the wall clock, for display: a one-shot look has watched
+    // nothing, so a waiter can show stalled after a suspend before it has
+    // looked again, though no measurement would pass it then.
+    let wall = Some(Watched::wall_clock(SystemTime::now()));
+    let (turns, warning) = Turns::of(&paths, tickets, views, wall);
+    if let Some(warning) = warning {
+        log!("{warning}");
+    }
+    let queue = queue_entries(&turns, holder_id.as_deref(), wall);
+    let jobs = turns
+        .jobs
         .into_iter()
         .map(|view| JobEntry {
             id: view.id,
@@ -176,17 +194,10 @@ pub fn status(json: bool) -> Result<Status, Status> {
                 JobState::Unknown => EntryState::Unknown,
             },
             size: view.owner.as_ref().and_then(Owner::job_size),
+            priority: view.owner.as_ref().and_then(job_priority),
             record: view.owner,
         })
         .collect();
-    let tickets = scan_queue(&paths, false)
-        .map_err(|e| fail(format!("cannot read {}", paths.queue.display()), e))?;
-    let holder_id = perf.record.as_ref().map(|r| r.owner.id.clone());
-    // Judged by the wall clock, for display: a one-shot look has watched
-    // nothing, so a waiter can show stalled after a suspend before it has
-    // looked again, though no measurement would pass it then.
-    let wall = Some(Watched::wall_clock(SystemTime::now()));
-    let queue = queue_entries(tickets, holder_id, wall);
     let report = Report {
         mode,
         perf,
@@ -211,12 +222,18 @@ pub fn status(json: bool) -> Result<Status, Status> {
 
 /// `lane` under `mode`, with `jobs` registered. A damaged limit file is
 /// logged.
-fn lane_view(paths: &Paths, lane: Lane, mode: Mode, cpus: usize, jobs: &[JobView]) -> LaneView {
+fn lane_view(
+    paths: &Paths,
+    lane: Lane,
+    mode: Mode,
+    machine: Machine,
+    jobs: &[JobView],
+) -> LaneView {
     let (set, warning) = read_limit_quietly(paths, lane);
     if let Some(warning) = &warning {
         log!("{warning}");
     }
-    let limit = budget::effective_limit(lane, set, mode, cpus);
+    let limit = machine.limit(lane, set, mode);
     let running = budget::running(jobs, lane, limit);
     LaneView {
         limit,
@@ -229,51 +246,41 @@ fn lane_view(paths: &Paths, lane: Lane, mode: Mode, cpus: usize, jobs: &[JobView
 
 /// The live tickets as entries, each with what it waits on (see
 /// [`QueueEntry::waiting_on`]).
-fn queue_entries(
-    tickets: Vec<TicketView>,
-    holder_id: Option<String>,
-    wall: Option<Watched>,
-) -> Vec<QueueEntry> {
-    let waiting_on: Vec<_> = tickets
-        .iter()
-        .map(|t| {
-            let key = t.record.as_ref().map(TicketRecord::key);
-            let id = |ahead: Option<&TicketView>| ahead.map(|t| t.id.clone());
-            match t.kind {
-                WaiterKind::Measurement => {
-                    id(key.as_ref().and_then(|key| ahead_of(&tickets, key, wall)))
-                        .or_else(|| holder_id.clone())
-                        .or_else(|| {
-                            id(last_before(&tickets, key.as_ref()?, wall, |t| {
-                                t.kind == WaiterKind::Job
-                            }))
-                        })
-                }
-                WaiterKind::Job => holder_id.clone().or_else(|| {
-                    let lane = t.record.as_ref()?.owner.lane()?;
-                    id(ahead_in_lane(&tickets, lane, key.as_ref()?, wall))
-                }),
-            }
-        })
-        .collect();
-    tickets
-        .into_iter()
-        .zip(waiting_on)
-        .filter(|(t, _)| t.live)
-        .map(|(t, waiting_on)| QueueEntry {
+fn queue_entries(turns: &Turns, holder: Option<&str>, wall: Option<Watched>) -> Vec<QueueEntry> {
+    let entry = |t: &TicketView| {
+        let ahead = t.waiter().zip(t.record.as_ref()).and_then(|(me, record)| {
+            let of_its_kind = match t.kind {
+                WaiterKind::Measurement => turns.measurement_ahead(me).map(|t| t.id.as_str()),
+                WaiterKind::Job => None,
+            };
+            of_its_kind.or(holder).or_else(|| {
+                let job = match t.kind {
+                    WaiterKind::Measurement => turns.last_job_first(me),
+                    WaiterKind::Job => turns.job_ahead(&record.owner, me),
+                };
+                job.map(|t| t.id.as_str())
+            })
+        });
+        let owner = t.record.as_ref().map(|r| &r.owner);
+        let is_job = t.kind == WaiterKind::Job;
+        QueueEntry {
+            id: t.id.clone(),
             kind: t.kind,
             stalled: t.stalled(wall),
-            waiting_on,
-            id: t.id,
-            size: t
-                .record
-                .as_ref()
-                .filter(|_| t.kind == WaiterKind::Job)
-                .and_then(|r| r.owner.job_size()),
+            waiting_on: ahead.or(holder).map(str::to_owned),
+            size: owner.filter(|_| is_job).and_then(Owner::job_size),
+            priority: owner.and_then(|owner| {
+                if is_job {
+                    job_priority(owner)
+                } else {
+                    Some(owner.priority())
+                }
+            }),
             since: t.record.as_ref().map(|r| r.since),
-            record: t.record.map(|r| r.owner),
-        })
-        .collect()
+            record: owner.cloned(),
+        }
+    };
+    turns.in_order().into_iter().map(entry).collect()
 }
 
 /// The report for people.
@@ -292,10 +299,11 @@ fn human(report: &Report) -> String {
             };
             s.push_str(&format!("perf: held by {}{tag}\n", r.owner.describe()));
             s.push_str(&format!(
-                "  since {}, {}, pid {}\n",
+                "  since {}, {}, pid {}{}\n",
                 time::iso8601(r.owner.started),
                 r.held_until(),
-                r.owner.pid
+                r.owner.pid,
+                priority_said(Some(r.owner.priority()), &r.owner)
             ));
             s.push_str(&format!("  $ {}\n", r.owner.command_line()));
         }
@@ -334,10 +342,11 @@ fn human(report: &Report) -> String {
             Some(owner) => {
                 s.push_str(&format!("  - {}{tag}\n", owner.describe()));
                 s.push_str(&format!(
-                    "    since {}, pid {}{}\n",
+                    "    since {}, pid {}{}{}\n",
                     time::iso8601(owner.started),
                     owner.pid,
-                    size_said(job.size)
+                    size_said(job.size),
+                    priority_said(job.priority, owner)
                 ));
                 s.push_str(&format!("    $ {}\n", owner.command_line()));
             }
@@ -365,10 +374,11 @@ fn human(report: &Report) -> String {
             (Some(owner), Some(since)) => {
                 s.push_str(&format!("  - {kind}: {}{tag}\n", owner.describe()));
                 s.push_str(&format!(
-                    "    since {}, {on}, pid {}{}\n",
+                    "    since {}, {on}, pid {}{}{}\n",
                     time::iso8601(since),
                     owner.pid,
-                    size_said(waiter.size)
+                    size_said(waiter.size),
+                    priority_said(waiter.priority, owner)
                 ));
                 s.push_str(&format!("    $ {}\n", owner.command_line()));
             }
@@ -406,6 +416,29 @@ fn lane_line(lane: Lane, view: &LaneView, mode: Mode) -> String {
         "{lane}: {} of {} running{source}{damaged}{over}\n",
         view.running, view.limit
     )
+}
+
+/// The priority of the job `owner` describes; `None` for a nested one, which
+/// has none of its own.
+fn job_priority(owner: &Owner) -> Option<Priority> {
+    owner.job_size().map(|_| owner.priority())
+}
+
+/// `, high priority` for a job or measurement of that one, which `owner`
+/// describes, with who set it if another session did.
+fn priority_said(priority: Option<Priority>, owner: &Owner) -> String {
+    let Some(priority) = priority else {
+        return String::new();
+    };
+    let by = owner.priority_set_by.as_ref().map(|by| {
+        format!(
+            " (set by {}, session {}, in {})",
+            sanitize(&by.agent),
+            sanitize(&by.session),
+            sanitize(&by.repo)
+        )
+    });
+    format!(", {priority} priority{}", by.unwrap_or_default())
 }
 
 /// `, medium` for a job of that size, else nothing.

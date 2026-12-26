@@ -11,6 +11,7 @@ use crate::identity;
 use crate::limit;
 use crate::log::log;
 use crate::mode::{LOW_COMPUTE_PARALLELISM, Mode, read_mode_quietly};
+use crate::rank::Priority;
 use crate::run;
 use crate::share;
 use crate::size::Size;
@@ -19,6 +20,7 @@ use crate::state::{Owner, Paths, with_perf_mutex};
 pub fn job(
     what: Option<String>,
     size: Option<Size>,
+    priority: Option<Priority>,
     command: &[OsString],
 ) -> Result<Status, Status> {
     let paths = setup()?;
@@ -31,21 +33,38 @@ pub fn job(
     let covered = inside_job(&paths)
         .map(|id| format!("job {id}"))
         .or_else(|| inside_perf(&paths).map(|id| format!("measurement {id}")));
+    // What a job that is part of another gives for nothing.
+    let ignored = [
+        size.map(|size| format!("--size {size}")),
+        priority.map(|priority| format!("--priority {priority}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ");
     if let Some(outer) = covered {
-        if let Some(size) = size {
-            log!("ignoring --size {size}: this is part of {outer}");
+        if !ignored.is_empty() {
+            log!("ignoring {ignored}: this is part of {outer}");
         }
         return Ok(run::run_direct(command));
     }
     // Started from inside a job this process is no longer part of: it
     // registers, but its parent holds the place (see `Owner::nested_in`).
     let parent = named_job_running(&paths);
+    let priority = match &parent {
+        Some(_) => Priority::default(),
+        None => priority.unwrap_or_default(),
+    };
     let size = match (&parent, size) {
-        (Some(JobView { id: parent, .. }), size) => {
+        (Some(JobView { id: parent, .. }), _) => {
             log!(
                 "nested in job {parent}, which this process has left: \
                  it holds no place in a lane, and waits for none{}",
-                size.map_or_else(String::new, |size| format!(" (ignoring --size {size})"))
+                if ignored.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (ignoring {ignored})")
+                }
             );
             None
         }
@@ -64,6 +83,7 @@ pub fn job(
         cpus,
         job_cpus,
         size,
+        priority: Some(priority),
         nested_in: parent.map(|p| p.id),
         ..identity::owner(id.clone(), host, what, command)
     };

@@ -35,26 +35,33 @@
 //! stopped process), as the waiter it holds back watched it, is stalled, and
 //! holds nobody back until it looks again.
 //!
-//! 1. A measurement lets every job queued before it start first, whatever its
-//!    size and whether or not it can start yet, and none queued after it
-//!    ([`jobs_first`]): once it has taken `gate` exclusive it looks at the
-//!    queue before it stores its deadline, and lets go and waits again while
-//!    the ticket of such a job counts. Jobs never wait for a queued
-//!    measurement, only for the one holding `gate`, so later ones may start
-//!    meanwhile (see `budget.rs`).
-//! 2. Measurements go in arrival order: one tries `gate` only while no
-//!    measurement ticket older than its own ([`queue::Key`]) counts, and looks
-//!    again once it holds `gate`, for one whose record landed meanwhile.
-//! 3. Neither starves the other: of the measurements, a queued job waits only
-//!    for those that take `gate` before its turn, as one queued after it lets
-//!    it go first (it also waits for the jobs of its lane queued before it and
-//!    for a place in the lane, see `budget.rs`); and a measurement waits only
-//!    for the jobs queued before it to start, which jobs arriving later cannot
-//!    add to; from then on it holds `gate`, and no job starts. A stopped waiter
-//!    of either kind stops counting once it is stalled. A measurement's
-//!    `--drain` bounds its whole wait for jobs, the ones it lets go first
-//!    included, on one clock ([`Measurement::acquire`]): it gives up rather
-//!    than wait without end behind a job that cannot get a place in its lane.
+//! Who goes before whom is `rank.rs`'s to say, of what `turns.rs` reads: a
+//! waiter's priority, which rises as it waits, then its arrival, and for a job
+//! also when its session was last served. A waiter of gatr 0.2.0 goes by its
+//! arrival alone, so none of this version of its kind waits behind it.
+//!
+//! 1. A measurement lets the queued jobs that go before it start first,
+//!    whatever their size and whether or not they can start yet, every nested
+//!    job among them, as its parent may be waiting for it, and no others
+//!    ([`Turns::jobs_first`]): once it has taken `gate` exclusive it looks at
+//!    the queue before it stores its deadline, and lets go and waits again
+//!    while the ticket of such a job counts. So it may take `gate` while jobs
+//!    that go after it still wait. Jobs never wait for a queued measurement,
+//!    only for the one holding `gate`, so any other may start meanwhile (see
+//!    `budget.rs`).
+//! 2. Measurements go in their own order: one tries `gate` only while no
+//!    measurement that goes before it counts ([`Turns::measurement_ahead`]),
+//!    and looks again once it holds `gate`, for one whose record landed
+//!    meanwhile.
+//! 3. Neither starves the other, as both rise to high as they wait: a queued
+//!    job waits for the measurements that go before it, for the jobs of its
+//!    lane that do and for a place in the lane (see `budget.rs`), and a
+//!    measurement for the measurements and jobs that go before it. From then on
+//!    it holds `gate`, and no job starts. A stopped waiter of either kind stops
+//!    counting once it is stalled. A measurement's `--drain` bounds only its
+//!    wait for the running jobs, from when no queued job goes before it any
+//!    more: its wait in the queue stops no job, as they keep starting until it
+//!    takes `gate`.
 //! 4. Jobs still go past a lapsed measurement, and give their ticket back
 //!    once registered.
 //! 5. `perf-extend` refuses to move a hold's expiry later while a job ticket
@@ -82,17 +89,19 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::budget::{Admission, Admitted, Waiting, admit, jobs_first};
+use crate::budget::{Admission, Admitted, Machine, Waiting, admit};
 use crate::exit;
+use crate::limit::cpu_count;
 use crate::log::log;
 use crate::mode::{Mode, read_mode, read_mode_quietly};
-use crate::queue::{self, Ticket, TicketView, WaiterKind, Watcher, ahead_of, scan_queue};
+use crate::queue::{Ticket, TicketView, WaiterKind, Watcher, now_nanos};
 use crate::state::{
     self, Owner, Paths, PerfKind, PerfRecord, read_json, remove_if_exists, set_gate_deadline,
-    with_perf_mutex, write_json,
+    with_budget_mutex, with_perf_mutex, write_json,
 };
 use crate::sys;
 use crate::time;
+use crate::turns::Turns;
 
 /// Seconds between looks while waiting, unless `GATR_POLL` says otherwise.
 /// Each look is a few system calls, so it can be short.
@@ -726,7 +735,7 @@ impl WaitLog {
         self.last = Some(key);
     }
 
-    /// A measurement waiting for `ahead`, queued before it.
+    /// A measurement waiting for `ahead`, which goes before it.
     pub fn ahead(&mut self, ahead: &TicketView) {
         let key = format!("ahead {}", ahead.id);
         if self.last.as_ref() == Some(&key) {
@@ -781,19 +790,22 @@ pub fn enter_job(paths: &Paths, owner: &Owner) -> io::Result<Admitted> {
     let gate = paths.open_gate()?;
     let mut waiting = WaitLog::default();
     let mut said_once = SaidOnce::default();
-    let mut queued = false;
+    // When it tried to take a ticket, which is its arrival without one.
+    let mut queued = None;
     let mut ticket: Option<Ticket> = None;
-    // Judges stalled jobs queued before this one by what this job itself
+    let machine = Machine::with_cpus(cpu_count(owner.cpus.as_deref()));
+    // Judges stalled jobs that go before this one by what this job itself
     // watched (see `queue.rs`).
     let mut watcher = Watcher::default();
     loop {
         if let Some(ticket) = &mut ticket {
-            ticket.stamp();
+            ticket.look();
         }
         let watched = watcher.look(SystemTime::now(), Instant::now());
         match gate.try_lock_shared() {
             Ok(()) => {
-                let (admitted, said) = admit(paths, owner, &mut ticket, &mut queued, watched);
+                let (admitted, said) =
+                    admit(paths, owner, &mut ticket, &mut queued, watched, machine);
                 match admitted {
                     Ok(Admission::Admitted(admitted)) => {
                         // Before `gate` is let go: a measurement that takes
@@ -821,13 +833,13 @@ pub fn enter_job(paths: &Paths, owner: &Owner) -> io::Result<Admitted> {
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(err)) => return Err(err),
         }
-        if !queued {
+        if queued.is_none() {
             ticket = Ticket::join(paths, owner, WaiterKind::Job);
-            queued = true;
+            queued = Some(ticket.as_ref().map_or_else(now_nanos, Ticket::arrived));
         }
         let held = holder(paths);
         if held.lapsed(time::now()) {
-            let (admitted, said) = admit(paths, owner, &mut ticket, &mut queued, watched);
+            let (admitted, said) = admit(paths, owner, &mut ticket, &mut queued, watched, machine);
             said_once.log(said);
             let admitted = match admitted? {
                 Admission::Admitted(admitted) => admitted,
@@ -891,44 +903,6 @@ impl SaidOnce {
 /// registering (or a look by `status` or `clean`), not another measurement.
 const REGISTERING: &str = "waiting: jobs hold the perf lock shared as they register";
 
-/// A measurement's drain clock: `--drain` bounds its whole wait for jobs, the
-/// jobs it lets go first and then the running ones, on one clock (see
-/// [`Measurement::acquire`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DrainClock {
-    drain_min: u32,
-    /// When it started (Unix seconds): `None` until the measurement first
-    /// waits for jobs, and again while it waits on another measurement.
-    since: Option<u64>,
-}
-
-impl DrainClock {
-    fn new(drain_min: u32) -> DrainClock {
-        DrainClock {
-            drain_min,
-            since: None,
-        }
-    }
-
-    /// The measurement waits for jobs at `now`: start the clock unless it
-    /// runs, and return when it runs out.
-    fn wait_for_jobs(&mut self, now: u64) -> u64 {
-        time::after_minutes(*self.since.get_or_insert(now), self.drain_min)
-    }
-
-    /// The measurement waits on another measurement: stop the clock, to start
-    /// afresh at its next wait for jobs.
-    fn stop(&mut self) {
-        self.since = None;
-    }
-
-    /// When the drain that starts at `now` gives up: when the running clock
-    /// runs out, or `drain_min` from `now` if it never started.
-    fn drain_until(self, now: u64) -> u64 {
-        time::after_minutes(self.since.unwrap_or(now), self.drain_min)
-    }
-}
-
 /// What a measurement says when low compute mode comes on before it measures.
 const GAVE_WAY: &str = "low compute mode came on: giving up; nothing was measured";
 
@@ -976,13 +950,10 @@ impl Measurement {
     /// of `expires_min` minutes. `gone` is asked between looks and gives up
     /// (status [`exit::USAGE`]) when it says the requester has gone.
     ///
-    /// `drain_min` bounds the whole wait for jobs, with one clock: it starts
-    /// the first time this measurement lets queued jobs go first (rule 1),
-    /// runs on through the drain, and gives up with [`exit::DRAIN`] when it
-    /// runs out, naming the jobs still queued or running. Waiting on another
-    /// measurement (one holding `gate` exclusive, or queued ahead) stops the
-    /// clock, to start afresh at the next wait for jobs: that wait is not for
-    /// jobs. `gate` held shared is jobs registering, and leaves it running.
+    /// `drain_min` bounds the wait for the running jobs, from when this
+    /// measurement holds `gate` with no queued job going before it (rule 1):
+    /// it gives up with [`exit::DRAIN`] when that runs out, naming the jobs
+    /// still running. Its wait in the queue has no bound, and stops no job.
     ///
     /// Refused while low compute mode is on, and given up (releasing what it
     /// holds) when it comes on before the drain has ended; both with
@@ -1008,27 +979,28 @@ impl Measurement {
             .map_err(|e| fail("cannot open the gate", e))?;
         let mut waiting = WaitLog::default();
         let mut said_once = SaidOnce::default();
-        let mut clock = DrainClock::new(drain_min);
         // Given back (dropped) once `gate` is held, or on giving up.
         let mut ticket = Ticket::join(paths, &owner, WaiterKind::Measurement);
-        let key = ticket
-            .as_ref()
-            .map_or_else(|| queue::Key::now(&owner.id), |t| t.key().clone());
-        let read_queue = || {
-            scan_queue(paths, true)
-                .map_err(|e| fail(&format!("cannot read {}", paths.queue.display()), e))
+        let arrived = ticket.as_ref().map_or_else(now_nanos, Ticket::arrived);
+        let read_turns = |watched, said_once: &mut SaidOnce| -> Result<Turns, Refusal> {
+            let (turns, said) = with_budget_mutex(paths, || Turns::read(paths, watched, true))
+                .map_err(|err| fail("cannot tell whose turn it is", err))?;
+            said_once.log(said);
+            Ok(turns)
         };
         // Judges stalled waiters by what this measurement itself watched, not
         // by the wall clock alone (see `queue.rs`).
         let mut watcher = Watcher::default();
-        loop {
+        // `owner`, with the priority it has by the time it holds `gate`.
+        let owner = loop {
             low_compute(paths, GAVE_WAY)?;
             if let Some(ticket) = &mut ticket {
-                ticket.stamp();
+                ticket.look();
             }
+            let arrived = ticket.as_ref().map_or(arrived, Ticket::arrived);
             let watched = watcher.look(SystemTime::now(), Instant::now());
-            if let Some(ahead) = ahead_of(&read_queue()?, &key, watched) {
-                clock.stop();
+            let turns = read_turns(watched, &mut said_once)?;
+            if let Some(ahead) = turns.measurement_ahead(turns.myself(&owner, Some(arrived))) {
                 waiting.ahead(ahead);
             } else {
                 match gate.try_lock() {
@@ -1038,49 +1010,31 @@ impl Measurement {
                         // for one holding. Rule 2 again, for a measurement
                         // whose record landed since the look above; then rule
                         // 1.
-                        let queue = read_queue().inspect_err(|_| {
+                        let turns = read_turns(watched, &mut said_once).inspect_err(|_| {
                             state::unlock(&gate, &paths.gate);
                         })?;
-                        let ahead = ahead_of(&queue, &key, watched);
-                        let jobs = jobs_first(&queue, &key, watched);
+                        let me = turns.myself(&owner, Some(arrived));
+                        let ahead = turns.measurement_ahead(me);
+                        let jobs = turns.jobs_first(me);
                         if ahead.is_none() && jobs.is_empty() {
-                            break;
+                            break turns.with_own_priority(&owner);
                         }
                         gate.unlock()
                             .map_err(|e| fail("cannot unlock the gate", e))?;
                         match ahead {
-                            Some(ahead) => {
-                                clock.stop();
-                                waiting.ahead(ahead);
-                            }
-                            None => {
-                                let now = time::now();
-                                let drain_until = clock.wait_for_jobs(now);
-                                if now >= drain_until {
-                                    log!(
-                                        "giving up: the jobs queued before this measurement \
-                                         did not start by {}; still queued:",
-                                        time::iso8601(drain_until)
-                                    );
-                                    for job in &jobs {
-                                        log!("  {}", job.describe());
-                                    }
-                                    return Err(exit::DRAIN.into());
-                                }
-                                waiting.jobs_first(&jobs);
-                            }
+                            Some(ahead) => waiting.ahead(ahead),
+                            None => waiting.jobs_first(&jobs),
                         }
                     }
                     Err(TryLockError::WouldBlock) => {
                         // Held shared only means jobs are registering, for an
-                        // instant: said once, and the drain clock runs on. Held
-                        // exclusive is another measurement.
+                        // instant: said once. Held exclusive is another
+                        // measurement.
                         if gate.try_lock_shared().is_ok() {
                             gate.unlock()
                                 .map_err(|e| fail("cannot unlock the gate", e))?;
                             said_once.log([REGISTERING.to_owned()]);
                         } else {
-                            clock.stop();
                             waiting.holder(&holder(paths));
                         }
                     }
@@ -1093,15 +1047,14 @@ impl Measurement {
                 return Err(exit::USAGE.into());
             }
             sleep();
-        }
+        };
         drop(ticket);
         let id = owner.id.clone();
         let record = PerfRecord {
             owner,
             kind,
             draining: true,
-            // The same clock as the wait for the jobs queued before it.
-            drain_until: clock.drain_until(time::now()),
+            drain_until: time::after_minutes(time::now(), drain_min),
             expires_min,
             expires: None,
             released: false,
@@ -1372,23 +1325,6 @@ mod tests {
         assert!(!measurement_live(&paths, "dead").unwrap());
         assert!(!measurement_live(&paths, "missing").unwrap());
         assert!(!measurement_live(&paths, "../escape").unwrap());
-    }
-
-    #[test]
-    fn the_drain_continues_the_clock_of_the_wait_for_jobs() {
-        let minute = time::MINUTE;
-        let mut clock = DrainClock::new(2);
-        assert_eq!(clock.drain_until(500), 500 + 2 * minute, "never started");
-        assert_eq!(clock.wait_for_jobs(100), 100 + 2 * minute);
-        // Waiting for jobs again, and then draining, keeps the first start.
-        assert_eq!(clock.wait_for_jobs(130), 100 + 2 * minute);
-        assert_eq!(clock.drain_until(500), 100 + 2 * minute);
-        // Waiting on another measurement stops it: the next wait starts it
-        // afresh.
-        clock.stop();
-        assert_eq!(clock.drain_until(500), 500 + 2 * minute);
-        assert_eq!(clock.wait_for_jobs(400), 400 + 2 * minute);
-        assert_eq!(clock.drain_until(500), 400 + 2 * minute);
     }
 
     #[test]

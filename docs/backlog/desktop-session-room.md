@@ -18,8 +18,8 @@ What it costs:
   busy while one stray `find /` was blocked on it in every sample, so the figure
   cannot say whether another job fits.
 - A new reason to wait at admission (`budget::admit`, `budget::Waiting`), shown
-  by `status`. A measurement lets the jobs queued before it go first, so a held
-  job also holds the measurement behind it, until `--drain` gives up.
+  by `status`. A measurement lets the jobs that rank before it go first, so a
+  held job also holds the measurement behind it, which `--drain` does not bound.
 - Pressure from outside `gatr` could hold jobs for as long as it lasts, so the
   hold needs a time limit.
 - Linux has pressure stall information. No equivalent is known for macOS or

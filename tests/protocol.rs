@@ -93,14 +93,13 @@
 //! `limit_off_restores_the_default`,
 //! `a_measurement_lets_jobs_queued_before_it_have_their_places`,
 //! `jobs_queued_during_a_hold_go_before_the_next_measurement_under_a_limit`,
-//! `a_nested_job_that_left_its_parent_waits_for_no_place` (Unix),
-//! `a_measurement_behind_jobs_that_cannot_start_gives_up_after_its_drain`,
-//! `waiting_on_another_measurement_does_not_use_up_the_drain`, and
+//! `a_nested_job_that_left_its_parent_waits_for_no_place` (Unix), and
 //! `a_waiting_job_goes_before_the_next_measurement` under a limit too.
 //!
-//! Job sizes and lanes: `protocol/sizes.rs`. The CPUs, priority and
-//! parallelism of a job: `protocol/cpus.rs`. Switches of mode that overlap or
-//! are cut short: `protocol/switch.rs`.
+//! Job sizes and lanes: `protocol/sizes.rs`. Priorities, the turns of the
+//! sessions and what a measurement waits for: `protocol/priority.rs`. The
+//! CPUs, priority and parallelism of a job: `protocol/cpus.rs`. Switches of
+//! mode that overlap or are cut short: `protocol/switch.rs`.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -117,6 +116,8 @@ use serde_json::Value;
 // Not in `tests/` itself, where cargo would build each as a test of its own.
 #[path = "protocol/cpus.rs"]
 mod cpus;
+#[path = "protocol/priority.rs"]
+mod priority;
 #[path = "protocol/sizes.rs"]
 mod sizes;
 #[path = "protocol/switch.rs"]
@@ -133,6 +134,9 @@ const QUIET: Duration = Duration::from_secs(2);
 const POLL: &str = "0.05";
 const TICK: Duration = Duration::from_millis(20);
 
+/// The memory `gatr` takes the machine to have, in bytes: so much, unless a
+/// test says otherwise, that the default limits follow the CPUs alone.
+const MEMORY: &str = "GATR_TEST_MEMORY_BYTES";
 const ROLE: &str = "GATR_TEST_ROLE";
 const DIR: &str = "GATR_TEST_M";
 const NAME: &str = "GATR_TEST_NAME";
@@ -542,6 +546,7 @@ impl Env {
             .env("LOCALAPPDATA", self.home.join("local"))
             .env("GATR_DIR", &self.state)
             .env("GATR_POLL", POLL)
+            .env(MEMORY, u64::MAX.to_string())
             .env(DIR, &self.m)
             .env(BIN, env!("CARGO_BIN_EXE_gatr"))
             .env_remove("GATR_JOB_ID")
@@ -3360,7 +3365,7 @@ fn over_the_limit_the_next_job_queues_and_starts_when_one_ends() {
     for want in [
         "jobs: 2 running",
         "\nmedium: 2 of 2 running\n",
-        ", medium\n",
+        ", medium, normal priority\n",
         "queue: 1 waiting",
         "  - job: ",
         "waiting for a place in the medium lane",
@@ -3514,11 +3519,21 @@ fn jobs_queued_during_a_hold_go_before_the_next_measurement_under_a_limit() {
     let e = Env::new();
     assert_eq!(e.limit("medium", &["1"]), "1");
     let id = e.acquire(&["--what", "m1"]);
-    let j1 = e.bg_job("j1", "medium");
+    // Each of a session of its own: one that is served does not hold a
+    // measurement back with its next job.
+    let j1 = e.bg_session(
+        "s1",
+        &["job", "--size", "medium", "--what", "j1", "--"],
+        "j1",
+    );
     e.wait_until("the first job waits for the hold", || {
         e.logged("j1", "waiting: perf lock held")
     });
-    let j2 = e.bg_job("j2", "medium");
+    let j2 = e.bg_session(
+        "s2",
+        &["job", "--size", "medium", "--what", "j2", "--"],
+        "j2",
+    );
     e.wait_until("the second job waits for the hold", || {
         e.logged("j2", "waiting: perf lock held")
     });
@@ -3608,102 +3623,6 @@ fn a_nested_job_that_left_its_parent_waits_for_no_place() {
     );
     assert!(e.logged("j", "nested in job "), "{}", e.log("j"));
     assert!(!e.logged("j", "waiting: "), "{}", e.log("j"));
-}
-
-/// `--drain` bounds the whole wait for jobs: a measurement behind a job that
-/// cannot get its place gives up when it runs out, naming the job, as a drain
-/// that runs out does.
-#[test]
-fn a_measurement_behind_jobs_that_cannot_start_gives_up_after_its_drain() {
-    let e = Env::new();
-    assert_eq!(e.limit("medium", &["1"]), "1");
-    let a = e.bg_job("a", "medium");
-    e.wait_until("the first job runs", || e.started("a"));
-    let b = e.bg_job("b", "medium");
-    e.wait_until("the second job waits for a place", || {
-        e.logged("b", "waiting: 1 of 1")
-    });
-    e.release("p");
-    let p = e.bg_gate(&["perf", "--drain", "0", "--"], "p");
-    assert_eq!(e.wait(p), i32::from(exit::DRAIN), "{}", e.log("p"));
-    assert!(!e.started("p"), "the measurement ran");
-    assert!(
-        e.logged("p", "did not start by") && e.logged("p", ": b\n"),
-        "the measurement does not name the job it gave up on: {}",
-        e.log("p")
-    );
-    assert!(e.gate_free(), "the measurement that gave up kept the lock");
-    assert!(e.perf_json().is_none(), "it left a record");
-    e.release("a");
-    assert_eq!(e.wait(a), 0, "{}", e.log("a"));
-    e.wait_until("the queued job runs", || e.started("b"));
-    e.release("b");
-    assert_eq!(e.wait(b), 0, "{}", e.log("b"));
-}
-
-/// The drain clock stops while a measurement waits on another measurement
-/// (`gate` held exclusive), and starts afresh at its next wait for jobs; but
-/// not while `gate` is only held shared, as jobs registering hold it. Read
-/// from the record's `drain_until`, which counts from the clock's start.
-#[test]
-fn waiting_on_another_measurement_does_not_use_up_the_drain() {
-    const HOLD: Duration = Duration::from_secs(3);
-    for exclusive in [true, false] {
-        let e = Env::new();
-        assert_eq!(e.limit("medium", &["1"]), "1");
-        let a = e.bg_job("a", "medium");
-        e.wait_until("the first job runs", || e.started("a"));
-        let b = e.bg_job("b", "medium");
-        e.wait_until("the second job waits for a place", || {
-            e.logged("b", "waiting: 1 of 1")
-        });
-        let m = e.bg_gate(&["perf", "--drain", "1", "--"], "m");
-        e.wait_until("the measurement waits for the queued job", || {
-            e.logged("m", "1 queued job(s) go first")
-        });
-        let held_from = now();
-        let gate = lock_file(&e.state.join("gate"));
-        if exclusive {
-            // A holder whose deadline is far off, as a measurement's is.
-            e.set_gate_deadline(now() + 3600);
-            gate.lock().unwrap();
-            e.wait_until("the measurement waits on the holder", || {
-                e.logged("m", "waiting: perf lock is being taken")
-            });
-        } else {
-            gate.lock_shared().unwrap();
-            e.wait_until("the measurement finds the lock held shared", || {
-                e.logged("m", "waiting: jobs hold the perf lock shared")
-            });
-        }
-        thread::sleep(HOLD);
-        let held_to = now();
-        gate.unlock().unwrap();
-        e.release("a");
-        assert_eq!(e.wait(a), 0, "{}", e.log("a"));
-        e.wait_until("the measurement drains the second job", || {
-            e.logged("m", "waiting for 1 running job")
-        });
-        let drain_until = e.perf_json().unwrap()["drain_until"].as_u64().unwrap();
-        if exclusive {
-            assert!(
-                drain_until >= held_to + 60,
-                "the wait on another measurement used up the drain: it ends at \
-                 {drain_until}, the hold ended at {held_to}"
-            );
-        } else {
-            assert!(
-                drain_until <= held_from + 60,
-                "jobs registering restarted the drain: it ends at {drain_until}, \
-                 the clock started by {held_from}"
-            );
-        }
-        e.release("b");
-        assert_eq!(e.wait(b), 0, "{}", e.log("b"));
-        e.wait_until("the measurement runs", || e.started("m"));
-        e.release("m");
-        assert_eq!(e.wait(m), 0, "{}", e.log("m"));
-    }
 }
 
 /// A job's parallelism in normal mode is an even share of the shared CPUs

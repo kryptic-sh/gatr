@@ -48,6 +48,7 @@ fn help_lists_every_subcommand() {
         "perf-acquire",
         "perf-extend",
         "perf-release",
+        "priority",
         "status",
         "clean",
         "mode",

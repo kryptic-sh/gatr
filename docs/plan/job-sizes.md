@@ -81,7 +81,8 @@ it can place its own.
   while one runs. A waiting job says how long the hold can still last (its
   expiry, an upper bound).
 - **A nested job** is part of the outer one: its own `--size` and `--priority`
-  are ignored, and it says so.
+  are ignored, and it says so. One that left its parent and has to queue takes
+  no turn among the jobs, and goes before every queued measurement.
 - No `--size`: medium, with one line on stderr naming the choices.
 - `--slots` and `limit jobs` are usage errors that name the replacement. A
   `budget` file left by v0.2.0 is ignored, and `clean` removes it.
@@ -114,7 +115,8 @@ it. `gatr priority ID LEVEL` changes that of a waiting job or measurement.
   as a job is admitted. Lines older than a day are dropped then, only to keep
   the file small: they must outlive any job, or a session's backlog of long jobs
   would age from its arrival again and go first every time. A missing or damaged
-  file means that nobody was served.
+  file means that nobody was served, and the next admission replaces it. A job
+  that cannot write it starts all the same, and says so.
 - **Ageing:** a waiter's effective priority rises one level for every
   `PRIORITY_AGE`, up to high, counted from its arrival or from when its session
   was last served in the lane, whichever is later. So a session that gets
@@ -126,12 +128,12 @@ it. `gatr priority ID LEVEL` changes that of a waiting job or measurement.
 - **Between jobs and measurements** one order holds: effective priority, then
   the time each one ages from. For a measurement that is its arrival, for a job
   its arrival or its session's last service, whichever is later. A measurement
-  lets the jobs before it in that order go first, and no others: a normal one
-  waits for no low job, one that has waited an hour is high, and a session that
-  was served after it arrived no longer holds it back with older jobs. By the
-  job's arrival alone, a few sessions that each keep an old job behind their
-  urgent ones would hold it back for good. Measurements order among themselves
-  the same way.
+  lets the jobs before it in that order go first, and no others but nested ones:
+  a normal one waits for no low job, one that has waited an hour is high, and a
+  session that was served after it arrived no longer holds it back with older
+  jobs. By the job's arrival alone, a few sessions that each keep an old job
+  behind their urgent ones would hold it back for good. Measurements order among
+  themselves the same way.
 - **An urgent job also waits for each measurement that ranks before it,** so for
   every earlier one that has risen to high. Measurements have no order between
   sessions, as they are few.
@@ -141,10 +143,10 @@ it. `gatr priority ID LEVEL` changes that of a waiting job or measurement.
   it, or put those first in their lane, let one session's stream of urgent jobs,
   or a long backlog, hold up everybody.
 - **`--drain` bounds only the wait for running jobs,** from when no queued job
-  goes before the measurement any more. Counted from its arrival, as today, a
-  measurement behind a backlog longer than the drain gives up every time, and
-  loses its place. Its wait in the queue stops nobody: jobs keep starting until
-  it takes the lock.
+  goes before the measurement any more. Counted from its arrival, as v0.2.0
+  does, a measurement behind a backlog longer than the drain gives up every
+  time, and loses its place. Its wait in the queue stops no job: they keep
+  starting until it takes the lock.
 - Ranks move with time, so two readers can disagree for an instant. Admissions
   are serialized under `budget.lock`, so the worst case is one job overtaking
   another as it ages; it must never leave both waiting.
@@ -164,7 +166,7 @@ it. `gatr priority ID LEVEL` changes that of a waiting job or measurement.
 - one line per running job: size, session, repository, what it is, how long it
   has run and how long it waited before that; the caller's own first and marked,
   long text cut (`--json` has it whole);
-- the queue in the order it will be served, each with size, priority (and the
+- the queue in the order it stands in now, each with size, priority (and the
   effective one where ageing raised it), owner, what it is and how long it has
   waited;
 - entries whose job ended as one count, not one block each.
@@ -179,6 +181,15 @@ A v0.2.0 entry or ticket has no size or priority: it reads as medium and normal,
 or as nested if it records 0 slots. An older `gatr` beside a new one keeps the
 lock but not the lanes, and the new version says nothing about it, so a machine
 is upgraded in one go. One machine is still on v0.1.1.
+
+A waiter of v0.2.0 waits behind every ticket of its kind that arrived before it,
+whatever is written into its own. A new one waits by rank, so the two could wait
+for each other with the lane or the lock free, until ageing ends it hours later.
+So a new waiter never waits behind an old one of its kind, not even one that
+arrived earlier: leaving out only the later ones allows a circle through a third
+waiter. A ticket without a priority is an old one, and `gatr priority` refuses
+it. A new measurement still lets the old jobs go first that rank before it, as
+no job waits for a queued measurement.
 
 ## Slices
 
@@ -255,7 +266,8 @@ the model: a short landing page, with the reference in `docs/`.
   low one keep arriving.
 - No job of any size runs on the headroom CPUs, alone or among others, and a
   measurement may.
-- A measurement lets go for the jobs above and no others, and starts in the end.
+- A measurement lets go for the jobs above, nested ones and no others, and
+  starts in the end.
 - An entry and a ticket from v0.2.0 are read as above.
 
 ## What a size means

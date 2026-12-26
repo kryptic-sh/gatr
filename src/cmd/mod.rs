@@ -7,6 +7,7 @@ mod job;
 mod limit;
 mod mode;
 mod perf;
+mod priority;
 mod status;
 
 use std::path::Path;
@@ -27,13 +28,15 @@ pub fn run(cmd: Command) -> Status {
         Command::Job {
             what,
             size,
+            priority,
             command,
-        } => job::job(what, size, &command),
+        } => job::job(what, size, priority, &command),
         Command::Perf { opts, command } => perf::perf(opts, &command),
         Command::PerfAcquire { opts } => acquire::perf_acquire(opts),
         Command::Hold { opts } => acquire::hold(opts),
         Command::PerfExtend { id, expires } => acquire::perf_extend(&id, expires),
         Command::PerfRelease { id } => acquire::perf_release(&id),
+        Command::Priority { id, level } => priority::priority(&id, level),
         Command::Status { json } => status::status(json),
         Command::Clean => clean::clean(),
         Command::Mode { mode } => mode::mode(mode),
