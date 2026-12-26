@@ -932,6 +932,8 @@ jobs:
   # The workflow's verdict, the one check to require on a pull request. A
   # skipped job is one the changes job did not choose, or a release job a
   # pull request does not run; `changes` must succeed, or nothing was chosen.
+  # Not always(): a cancelled run would wait for a runner to take this job and
+  # hold back the newer run. One cancelled job still gets its verdict.
   ci-result:
     name: CI result
     needs:
@@ -949,7 +951,7 @@ jobs:
         smoke-cross,
         rehearse-release,
       ]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
