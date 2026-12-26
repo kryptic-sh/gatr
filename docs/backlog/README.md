@@ -49,4 +49,5 @@ deletes its file and its line.
 - [CI's verdicts can miss a skipped or failed job](ci-verdict-gaps.md)
 - [Update actions/download-artifact to v8](download-artifact-major.md) (#2)
 - [A help test misses `limit`, and `ci.yml` fails prettier](help-test-and-ci-format.md)
+- [Give the faults we cannot fix a file of their own](known-issues-file.md)
 - [The `.deb` declares the wrong glibc](linux-packages.md)
