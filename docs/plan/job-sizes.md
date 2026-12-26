@@ -123,22 +123,22 @@ it. `gatr priority ID LEVEL` changes that of a waiting job or measurement.
   work can hold back its own jobs of a lower priority, and only those. The
   interval is a constant, 60 minutes: simulated with 20, urgent jobs waited
   behind aged backlogs.
-- **Between jobs and measurements** arrival order stays, with one addition: a
-  measurement also lets a later job go first when that job's effective priority
-  is higher than its own. A high measurement goes before other measurements,
-  never before a job queued earlier. Measurements age from their arrival.
+- **Between jobs and measurements** one order holds: effective priority, then
+  arrival. A measurement lets the jobs before it in that order go first, and no
+  others: a normal one waits for no low job, and one that has waited an hour is
+  high and waits only for high jobs that came before it. So it cannot be held
+  back for good, and the jobs it goes before come next. Measurements age from
+  their arrival and order among themselves the same way.
+- **A waiting measurement changes nothing about the order in a lane,** and no
+  job ever waits for one that is still queued, which is what rules out a
+  deadlock. Two earlier rules, under which it waited for every job queued before
+  it, or put those first in their lane, let one session's stream of urgent jobs,
+  or a long backlog, hold up everybody.
 - **`--drain` bounds only the wait for running jobs,** from when no queued job
   goes before the measurement any more. Counted from its arrival, as today, a
   measurement behind a backlog longer than the drain gives up every time, and
   loses its place. Its wait in the queue stops nobody: jobs keep starting until
   it takes the lock.
-- **While a measurement waits,** the jobs of a lane that go before the first one
-  in line, and those that were asked for as high, go before the lane's other
-  jobs; the usual order holds within each group. Otherwise a low job that the
-  measurement waits for could be passed by later normal ones until ageing lifts
-  it. High ones are in the first group so that an urgent job never waits for the
-  whole backlog in front of a measurement. No job ever waits for a measurement
-  that is still queued, which is what rules out a deadlock.
 - Ranks move with time, so two readers can disagree for an instant. Admissions
   are serialized under `budget.lock`, so the worst case is one job overtaking
   another as it ages; it must never leave both waiting.
