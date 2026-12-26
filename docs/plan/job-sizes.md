@@ -124,11 +124,17 @@ it. `gatr priority ID LEVEL` changes that of a waiting job or measurement.
   interval is a constant, 60 minutes: simulated with 20, urgent jobs waited
   behind aged backlogs.
 - **Between jobs and measurements** one order holds: effective priority, then
-  arrival. A measurement lets the jobs before it in that order go first, and no
-  others: a normal one waits for no low job, and one that has waited an hour is
-  high and waits only for high jobs that came before it. So it cannot be held
-  back for good, and the jobs it goes before come next. Measurements age from
-  their arrival and order among themselves the same way.
+  the time each one ages from. For a measurement that is its arrival, for a job
+  its arrival or its session's last service, whichever is later. A measurement
+  lets the jobs before it in that order go first, and no others: a normal one
+  waits for no low job, one that has waited an hour is high, and a session that
+  was served after it arrived no longer holds it back with older jobs. By the
+  job's arrival alone, a few sessions that each keep an old job behind their
+  urgent ones would hold it back for good. Measurements order among themselves
+  the same way.
+- **An urgent job also waits for each measurement that ranks before it,** so for
+  every earlier one that has risen to high. Measurements have no order between
+  sessions, as they are few.
 - **A waiting measurement changes nothing about the order in a lane,** and no
   job ever waits for one that is still queued, which is what rules out a
   deadlock. Two earlier rules, under which it waited for every job queued before
