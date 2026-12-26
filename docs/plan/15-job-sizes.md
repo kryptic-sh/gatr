@@ -139,11 +139,40 @@ is still on v0.1.1.
 3. Priority: ordering, ageing, `gatr priority`, the rule for measurements.
 4. Fairness between sessions and the memory limit.
 5. The GPU lock ([phase 09](09-gpu-lock.md)).
-6. `status`, the waiting messages and the README rewrite around all of it.
+6. `status` and the waiting messages. Each slice keeps the README true as it
+   goes.
+7. The README and the docs, below: a move first, then the rewrite. Before the
+   release, since crates.io shows the README of the published version.
 
-Then the release, the upgrade of every machine, and last the global agent rules
-in the dotfiles repository, drafted with that session on 2026-12-26: rules that
-name `--size` break an older `gatr`.
+Then the release, the upgrade of every machine, the website page, and last the
+global agent rules in the dotfiles repository, drafted with that session on
+2026-12-26: rules that name `--size` break an older `gatr`.
+
+## README, docs and website
+
+Asked for by the owner on 2026-12-26, with infr's README (`af6abd916` there) as
+the model: a short landing page, with the reference in `docs/`.
+
+- **README**, about 200 lines instead of 570: what `gatr` is in two sentences, a
+  line of links, a quick start (install, then a job of each size, `--priority`,
+  `--gpu`, `perf`, `status`, `mode`), highlights that each link to their doc,
+  the table of sizes, the rules to paste for an agent, the limits per platform
+  in brief, a few benchmark figures, a list of the docs, the license.
+- **Reference moved out**, one topic per file, listed in `docs/README.md`: the
+  commands with the environment variables and exit statuses; sizes, limits,
+  priority and fairness; low compute mode; the GPU lock; running commands on
+  Windows; installation; benchmarks. What `docs/design.md` and
+  `docs/platforms.md` already own stays there and is linked. `AGENTS.md` names
+  where the exit statuses and the variables are tabled, so it follows the move.
+- Every statement is checked against the code of the release, and every example
+  is run. Benchmark figures are measured again under `gatr perf` or keep the
+  version they were taken with.
+- **Website**, `content/gatr.html` in the `kryptic-sh.github.io` repository,
+  once v0.3.0 is out. It predates the job budget: it says that any number of
+  jobs run at once and that low compute pins them to 2 CPUs, and knows neither
+  the queue nor the limits. Bring the example, the cards, the commands, the exit
+  statuses and the install section up to v0.3.0, and gatr's line on the home
+  page if it no longer fits. Then check the live page.
 
 ## Tests
 
