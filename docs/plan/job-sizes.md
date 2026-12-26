@@ -85,25 +85,35 @@ it. `gatr priority ID LEVEL` changes that of a waiting job or measurement.
   running is stopped or slowed for one that waits.
 - **Fair between sessions:** among waiters of the same effective priority, the
   one whose session has the fewest jobs running in the lane goes first, then the
-  one whose session was served longest ago in it (never, before any time), then
-  arrival. So a session that queues ten jobs does not hold up one that queues
-  its first, also where a lane has one slot and nobody has a job running as it
-  frees. Work without a session id counts by repository. With nobody else
+  one whose session was served longest ago in it. A service older than
+  `PRIORITY_AGE` counts as none, and between two without one, the one whose
+  ageing began first goes first. Within a session, the priority that was asked
+  for decides before arrival, so its urgent job does not wait behind its own
+  aged backlog. So a session that queues ten jobs does not hold up one that
+  queues its first, also where a lane has one slot and nobody has a job running
+  as it frees. Work without a session id counts by repository. With nobody else
   waiting, a session may use everything.
 - **When a session was last served** in each lane is kept in one small file,
-  written under `budget.lock` as a job is admitted. Old lines are dropped then.
-  A missing or damaged file means that nobody was served.
+  written under `budget.lock` as a job is admitted. Lines older than
+  `PRIORITY_AGE` are dropped then. A missing or damaged file means that nobody
+  was served.
 - **Ageing:** a waiter's effective priority rises one level for every
   `PRIORITY_AGE`, up to high, counted from its arrival or from when its session
   was last served in the lane, whichever is later. So a session that gets
   nothing rises until it is served, and the rest of a long backlog does not
   outrank newcomers just by being long. A session that keeps queueing normal
   work can hold back its own low jobs, and only those. The interval is a
-  constant, 20 minutes to start with.
+  constant, 60 minutes: simulated with 20, urgent jobs waited behind aged
+  backlogs.
 - **Between jobs and measurements** arrival order stays, with one addition: a
   measurement also lets a later job go first when that job's effective priority
   is higher than its own. A high measurement goes before other measurements,
   never before a job queued earlier. Measurements age from their arrival.
+- **`--drain` bounds only the wait for running jobs,** from when no queued job
+  goes before the measurement any more. Counted from its arrival, as today, a
+  measurement behind a backlog longer than the drain gives up every time, and
+  loses its place. Its wait in the queue stops nobody: jobs keep starting until
+  it takes the lock.
 - **While a measurement waits,** a job that does not go before the first one in
   line also waits behind the jobs of its lane that do. Otherwise a low job that
   the measurement waits for could be passed by later normal ones until `--drain`

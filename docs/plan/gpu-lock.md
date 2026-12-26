@@ -36,8 +36,10 @@ once.
 - **Order:** GPU jobs go among themselves by the queue's rank, across lanes. One
   does not start while a conflicting GPU job that ranks before it waits for its
   card, so a job that needs every card is not passed forever by jobs that need
-  one. One that waits only for the GPU holds up no other job in its lane, and
-  one that waits for a lane slot holds up no card.
+  one. One that waits only for the GPU holds up no other job in its lane. One
+  that waits for a lane slot holds up no card, unless it is the first in its
+  lane: then it holds back lower-ranked jobs that want its card, or two streams
+  of jobs could take the slot and the card in turns and starve it.
 - **Measurements** already run alone, so they need no flag, and wait for a
   running GPU job as for any other.
 - **Low compute mode refuses GPU jobs** with `exit::LOW_COMPUTE`, and one still
