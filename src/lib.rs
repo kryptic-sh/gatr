@@ -11,6 +11,7 @@ mod gate;
 mod identity;
 mod limit;
 mod log;
+mod memory_limit;
 mod mode;
 mod queue;
 #[cfg(any(windows, test))]

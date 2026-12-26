@@ -1,5 +1,6 @@
 //! Linux: CPU affinity and I/O priority, and the processes found through
-//! `/proc`, for low compute mode; and the filesystem the state lives on.
+//! `/proc`, for low compute mode; the filesystem the state lives on; and the
+//! machine's memory.
 
 use std::fs;
 use std::io;
@@ -53,6 +54,31 @@ pub fn network_fs(path: &Path) -> io::Result<Option<String>> {
     // Truncated on purpose: every magic number is 32 bits wide, and the field
     // is a signed `long` on 64-bit targets.
     Ok(network_kind(stat.f_type as u32).map(str::to_owned))
+}
+
+/// The machine's physical memory in bytes, less what the kernel keeps for
+/// itself: `MemTotal` of `/proc/meminfo`.
+///
+/// A container's or a service's cgroup limit is not seen, unless the container
+/// puts a `meminfo` of its own there (LXCFS does). `memory.max` is left out on
+/// purpose: it belongs to the calling process's cgroup and may be set on any
+/// of its ancestors, while callers in different cgroups share one state
+/// directory and have to agree on the machine's size.
+pub fn total_memory() -> io::Result<u64> {
+    parse_mem_total(&fs::read_to_string("/proc/meminfo")?).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "/proc/meminfo has no usable MemTotal line",
+        )
+    })
+}
+
+/// The `MemTotal` of a `/proc/meminfo` text, in bytes. The kernel writes it in
+/// units of 1024 bytes, which it calls `kB`; any other unit, and 0, is refused.
+fn parse_mem_total(meminfo: &str) -> Option<u64> {
+    let value = meminfo.lines().find_map(|l| l.strip_prefix("MemTotal:"))?;
+    let kib: u64 = value.trim().strip_suffix(" kB")?.trim_end().parse().ok()?;
+    kib.checked_mul(1024).filter(|&bytes| bytes > 0)
 }
 
 /// The CPUs thread `tid` (this thread for `None`) may run on, ascending.
@@ -311,5 +337,41 @@ mod tests {
         assert!(!fdinfo_holds_flock(open, 118427));
         let posix = "lock:\t1: POSIX  ADVISORY  WRITE 2929477 00:2d:118427 0 EOF\n";
         assert!(!fdinfo_holds_flock(posix, 118427));
+    }
+
+    #[test]
+    fn this_machine_has_a_plausible_amount_of_memory() {
+        let total = total_memory().unwrap();
+        assert!(total > 128 << 20, "{total} bytes");
+    }
+
+    #[test]
+    fn the_total_is_read_from_meminfo_in_bytes() {
+        let meminfo = "MemTotal:       63330860 kB\n\
+                       MemFree:        13285220 kB\n\
+                       MemAvailable:   46518548 kB\n";
+        assert_eq!(parse_mem_total(meminfo), Some(63_330_860 * 1024));
+        // Not only as the first line.
+        let later = "MemFree:        13285220 kB\nMemTotal:           2048 kB\n";
+        assert_eq!(parse_mem_total(later), Some(2048 * 1024));
+    }
+
+    #[test]
+    fn a_damaged_meminfo_gives_no_total() {
+        for damaged in [
+            "",
+            "MemFree:        13285220 kB\n",
+            "MemTotal:",
+            "MemTotal:       kB\n",
+            "MemTotal:       63330860\n",
+            "MemTotal:       63330860 MB\n",
+            "MemTotal:       -63330860 kB\n",
+            "MemTotal:       6333x860 kB\n",
+            "MemTotal:       0 kB\n",
+            // More bytes than 64 bits hold.
+            "MemTotal:       18446744073709551615 kB\n",
+        ] {
+            assert_eq!(parse_mem_total(damaged), None, "{damaged:?}");
+        }
     }
 }

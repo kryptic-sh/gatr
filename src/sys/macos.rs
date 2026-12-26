@@ -1,5 +1,6 @@
 //! macOS: background scheduling, and the processes found through libproc,
-//! for low compute mode; and the filesystem the state lives on.
+//! for low compute mode; the filesystem the state lives on; and the machine's
+//! memory.
 //!
 //! Not run locally: CI's macOS runner is the only verification.
 
@@ -59,6 +60,31 @@ pub fn network_fs(path: &std::path::Path) -> io::Result<Option<String>> {
         .map(|&c| c as u8)
         .collect();
     Ok(Some(String::from_utf8_lossy(&name).into_owned()))
+}
+
+/// The machine's physical memory in bytes (`hw.memsize`).
+pub fn total_memory() -> io::Result<u64> {
+    let mut total = 0u64;
+    let mut len = size_of_val(&total);
+    // SAFETY: the name is NUL-terminated; `total` is writable for the `len`
+    // bytes passed, and sysctlbyname writes no more than that; a null new
+    // value of length 0 changes nothing.
+    let ret = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&raw mut total).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len != size_of_val(&total) {
+        return Err(io::Error::other("hw.memsize is not a 64-bit value"));
+    }
+    Ok(total)
 }
 
 /// A file's identity: its device and inode.
@@ -274,5 +300,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(network_fs(dir.path()).unwrap(), None);
         assert!(network_fs(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn this_machine_has_a_plausible_amount_of_memory() {
+        let total = total_memory().unwrap();
+        assert!(total > 128 << 20, "{total} bytes");
     }
 }

@@ -1,7 +1,7 @@
 //! Windows: a detached holder, a console control handler while a command
 //! runs, the job objects that keep a job's entry alive and carry low compute
-//! mode's limits, the kind of drive the state lives on, and where the Windows
-//! directory is.
+//! mode's limits, the kind of drive the state lives on, where the Windows
+//! directory is, and the machine's memory.
 //!
 //! Not run locally: CI's windows runner is the only verification.
 
@@ -30,7 +30,9 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectBasicLimitInformation, OpenJobObjectW, QueryInformationJobObject,
     SetInformationJobObject,
 };
-use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+use windows_sys::Win32::System::SystemInformation::{
+    GetSystemWindowsDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetProcessAffinityMask, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
 };
@@ -417,6 +419,21 @@ pub fn windows_directory() -> io::Result<PathBuf> {
     Ok(PathBuf::from(OsString::from_wide(dir)))
 }
 
+/// The machine's physical memory in bytes, less what the firmware and drivers
+/// keep from Windows.
+pub fn total_memory() -> io::Result<u64> {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `status` is a writable MEMORYSTATUSEX whose `dwLength` holds its
+    // size, as GlobalMemoryStatusEx requires.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(status.ullTotalPhys)
+}
+
 /// A command's exit code, all 32 bits of it.
 pub fn exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(crate::exit::USAGE.into())
@@ -469,5 +486,11 @@ mod tests {
         assert_eq!(network_fs(dir.path()).unwrap(), None);
         // Relative to the current directory, which is local too.
         assert_eq!(network_fs(Path::new(".")).unwrap(), None);
+    }
+
+    #[test]
+    fn this_machine_has_a_plausible_amount_of_memory() {
+        let total = total_memory().unwrap();
+        assert!(total > 128 << 20, "{total} bytes");
     }
 }
