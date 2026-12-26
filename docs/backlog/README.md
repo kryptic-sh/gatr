@@ -10,11 +10,13 @@ deletes its file and its line.
 - [The lock does not reach every process on a machine](lock-reach.md)
 - [Settle where the publish secrets live](publish-secrets-home.md)
 - [Answer the refactor plan's questions](refactor-plan-decisions.md)
+- [Release the fix for the entries that stay behind](release-ended-entries.md)
 - [Three BiDi marks reach the terminal](sanitize-bidi-marks.md)
 
 ## Next
 
-- [Bring the website's page up to v0.3.0](website-page.md)
+- [One import per line](one-import-per-line.md)
+- [The README does not say that some agents need GATR_SESSION](session-variable-in-readme.md)
 - [Finish the parked memory cap](memory-cap-parked.md)
 
 ## Locking, queueing and jobs
@@ -45,5 +47,6 @@ deletes its file and its line.
 ## CI, packaging and tests
 
 - [CI's verdicts can miss a skipped or failed job](ci-verdict-gaps.md)
+- [Update actions/download-artifact to v8](download-artifact-major.md) (#2)
 - [A help test misses `limit`, and `ci.yml` fails prettier](help-test-and-ci-format.md)
 - [The `.deb` declares the wrong glibc](linux-packages.md)
