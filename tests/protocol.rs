@@ -3413,8 +3413,7 @@ fn cpu_count(own: &BTreeMap<String, String>) -> usize {
     }
 }
 
-/// The default limit of the medium lane on `cpus` CPUs, as the README gives
-/// it.
+/// The default limit of the medium lane on `cpus` CPUs with enough memory.
 fn default_medium_limit(cpus: usize) -> usize {
     (shared_of(cpus) / 4).max(1)
 }

@@ -55,7 +55,7 @@
 //!   each kind of each such session.
 //!
 //! The names of cards are on trust, as priorities are: a session that made up a
-//! name for each job would never wait for its turn behind another's.
+//! name for each job would count as new each time, and go ahead of its turn.
 //!
 //! A job never waits for a measurement that is itself still waiting. Jobs wait
 //! only for jobs, in one order, so the first of them waits for no other waiter

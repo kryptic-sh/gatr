@@ -15,16 +15,17 @@ deletes its file and its line.
 ## Next
 
 - [Finish the parked memory cap](memory-cap-parked.md)
-- [Release the damaged-record CPU fix](release-record-cpus-fix.md)
 
 ## Locking, queueing and jobs
 
 - [Confirm the harness markers gatr reads](agent-harness-markers.md)
 - [A process stopped inside a mutex blocks every job](budget-mutex-stall.md)
 - [Two ways a nested job goes wrong](nested-jobs.md)
+- [Three requests from the sessions](session-requests.md)
 
 ## CPU limits and low compute mode
 
+- [Lower the GPU priority of jobs during a game](gpu-priority.md)
 - [`gatr mode normal` leaves macOS jobs in the background band](macos-background-band.md)
 
 ## Windows
@@ -36,7 +37,7 @@ deletes its file and its line.
 
 ## Checks not made yet
 
-- [Benchmark gatr on Windows and macOS](benchmarks-other-oses.md)
+- [Benchmark gatr again, and on Windows and macOS](benchmarks-other-oses.md)
 - [Check what no test or real run has exercised](unchecked-behaviour.md)
 - [Check on a Windows machine what CI's tests do not](windows-unchecked.md)
 
@@ -44,4 +45,4 @@ deletes its file and its line.
 
 - [CI's verdicts can miss a skipped or failed job](ci-verdict-gaps.md)
 - [A help test misses `limit`, and `ci.yml` fails prettier](help-test-and-ci-format.md)
-- [The `.deb` declares the wrong glibc, and README an ARM `.apk`](linux-packages.md)
+- [The `.deb` declares the wrong glibc](linux-packages.md)
