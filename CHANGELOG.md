@@ -8,13 +8,17 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-27
+
 ### Fixed
 
 - A job that ended while another `gatr` looked at the running jobs
   (`gatr status`, or a job waiting in the queue) could leave its entry behind,
   until the next measurement or `gatr clean` removed it. Such entries held
-  nobody up, but added to the `stale` count in `gatr status`. An older `gatr`
-  running beside this one can still cause it, though less often.
+  nobody up, but added to the `stale` count in `gatr status`. To be rid of them,
+  upgrade every copy of `gatr` on the machine: jobs of an older one can leave
+  entries behind as before, and while one runs, jobs of this version can too,
+  though rarely.
 
 ## [0.3.0] - 2026-12-26
 
@@ -409,7 +413,8 @@ wrapper `agent-lock.ps1` with one native binary for Linux, macOS and Windows.
     keep niceness 19 (Unix), the background band (macOS) and the parallelism
     caps already in their environment until they end.
 
-[Unreleased]: https://github.com/kryptic-sh/gatr/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/kryptic-sh/gatr/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/kryptic-sh/gatr/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/kryptic-sh/gatr/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/kryptic-sh/gatr/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/kryptic-sh/gatr/compare/v0.1.1...v0.1.2
