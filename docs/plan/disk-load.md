@@ -48,21 +48,28 @@ few declarations of our own in `src/sys/macos.rs`.
   medium or large job runs. Small jobs, nested jobs and work inside a
   measurement never are. With no medium or large job running, the next one
   always starts.
-- **When:** the disk is busy while the latency and the depth are both over their
-  thresholds, for a whole window. It is free again below lower ones, or at once
-  when the pressure is low. The first values, from one saturated disk only: 5 ms
-  and 2 requests over 10 s on an SSD, 75 ms on a spinning disk; free below 2.5
-  ms or 1 request for 5 s. Slice 2 sets them from slice 1's readings.
-- **For how long:** a hold ends after 5 minutes at the latest, whatever the disk
-  does, so that a load from outside `gatr` blocks nobody, and a measurement
-  queued behind a held job is delayed by no more. After a job was let in on a
-  busy disk, the next waits a while, so that its load shows first.
-- **The order stands:** a held job keeps its place, and later ones do not pass
-  it in its lane.
+- **When:** a job that could start now, and that the rule above may hold, reads
+  the disk first. It is held while the disk is busy: the mean latency and the
+  mean depth of its looks, over the last 10 s or as many as it has, are both
+  over their thresholds. So it starts at once on a free disk, and a short spike
+  costs it a few seconds. First values: 5 ms and 2 requests on an SSD, 75 ms and
+  2 on a spinning disk (`queue/rotational`).
+- **Low pressure lets it start:** where the system tells `io some avg10` and it
+  is under 10%, hardly anybody waits for the disk, whatever its latency.
+- **For how long:** 5 minutes at most in all for one job, whatever the disk
+  does, so that a load from outside `gatr` blocks nobody. A job that a queued
+  measurement lets go first is not held at all, or several of them would delay
+  it one after the other.
+- **One at a time:** on a busy disk, a job also waits until the last medium or
+  large job let in has run for 10 s, so that its load shows first.
+- **The order stands:** a held job keeps its place in its lane and its claim on
+  a card, and later ones do not pass it.
+- **A missing look** (a counter that wrapped, a disk that vanished) counts for
+  nothing. Without any look in the window the job starts.
 - **A switch:** `gatr limit disk off` and `on`, beside the other limits.
-- **No daemon:** a waiter keeps its own readings between looks. A new job needs
-  two looks a second apart only if the pressure is not low and another medium or
-  large job runs. No reading is taken while `budget.lock` is held.
+- **No daemon, and no lock held:** a waiter keeps its own readings. No reading
+  is taken while `gate` or `budget.lock` is held, nor by a job that has to wait
+  for something else anyway.
 
 ## Slices
 
@@ -71,10 +78,9 @@ few declarations of our own in `src/sys/macos.rs`.
    whole disk, as swap on another partition slows a job too. The other systems
    show only the free space
    ([what the reading leaves out](../platforms.md#the-disk)).
-2. **Hold, Linux.** What a waiter does with one missing look, as when a 32-bit
-   counter wraps (about once a day at 50 requests in flight). The verdict, the
-   wait at admission, its reason in the log, `status` and `--json`, the switch,
-   and the thresholds.
+2. **Hold, Linux.** The rules above: the verdict, the wait at admission, its
+   reason in the log, `status` and `--json`, and the switch. The thresholds
+   stand in one place, for the real run below to settle.
 3. **Free space, every system.** A medium or large job that starts below a
    minimum warns, and `status` says so. It holds nobody: space may never come
    back by itself.
@@ -86,8 +92,8 @@ few declarations of our own in `src/sys/macos.rs`.
 ## Tests
 
 - The verdict is a pure function of readings and time: both thresholds, the
-  window, the release, the end of a hold, a counter that wraps or goes back, a
-  disk that vanishes.
+  window, the end of a hold, a counter that wraps or goes back, a disk that
+  vanishes.
 - The binary reads its figures from a test variable (`GATR_TEST_…`), so that a
   case can make the disk busy and free: a large job is held and then starts, a
   small one is not, the only job is not, a hold ends by time, a measurement
