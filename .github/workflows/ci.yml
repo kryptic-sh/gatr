@@ -95,6 +95,9 @@ jobs:
       needs.changes.outputs.rust == 'true' || needs.changes.outputs.deps ==
       'true'
     runs-on: ubuntu-latest
+    env:
+      # The checkout is on a disk here, so the test that reads it must not skip.
+      GATR_TEST_REQUIRE_DISK: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The leak guard looks for files newer than this under the real state

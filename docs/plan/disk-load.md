@@ -19,8 +19,10 @@ Research of 2026-12-27, with two one-minute samples of a saturated NVMe disk:
   the disk is free.
 - **Utilisation is no better:** it counts any request in flight, so it stands at
   100% on a parallel disk with room to spare.
-- **Latency and queue depth** say most: the mean time of a request, and how many
-  are in flight on average, from two looks at the disk's counters.
+- **Latency and queue depth** say most: the mean time of the requests that
+  finished between two looks at the disk's counters, and how many are in flight,
+  as the mean of the two looks. The depth cannot be worked out from the times
+  ([why](../platforms.md#the-disk)), so one pair of looks is noisy.
 - **I/O priority is no way out:** an NVMe disk usually has the scheduler `none`,
   which ignores it, and `io.max` needs a controller that systemd did not
   delegate to the user on the Arch machine checked (2026-12-24).
@@ -28,7 +30,7 @@ Research of 2026-12-27, with two one-minute samples of a saturated NVMe disk:
 
 | System  | Source                                    | Open                                                             |
 | ------- | ----------------------------------------- | ---------------------------------------------------------------- |
-| Linux   | `/proc/diskstats`, by the path's device   | btrfs and stacked devices; none on tmpfs or a network filesystem |
+| Linux   | `/proc/diskstats`, by the path's disk     | btrfs and stacked devices; none on tmpfs or a network filesystem |
 | Windows | `IOCTL_DISK_PERFORMANCE`                  | whether a standard user may; units; the counters can be off      |
 | macOS   | IOKit, `IOBlockStorageDriver` total times | whether Apple Silicon's own SSD fills them in; needs `extern`s   |
 
@@ -64,12 +66,15 @@ few declarations of our own in `src/sys/macos.rs`.
 
 ## Slices
 
-1. **Read and show, Linux.** `src/disk.rs` with the reading, its device and its
-   verdict; the per-OS part in `src/sys/`. `gatr status` and `--json` show the
-   latency, the depth and the free space of the disk it is asked on. The others
-   say "not measured".
-2. **Hold, Linux.** The wait at admission, its reason in the log, `status` and
-   `--json`, the switch, and the thresholds.
+1. **Read and show, Linux:** done. `gatr status` and `--json` show the latency,
+   the depth and the free space of the disk it is asked on (`src/disk.rs`): the
+   whole disk, as swap on another partition slows a job too. The other systems
+   show only the free space
+   ([what the reading leaves out](../platforms.md#the-disk)).
+2. **Hold, Linux.** What a waiter does with one missing look, as when a 32-bit
+   counter wraps (about once a day at 50 requests in flight). The verdict, the
+   wait at admission, its reason in the log, `status` and `--json`, the switch,
+   and the thresholds.
 3. **Free space, every system.** A medium or large job that starts below a
    minimum warns, and `status` says so. It holds nobody: space may never come
    back by itself.

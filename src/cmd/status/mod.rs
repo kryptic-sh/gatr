@@ -1,6 +1,6 @@
 //! `gatr status`: whether a new job would start now, the mode, the measurement
-//! lock, the lanes, the graphics cards, the running jobs and the queue of
-//! waiters. [`Report`] is what `--json` prints, and `text.rs` draws it for a
+//! lock, the lanes, the graphics cards, the disk, the running jobs and the queue
+//! of waiters. [`Report`] is what `--json` prints, and `text.rs` draws it for a
 //! reader who may know nothing of `gatr`. It changes nothing.
 //!
 //! What a job would wait for is decided by [`look`], as its admission is, and
@@ -12,6 +12,7 @@
 mod text;
 
 use std::io::{self, Write};
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -20,6 +21,7 @@ use serde::Serialize;
 use super::enclosing::{Enclosing, Outer};
 use super::{Status, paths};
 use crate::budget::{self, Look, Machine, Waiting, look, read_limit_quietly};
+use crate::disk::{self, Reading};
 use crate::exit;
 use crate::gate::{JobState, JobView, gate_held, holder, refused_in, scan_jobs_quietly};
 use crate::gpu::{CardName, Gpu};
@@ -285,6 +287,28 @@ struct QueueEntry {
     record: Option<Owner>,
 }
 
+/// The disk of the directory that `gatr status` runs in.
+#[derive(Serialize)]
+struct DiskView {
+    /// The mean time a read or write took; `None` when none finished, or not
+    /// measured.
+    latency_ms: Option<f64>,
+    /// The requests in flight, a mean; `None` when not measured.
+    requests_in_flight: Option<f64>,
+    /// `None` when not known.
+    free_bytes: Option<u64>,
+}
+
+impl From<Reading> for DiskView {
+    fn from(Reading { load, free_bytes }: Reading) -> Self {
+        Self {
+            latency_ms: load.and_then(|load| load.latency_ms),
+            requests_in_flight: load.map(|load| load.requests_in_flight),
+            free_bytes,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Report {
     /// When this was read (Unix seconds).
@@ -295,6 +319,7 @@ struct Report {
     lanes: Lanes,
     /// Every card first, then each card that a job has named.
     gpu: Vec<CardView>,
+    disk: DiskView,
     /// The caller's own first.
     jobs: Vec<JobEntry>,
     queue: Vec<QueueEntry>,
@@ -323,6 +348,9 @@ fn fail(what: &str, err: io::Error) -> Status {
 }
 
 fn report(paths: &Paths) -> Result<Report, Status> {
+    // Before the rest, which is then as fresh as it can be: it takes far less
+    // time than passes between the two looks at the disk.
+    let disk = DiskView::from(disk::read(Path::new(".")));
     let mode = read_mode(paths);
     let machine = Machine::with_cpus(cpu_count_outside(paths));
     // In this order: see the module doc.
@@ -379,6 +407,7 @@ fn report(paths: &Paths) -> Result<Report, Status> {
         perf,
         lanes,
         gpu,
+        disk,
         jobs,
         queue,
     })

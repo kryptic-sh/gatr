@@ -12,6 +12,8 @@
   older than 0.1.2 ignores `queue/`, so its `perf` can still jump queued jobs.
 - Network filesystem detection against a real NFS, SMB or FUSE mount: the tests
   use local directories, and `sys::linux::network_kind` magic numbers.
+- The disk in `gatr status` on a real btrfs, its subvolumes included: the tests
+  give `sys::linux::disk::mount_source` the text of a `mountinfo`.
 - How Claude Code, Codex and opencode kill a timed-out command (SIGTERM to the
   group? SIGKILL?). A job's inherited lock makes the answer matter less.
 - The oldest Linux kernel with `lock:` lines in `/proc/<pid>/fdinfo`, which job

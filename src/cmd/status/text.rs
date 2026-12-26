@@ -5,8 +5,8 @@
 use std::borrow::Cow;
 
 use super::{
-    CardView, EntryState, Inside, JobEntry, LaneView, NewJob, PerfState, QueueEntry, Report,
-    WaitsFor,
+    CardView, DiskView, EntryState, Inside, JobEntry, LaneView, NewJob, PerfState, QueueEntry,
+    Report, WaitsFor,
 };
 use crate::gpu::Gpu;
 use crate::mode::Mode;
@@ -25,6 +25,8 @@ const CARD_MAX_CHARS: usize = 16;
 const WHAT_MAX_CHARS: usize = 60;
 /// What a cut text ends with: ASCII, for a console of any code page.
 const CUT: &str = "...";
+
+const GIB: f64 = (1u64 << 30) as f64;
 
 /// A cell with nothing to say.
 const NONE: &str = "-";
@@ -60,6 +62,7 @@ pub(super) fn human(report: &Report) -> String {
             s.push_str(&card_line(view, report));
         }
     }
+    s.push_str(&disk_line(&report.disk));
     let (ended, running): (Vec<_>, Vec<_>) = report
         .jobs
         .iter()
@@ -281,6 +284,22 @@ fn card_line(view: &CardView, report: &Report) -> String {
         list("held", holders.collect()),
         list("wanted by", waiters.collect())
     )
+}
+
+/// `disk: 12.34 ms a request, 4.1 in flight, 219.4 GiB free`, or what of it is
+/// not measured.
+fn disk_line(disk: &DiskView) -> String {
+    let load = match (disk.latency_ms, disk.requests_in_flight) {
+        (_, None) => "load not measured".to_owned(),
+        (Some(ms), Some(in_flight)) => format!("{ms:.2} ms a request, {in_flight:.1} in flight"),
+        (None, Some(0.0)) => "no requests".to_owned(),
+        (None, Some(in_flight)) => format!("no request finished, {in_flight:.1} in flight"),
+    };
+    let free = disk.free_bytes.map_or_else(
+        || "free space not known".to_owned(),
+        |bytes| format!("{:.1} GiB free", bytes as f64 / GIB),
+    );
+    format!("disk: {load}, {free}\n")
 }
 
 fn job_row(job: &JobEntry, now: u64) -> [String; 10] {

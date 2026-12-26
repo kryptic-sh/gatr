@@ -1,8 +1,9 @@
 //! What differs between operating systems: detaching the `perf-acquire`
 //! holder, signal and console-control handling while a command runs, reading
 //! a command's exit status, the priority, CPU and process-listing calls a job's
-//! limits need, telling a network filesystem (`network_fs`), and the machine's
-//! memory (`total_memory`). The only module allowed `unsafe`.
+//! limits need, telling a network filesystem (`network_fs`), the machine's
+//! memory (`total_memory`), and a disk's counters (`Disk`) and free space
+//! (`free_space`). The only module allowed `unsafe`.
 
 #[cfg(unix)]
 mod unix;
@@ -17,7 +18,7 @@ pub use windows::*;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{network_fs, total_memory};
+pub use linux::{Disk, network_fs, total_memory};
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -35,4 +36,33 @@ pub fn network_fs(_path: &std::path::Path) -> std::io::Result<Option<String>> {
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn total_memory() -> std::io::Result<u64> {
     Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// What a disk has counted since some time in the past.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskCounters {
+    /// The reads that finished, and the time they took together.
+    pub reads: u64,
+    pub read_ms: u64,
+    /// The writes that finished, and the time they took together.
+    pub writes: u64,
+    pub write_ms: u64,
+    /// The requests in flight now.
+    pub in_flight: u64,
+}
+
+/// A disk whose counters can be read: none yet outside Linux.
+#[cfg(not(target_os = "linux"))]
+pub enum Disk {}
+
+#[cfg(not(target_os = "linux"))]
+impl Disk {
+    /// Always `None`: not measured.
+    pub fn of(_path: &std::path::Path) -> Option<Self> {
+        None
+    }
+
+    pub fn counters(&self) -> Option<DiskCounters> {
+        match *self {}
+    }
 }

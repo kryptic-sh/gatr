@@ -8,6 +8,14 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `gatr status` shows the disk of the directory it runs in, and `--json` has it
+  as `disk`: the mean time of a request (`latency_ms`), how many requests are in
+  flight (`requests_in_flight`) and the free space (`free_bytes`). It watches
+  the disk for a tenth of a second, so it takes that much longer. The first two
+  are measured on Linux only so far; macOS and Windows show the free space.
+
 ## [0.3.1] - 2026-12-27
 
 ### Fixed

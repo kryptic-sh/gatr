@@ -18,7 +18,9 @@ use windows_sys::Win32::Foundation::{
     SetHandleInformation, SetLastError, TRUE,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
+use windows_sys::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumePathNameW,
+};
 use windows_sys::Win32::System::Console::{
     CTRL_BREAK_EVENT, CTRL_C_EVENT, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
     STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
@@ -414,6 +416,26 @@ pub fn total_memory() -> io::Result<u64> {
     Ok(status.ullTotalPhys)
 }
 
+/// The bytes that this user may still write to the volume of directory `path`.
+pub fn free_space(path: &Path) -> io::Result<u64> {
+    let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: `wide_path` is NUL-terminated, `free` is writable, and
+    // GetDiskFreeSpaceExW takes null for each figure not asked for.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide_path.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(free)
+}
+
 /// A command's exit code, all 32 bits of it.
 pub fn exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(crate::exit::USAGE.into())
@@ -476,5 +498,13 @@ mod tests {
     fn this_machine_has_a_plausible_amount_of_memory() {
         let total = total_memory().unwrap();
         assert!(total > 128 << 20, "{total} bytes");
+    }
+
+    #[test]
+    fn the_free_space_of_a_directory_is_known() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(free_space(dir.path()).unwrap() > 0);
+        assert!(free_space(Path::new(".")).unwrap() > 0);
+        assert!(free_space(&dir.path().join("missing")).is_err());
     }
 }

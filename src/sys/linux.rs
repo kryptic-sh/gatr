@@ -1,6 +1,6 @@
 //! Linux: CPU affinity, cores and I/O priority, and the processes found
-//! through `/proc`, for a job's limits; the filesystem the state lives on; and
-//! the machine's memory.
+//! through `/proc`, for a job's limits; the filesystem the state lives on; the
+//! machine's memory; and, in `disk`, the counters of a path's device.
 
 use std::fs;
 use std::io;
@@ -10,6 +10,10 @@ use rustix::process::Pid;
 use rustix::thread::{CpuSet, sched_getaffinity, sched_setaffinity};
 
 use super::ProcInfo;
+
+mod disk;
+
+pub use disk::Disk;
 
 // ioprio_set(2) (include/uapi/linux/ioprio.h), fixed by the kernel ABI.
 const IOPRIO_WHO_PROCESS: libc::c_int = 1;

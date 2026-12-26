@@ -36,8 +36,43 @@ Windows nor the macOS arms: only CI checks them.
   `/sys/devices/system/cpu/cpu*/topology/thread_siblings_list`. Where that is
   missing, the desktop keeps the lowest CPUs without regard to cores.
 
+### The disk
+
+`gatr status` shows the load of the disk it runs on, from `/proc/diskstats`
+(`sys::linux::Disk`). Which fields it reads is said at `parse_diskstats`.
+
+- For a filesystem on a partition, the figures are those of the whole disk, as
+  requests to its other partitions, such as swap, slow it down as much. The disk
+  is the parent directory of the partition in sysfs; without sysfs, the
+  partition's own figures are used.
+- A device-mapper or md device (LVM, LUKS, RAID) has figures of its own, which
+  leave out other requests to the disks below it.
+- btrfs has no device number of its own, so its device is the source of its
+  mount. Of a btrfs over several devices that is one, and the others are not
+  seen. The lookup needs Linux 5.8 (`STATX_MNT_ID`).
+- ZFS, overlay, tmpfs and network filesystems name no block device as their
+  source, so their load is not measured.
+- A disk whose statistics are turned off (`queue/iostats` in sysfs) would look
+  idle, so its load is not measured.
+- The kernel prints the milliseconds as 32 bits, so those counters wrap: about
+  once a day on a disk with 50 requests in flight. The one reading across that
+  is not measured. They are whole milliseconds, so the latency can be off by up
+  to about 1 ms when only a few requests finished.
+- The requests in flight are the mean of the counts at the two looks, which is
+  noisy on a light load. The time that the finished requests took, over the time
+  between the looks, is no substitute, as requests can take longer than the
+  looks are apart. Against counts taken every 2 ms, over 250 windows of a tenth
+  of a second on a busy NVMe disk (2026-12-27), the mean of two looks was off by
+  3.3 requests on average and that quotient by 19.7: it gave 226 where 8 were in
+  flight, and 65 where 236 were.
+- The looks are a tenth of a second apart (`LOOKS_APART` in `src/disk.rs`). On
+  the same disk, latencies over a second were spread about as widely.
+
 ## Linux and macOS
 
+- The free space is what `statvfs` says an unprivileged user may use. A
+  filesystem that gives no size, such as `/proc`, has none. On macOS it is what
+  `statfs` says, as `statvfs` there counts blocks in 32 bits.
 - A child counts as part of a job only if it started no earlier than its parent
   (`limit::job_members`), so a parent's pid that is reused during the look does
   not adopt the children of another process.
@@ -51,6 +86,7 @@ Windows nor the macOS arms: only CI checks them.
 
 ## macOS
 
+- The load of a disk is not measured yet, only its free space.
 - A job's processes are its `gatr job`, every process that holds its entry lock
   through a descriptor that survives `exec`, and everything they started. So a
   process outside the job that opened the entry's lock file without
@@ -73,6 +109,7 @@ Windows nor the macOS arms: only CI checks them.
 
 ## Windows
 
+- The load of a disk is not measured yet, only its free space.
 - A `LockFileEx` lock is freed when the process that took it dies, though a
   child still holds an inherited handle
   (`a_lock_outlives_its_taker_only_on_unix`), which is why a job runs in a job

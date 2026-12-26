@@ -6,6 +6,7 @@
 mod budget;
 pub mod cli;
 mod cmd;
+mod disk;
 pub mod exit;
 mod gate;
 mod gpu;

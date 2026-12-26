@@ -485,8 +485,9 @@ RUSTFLAGS=-Zsanitizer=address RUSTDOCFLAGS=-Zsanitizer=address cargo +nightly te
   the lock protocol), `queue.rs` and `budget.rs` the locking, `rank.rs` and
   `turns.rs` the order of the waiters; `mode.rs` and `limit.rs` low compute and
   CPU limits; `share.rs` how the CPUs are divided between the desktop and the
-  job sizes; `src/sys/` the per-OS code and the only `unsafe` allowed in `src/`.
-  `tests/protocol.rs` drives the built binary.
+  job sizes; `disk.rs` the load and free space of a disk; `src/sys/` the per-OS
+  code and the only `unsafe` allowed in `src/`. `tests/protocol.rs` drives the
+  built binary.
 - A Linux run does not compile `src/sys/windows.rs`, `src/sys/macos.rs`,
   `tests/windows_spawn.rs` or the Windows and macOS `cfg` arms elsewhere: only
   CI checks them.

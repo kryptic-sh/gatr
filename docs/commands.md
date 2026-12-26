@@ -119,6 +119,7 @@ medium: 1 of 7 running (default), 0 waiting
 large: 1 of 1 running, 2 waiting
 gpu, every card: a job would wait; held for 36s by codex (session 8ab3e617) in acme/api
 gpu, card card0: a job would wait; held for 36s by codex (session 8ab3e617) in acme/api
+disk: 12.73 ms a request, 5.9 in flight, 218.9 GiB free
 jobs: 3 running, 0 stale
   YOURS  SIZE    PRIORITY  GPU         RUNS  WAITED  AGENT   SESSION   REPO      WHAT
   yes    large   normal    -           1m    0s      claude  5f0c91d2  acme/web  full test suite
@@ -145,6 +146,15 @@ From the top:
   and how many wait. `(default)` means that no limit is set.
 - **`gpu`**: only while a GPU job runs or waits. Whether a small job for that
   card would start now, who holds it, and who waits for it.
+- **`disk`**: the disk of the directory where `gatr status` runs, with all its
+  partitions: the mean time that a read or write took, how many requests were in
+  flight, and the space that you may still use on the filesystem there. The disk
+  is looked at twice, a tenth of a second apart, which is most of the time that
+  `gatr status` takes. The time is that of the requests which finished between
+  the looks, and can be off by up to about 1 ms when only a few did; the number
+  in flight is the mean of the two looks. Both vary from call to call. They are
+  [measured on Linux only](platforms.md#the-disk), and not on a filesystem
+  without a disk of its own; elsewhere it says `load not measured`.
 - **`jobs`**: one line for each running job, those of the session that asks
   first. `stale` counts what ended jobs left behind, which holds up nobody;
   [`gatr clean`](#gatr-clean) removes it.
@@ -160,15 +170,16 @@ characters are removed from what jobs recorded about themselves.
 control characters are escaped, not removed. Times are Unix seconds, `now` among
 them.
 
-| Field     | What it holds                                                                                                                                                                                                                                                                    |
-| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `new_job` | `small`, `medium`, `large` and `gpu`, each with `starts_now`, `waits_for`, `waiting_on` and `jobs_ahead`; and `inside`: null, or the job or measurement it would be part of, with `kind`, `id` and `left` (the caller has left that job: a new one still waits for measurements) |
-| `mode`    | `normal` or `low-compute`                                                                                                                                                                                                                                                        |
-| `perf`    | `state` (`free` when nobody holds the lock), `deadline` (when jobs stop waiting for it) and the holder's `record`                                                                                                                                                                |
-| `lanes`   | `medium` and `large`, each with its `limit`, the limit `set` or null, `running`, `waiting`, `over` (more run than it allows), `damaged` (its file), and `unreadable` (running jobs whose entry cannot be read; each counts in `running` as many times as the limit)              |
-| `gpu`     | a list, every card first: `card` (null for every card), `starts_now`, `waits_for`, `held_by` (`id` and `since`) and `waiting` (ids)                                                                                                                                              |
-| `jobs`    | a list: `id`, `state` (`running`, `stale` or `unknown`), `yours`, `size`, `priority` and `record`                                                                                                                                                                                |
-| `queue`   | a list: `id`, `position`, `kind` (`job` or `measurement`), `yours`, `stalled`, `waits_for`, `waiting_on`, `jobs_ahead`, `size`, `priority`, `effective_priority` (as waiting raised it), `since` and `record`                                                                    |
+| Field     | What it holds                                                                                                                                                                                                                                                                                               |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `new_job` | `small`, `medium`, `large` and `gpu`, each with `starts_now`, `waits_for`, `waiting_on` and `jobs_ahead`; and `inside`: null, or the job or measurement it would be part of, with `kind`, `id` and `left` (the caller has left that job: a new one still waits for measurements)                            |
+| `mode`    | `normal` or `low-compute`                                                                                                                                                                                                                                                                                   |
+| `perf`    | `state` (`free` when nobody holds the lock), `deadline` (when jobs stop waiting for it) and the holder's `record`                                                                                                                                                                                           |
+| `lanes`   | `medium` and `large`, each with its `limit`, the limit `set` or null, `running`, `waiting`, `over` (more run than it allows), `damaged` (its file), and `unreadable` (running jobs whose entry cannot be read; each counts in `running` as many times as the limit)                                         |
+| `gpu`     | a list, every card first: `card` (null for every card), `starts_now`, `waits_for`, `held_by` (`id` and `since`) and `waiting` (ids)                                                                                                                                                                         |
+| `disk`    | the disk of the directory it runs in: `latency_ms` (the mean time a read or write took, which can be off by up to about 1 ms when few finished; null too if none did), `requests_in_flight` (the mean of two looks) and `free_bytes` (that this user may still use); each a number, or null if not measured |
+| `jobs`    | a list: `id`, `state` (`running`, `stale` or `unknown`), `yours`, `size`, `priority` and `record`                                                                                                                                                                                                           |
+| `queue`   | a list: `id`, `position`, `kind` (`job` or `measurement`), `yours`, `stalled`, `waits_for`, `waiting_on`, `jobs_ahead`, `size`, `priority`, `effective_priority` (as waiting raised it), `since` and `record`                                                                                               |
 
 `waiting_on` is the id of what is in the way, if it has one. `jobs_ahead` counts
 the waiting jobs that go first. `waits_for` is null if nothing is in the way, or

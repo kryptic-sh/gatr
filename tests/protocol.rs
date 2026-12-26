@@ -99,9 +99,9 @@
 //! Job sizes and lanes: `protocol/sizes.rs`. Priorities, the turns of the
 //! sessions and what a measurement waits for: `protocol/priority.rs`. The
 //! CPUs, priority and parallelism of a job: `protocol/cpus.rs`. GPU jobs:
-//! `protocol/gpu.rs`. What `status` and a waiting job tell an agent:
-//! `protocol/status.rs`. Switches of mode that overlap or are cut short:
-//! `protocol/switch.rs`.
+//! `protocol/gpu.rs`. The disk in `status`: `protocol/disk.rs`. What `status`
+//! and a waiting job tell an agent: `protocol/status.rs`. Switches of mode that
+//! overlap or are cut short: `protocol/switch.rs`.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -119,6 +119,8 @@ use status::queue_row;
 // Not in `tests/` itself, where cargo would build each as a test of its own.
 #[path = "protocol/cpus.rs"]
 mod cpus;
+#[path = "protocol/disk.rs"]
+mod disk;
 #[path = "protocol/gpu.rs"]
 mod gpu;
 #[path = "protocol/priority.rs"]
@@ -144,6 +146,9 @@ const TICK: Duration = Duration::from_millis(20);
 /// The memory `gatr` takes the machine to have, in bytes: so much, unless a
 /// test says otherwise, that the default limits follow the CPUs alone.
 const MEMORY: &str = "GATR_TEST_MEMORY_BYTES";
+/// What `gatr` takes the disk to be like: not measured, unless a test says
+/// otherwise, so that no `gatr status` takes the time to watch it.
+const DISK: &str = "GATR_TEST_DISK";
 const ROLE: &str = "GATR_TEST_ROLE";
 const DIR: &str = "GATR_TEST_M";
 const NAME: &str = "GATR_TEST_NAME";
@@ -560,6 +565,7 @@ impl Env {
             .env("GATR_DIR", &self.state)
             .env("GATR_POLL", POLL)
             .env(MEMORY, u64::MAX.to_string())
+            .env(DISK, "- - -")
             .env(DIR, &self.m)
             .env(BIN, env!("CARGO_BIN_EXE_gatr"))
             .env_remove("GATR_JOB_ID")
