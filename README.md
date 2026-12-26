@@ -191,7 +191,7 @@ Putting `gatr` in front of a command costs about a millisecond:
 
 Measured with `gatr` 0.1.0 on 2026-12-07, on Linux with a Ryzen 9 9950X3D; not
 measured since. On Linux, `gatr status` now also watches the disk, which takes a
-tenth of a second. The
+tenth of a second, and `gatr perf` does so for about 0.6 seconds. The
 [benchmarks](https://github.com/kryptic-sh/gatr/blob/main/docs/benchmarks.md)
 have the details.
 

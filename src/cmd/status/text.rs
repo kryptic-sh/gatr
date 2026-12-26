@@ -299,17 +299,17 @@ fn card_line(view: &CardView, report: &Report) -> String {
 /// not measured, whether the space is low, and what is wrong with its limit or
 /// that it is off.
 fn disk_line(disk: &DiskView) -> String {
-    let load = match (disk.latency_ms, disk.requests_in_flight) {
-        (_, None) => "load not measured".to_owned(),
-        (Some(latency_ms), Some(requests_in_flight)) => MeanLoad {
-            latency_ms,
-            at_least: false,
-            requests_in_flight,
-        }
-        .to_string(),
-        (None, Some(0.0)) => "no requests".to_owned(),
-        (None, Some(in_flight)) => format!("no request finished, {in_flight:.1} in flight"),
-    };
+    let load = disk.requests_in_flight.map_or_else(
+        || "load not measured".to_owned(),
+        |requests_in_flight| {
+            let load = MeanLoad {
+                latency_ms: disk.latency_ms,
+                at_least: false,
+                requests_in_flight,
+            };
+            load.to_string()
+        },
+    );
     let free = disk.free_bytes.map_or_else(
         || "free space not known".to_owned(),
         |bytes| format!("{} free", disk::human_bytes(bytes)),

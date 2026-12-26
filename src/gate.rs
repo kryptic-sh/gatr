@@ -1451,9 +1451,9 @@ impl Measurement {
     }
 
     /// Release and report: `status` (the measured command's), or
-    /// [`exit::LOST`] if the lock lapsed while it ran.
-    pub fn finish(self, status: i32) -> i32 {
-        let lapsed = self.lost();
+    /// [`exit::LOST`] if the lock had `lapsed` ([`lost`](Self::lost)) when the
+    /// command ended.
+    pub fn finish(self, status: i32, lapsed: bool) -> i32 {
         let id = self.id.clone();
         self.release();
         if lapsed {

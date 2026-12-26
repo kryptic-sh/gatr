@@ -14,8 +14,8 @@ SSD was 100% busy at about 30 MB/s, every job crawled, and more were let in.
 Research of 2026-12-27, with two one-minute samples of a saturated NVMe disk:
 
 - **Pressure (`/proc/pressure/io`) and utilisation are poor alarms**
-  ([why](../design.md#a-busy-disk)). Low pressure does show that the disk is
-  free.
+  ([why](../design.md#a-busy-disk)). Low pressure does show that hardly any task
+  waits for the disk.
 - **Latency and queue depth** say most: the mean time of the requests that
   finished between two looks at the disk's counters, and how many are in flight,
   as the mean of the two looks. The depth cannot be worked out from the times
@@ -83,8 +83,7 @@ few declarations of our own in `src/sys/macos.rs`.
 2. **Hold, Linux:** done, on by default until the real run below has decided
    ([how it works](../busy-disk.md), [why](../design.md#a-busy-disk)).
 3. **Free space, every system:** done ([low space](../busy-disk.md#low-space)).
-4. **Measurements** note the disk's load at their start and end, and `gatr perf`
-   says so if it was busy.
+4. **Measurements:** done ([what they say](../busy-disk.md#measurements)).
 5. **Windows**, then **macOS**, each checked on a real machine before it may
    hold a job.
 

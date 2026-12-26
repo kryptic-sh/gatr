@@ -102,9 +102,9 @@ and `serde_json` for the records; `rustix` on Unix; `windows-sys` on Windows;
 - **The load decides, not the pressure or the utilisation.** One blocked task on
   an idle machine can dominate `/proc/pressure/io` (a stray `find /` kept it
   near 60%), and it swung from 11% to 85% while the throughput of a saturated
-  disk stayed flat (2026-12-27). Low pressure does show that the disk is free.
-  Utilisation counts any request in flight, so it stands at 100% on a parallel
-  disk with room to spare.
+  disk stayed flat (2026-12-27). Low pressure does show that hardly any task
+  waits for the disk. Utilisation counts any request in flight, so it stands at
+  100% on a parallel disk with room to spare.
 - **Never on a guess.** What cannot be measured keeps no job waiting.
 - **A job goes by its own looks,** made while it waits. Declined: a daemon, or
   readings that the jobs share in a file, as every job would have to trust how
@@ -139,6 +139,21 @@ and `serde_json` for the records; `rustix` on Unix; `windows-sys` on Windows;
 - **No I/O priority or bandwidth limit instead.** An NVMe disk usually has the
   scheduler `none`, which ignores priorities, and `io.max` needs a controller
   that systemd does not hand to users everywhere.
+- **A [measurement](busy-disk.md#measurements) says the load and does not wait
+  for it.** The disk may stay busy for minutes, or for good by a load from
+  outside `gatr`, and every job would wait as long. The pressure does not count
+  here: it counts the tasks that wait, and the writes left behind by ended jobs
+  can go on without any. It can be low on a loaded disk: about 5% while three
+  readings at the start showed 7.7 to 11.6 ms a request and 4.6 to 8.4 in flight
+  (2026-12-27; jobs of others may have run then). The look at the start lies
+  inside the time that the expiry counts: that is minutes, with
+  [half an hour more](locking.md#a-measurement-that-takes-too-long) before
+  anybody goes past, and the look is to be the last thing before the command.
+  The one at the end comes before the lock is let go, or the next jobs would be
+  in it; what it saw is said after that, as a write to a stderr that nobody
+  reads can block. `perf-release` has none: it is a process of its own, perhaps
+  in another directory, and learns whether the lock is still held only in the
+  step that gives it back.
 - **[Low space](busy-disk.md#low-space) holds nobody:** it may never come back
   by itself. A job looks after its wait, not before, as others can fill the disk
   meanwhile. That is outside `gate` and `budget.lock`, but the job is registered

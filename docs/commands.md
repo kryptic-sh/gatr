@@ -65,14 +65,18 @@ wait for a while, but one that takes
 [much longer](locking.md#a-measurement-that-takes-too-long) no longer keeps them
 out.
 
+On Linux it also says how busy the disk is, just before the command starts and
+when it has ended, as the writes of earlier jobs can go on long after them. It
+does not wait for the disk ([what it says](busy-disk.md#measurements)).
+
 Build what you want to compare before you measure, under `gatr job`. The lock
 holds back what runs under `gatr`, not the desktop's own programs.
 
 ## `gatr perf-acquire`, `perf-extend`, `perf-release`
 
 For a measurement of several commands. `perf-acquire` takes the lock as `perf`
-does, prints an id once it has it, and exits; a process in the background keeps
-the lock.
+does, says how busy the disk is at the start, prints an id, and exits; a process
+in the background keeps the lock. `perf-release` says nothing of the disk.
 
 ```sh
 id=$(gatr perf-acquire --what "startup, A vs B" --expires 30)

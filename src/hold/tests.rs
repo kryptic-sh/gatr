@@ -13,7 +13,7 @@ const SEC: u64 = 1_000_000_000;
 const BUSY: Option<Busy> = Some(Busy {
     directory: Directory::Working,
     load: MeanLoad {
-        latency_ms: 20.0,
+        latency_ms: Some(20.0),
         at_least: false,
         requests_in_flight: 8.0,
     },

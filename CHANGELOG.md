@@ -27,6 +27,12 @@ and this project adheres to
   working directory, `CARGO_TARGET_DIR` or `TMPDIR`: less than 50 GiB, or less
   than 5% of the filesystem if that is lower. It runs all the same.
   `gatr status` marks low space too, and `--json` has it as `low` in `disk`.
+- `gatr perf` says on stderr how busy its disks are (Linux only so far), just
+  before it starts the command and when that has ended, and remarks at the start
+  if one is so busy that the numbers may suffer. The writes of earlier jobs can
+  go on for minutes after them. It does not wait for the disk, and the exit
+  status is still the command's, but each `gatr perf` takes about 0.6 seconds
+  longer. `gatr perf-acquire` says it at the start too.
 
 ## [0.3.1] - 2026-12-27
 

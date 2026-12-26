@@ -6,7 +6,9 @@ now waits for a while if its disk is busy and another medium or large job runs.
 The load of a disk is [measured on Linux only](platforms.md#the-disk) so far;
 where it is not measured, no job waits for it.
 
-No job waits for free space, but one [says when little is left](#low-space).
+No job waits for free space, but one [says when little is left](#low-space). A
+measurement never waits for the disk either, but
+[says how busy it is](#measurements).
 
 ## Which jobs wait
 
@@ -43,8 +45,9 @@ A disk is busy while both of these are over their threshold:
   many as it has. So a short spike costs a job a few seconds, and a free disk
   only the first look, a tenth of a second. Jobs that arrive together look one
   after the other.
-- No disk is busy if in less than 10% of the last 10 seconds at least one task
-  on the machine waited for a disk (`some avg10` in `/proc/pressure/io`).
+- For a job, no disk is busy if in less than 10% of the last 10 seconds at least
+  one task on the machine waited for a disk (`some avg10` in
+  `/proc/pressure/io`).
 - A disk that Linux does not call an SSD counts as spinning.
 - If no request finished between the two looks, those that were in flight have
   taken as long as the looks are apart, at least. That time counts then, so a
@@ -83,6 +86,39 @@ gatr: waiting: the disk of the working directory is busy (20.00 ms a request, 8.
 `gatr limit disk on` turns it on again. Without either it is on. If the file
 that keeps this is damaged, it is on, and `gatr status` says so.
 
+## Measurements
+
+The writes of a job can go on for minutes after it has ended, and slow down what
+is measured then. So `gatr perf` says what the load of its disks is, once the
+running jobs have finished and just before it starts the command, and again when
+the command has ended:
+
+```
+gatr: disk at the start: 20.00 ms a request, 8.0 in flight (the working directory); the disk of the working directory is busy, so the numbers may suffer
+gatr: disk at the end: 0.10 ms a request, 0.0 in flight (the working directory)
+```
+
+- The disks are those of the same directories as for a job, each once, with the
+  first directory that is on it. One whose load is not measured is left out, and
+  if none is measured, `gatr` says nothing.
+- The remark comes only at the start, if both figures of a disk are over
+  [their threshold](#when-a-disk-is-busy). Other than for a job, it does not
+  matter how many tasks wait for a disk: with the jobs ended there can be hardly
+  any, while the writes that they left behind still slow the command down.
+- The start is the mean of five looks and takes half a second, which the
+  `--expires` time includes. The end is one look, a tenth of a second, and thus
+  noisier. No job starts before this look is over, so what it shows is often the
+  command's own writes.
+- It only informs: the command runs whatever the disk is like, and its exit
+  status stays. To measure on a quiet disk, wait a while and run it again.
+- At the end it says so however the command ended, by a signal too. If the
+  measurement [lost its lock](locking.md#a-measurement-that-takes-too-long), it
+  says only that: its numbers are no use anyway.
+- `gatr perf-acquire` says the same at the start. `gatr perf-release` says
+  nothing of the disk, and neither does a `gatr perf` inside a measurement.
+
+`gatr limit disk off` does not change this.
+
 ## Low space
 
 A medium or large job says so if little space is left as it starts, for its
@@ -114,4 +150,6 @@ If one of them is on a network mount whose server is gone, that look can hang
 until the mount answers. It holds no lock then that every job needs, so other
 jobs go on. One that hangs while it waits loses its place once it
 [counts as stopped](locking.md#a-waiting-process-that-is-stopped). One that
-hangs as it starts counts as running, as it would if its command hung there.
+hangs as it starts counts as running, as it would if its command hung there. A
+measurement finds its disks before it queues, so one that hangs there holds
+nobody up.

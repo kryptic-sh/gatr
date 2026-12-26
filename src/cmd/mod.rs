@@ -3,6 +3,7 @@
 
 mod acquire;
 mod clean;
+mod disk_load;
 mod enclosing;
 mod job;
 mod limit;

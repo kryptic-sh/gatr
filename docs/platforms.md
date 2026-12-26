@@ -39,8 +39,10 @@ Windows nor the macOS arms: only CI checks them.
 ### The disk
 
 `gatr status` shows the load of the disk it runs on, and
-[jobs wait](busy-disk.md) for a busy one. It is read from `/proc/diskstats`
-(`sys::linux::Disk`). Which fields it reads is said at `parse_diskstats`.
+[jobs wait](busy-disk.md) for a busy one, and
+[measurements say](busy-disk.md#measurements) how busy theirs are. It is read
+from `/proc/diskstats` (`sys::linux::Disk`). Which fields it reads is said at
+`parse_diskstats`.
 
 - For a filesystem on a partition, the figures are those of the whole disk, as
   requests to its other partitions, such as swap, slow it down as much. The disk

@@ -23,6 +23,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use super::disk_load::DiskLoad;
 use super::{Status, ensure, refuse_inside_job, resolve, setup};
 use crate::cli::{HOLD_SUBCOMMAND, MeasureOpts};
 use crate::exit;
@@ -200,6 +201,7 @@ pub fn hold(opts: MeasureOpts) -> Result<Status, Status> {
             &[OsString::from("perf-acquire")],
         )
     };
+    let mut disks = DiskLoad::new();
     let measurement = Measurement::acquire(
         &paths,
         owner,
@@ -208,6 +210,9 @@ pub fn hold(opts: MeasureOpts) -> Result<Status, Status> {
         opts.expires.unwrap_or(PERF_EXPIRES_MIN),
         &|| gone.load(Ordering::SeqCst),
     )?;
+    // Not at the end: `perf-release` is another process, elsewhere maybe, and
+    // nobody reads what this one says by then.
+    disks.say_at_start();
 
     let ready = {
         let mut out = io::stdout().lock();

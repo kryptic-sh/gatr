@@ -3,10 +3,12 @@
 //! cannot be read is "not measured", never a guess.
 //!
 //! [`Watch`] looks at the disks of a job and judges by its looks whether one is
-//! busy; what `gatr` makes of that is in `hold.rs`. A disk is busy when both the
-//! mean latency and the mean number of requests in flight are over its
-//! [`Threshold`]: either alone is also high on a disk that keeps up. Low
-//! pressure ([`LOW_PRESSURE_PERCENT`]) overrules both.
+//! busy; what `gatr` makes of that is in `hold.rs`, and what a measurement says
+//! of it in `cmd/disk_load.rs`. A disk is busy when both the mean latency and the
+//! mean number of requests in flight are over its [`Threshold`]: either alone is
+//! also high on a disk that keeps up. For a job, low pressure
+//! ([`LOW_PRESSURE_PERCENT`]) overrules both; for a measurement it does not
+//! ([`Watch::look_anew`]).
 
 use std::fmt;
 use std::fs;
@@ -53,7 +55,7 @@ const SPINNING_THRESHOLD: Threshold = Threshold {
 };
 
 /// The share of the time in which some task waited for a disk below which no
-/// disk is busy, whatever its load: hardly anybody waits for it.
+/// disk is busy for a job, whatever its load: hardly anybody waits for it.
 const LOW_PRESSURE_PERCENT: f64 = 10.0;
 
 /// The variables that name a directory which a job writes much to, beside the
@@ -101,10 +103,11 @@ const NOT_MEASURED: Reading = Reading {
     space: None,
 };
 
-/// The mean load of a disk of which a latency is known, or the least it can be.
+/// The mean load of a disk.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeanLoad {
-    pub latency_ms: f64,
+    /// `None` when no request finished, and none is known to have taken long.
+    pub latency_ms: Option<f64>,
     /// `latency_ms` counts looks in which no request finished, with the least
     /// that those in flight have taken, so it can be more.
     pub at_least: bool,
@@ -113,16 +116,15 @@ pub struct MeanLoad {
 
 impl fmt::Display for MeanLoad {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            latency_ms,
-            at_least,
-            requests_in_flight,
-        } = self;
-        let at_least = if *at_least { "at least " } else { "" };
-        write!(
-            f,
-            "{at_least}{latency_ms:.2} ms a request, {requests_in_flight:.1} in flight"
-        )
+        let at_least = if self.at_least { "at least " } else { "" };
+        match (self.latency_ms, self.requests_in_flight) {
+            (Some(latency_ms), in_flight) => write!(
+                f,
+                "{at_least}{latency_ms:.2} ms a request, {in_flight:.1} in flight"
+            ),
+            (None, 0.0) => f.write_str("no requests"),
+            (None, in_flight) => write!(f, "no request finished, {in_flight:.1} in flight"),
+        }
     }
 }
 
@@ -290,10 +292,35 @@ impl Watch {
         Self { disks }
     }
 
-    /// Look at the disks, which takes [`LOOKS_APART`] where the load of one can
-    /// be measured, so for a caller that holds no lock. Returns the first that is
-    /// busy now, by this look and the earlier ones.
+    /// Look at the disks for a job, which takes [`LOOKS_APART`] where the load of
+    /// one can be measured, so for a caller that holds no lock. Returns the first
+    /// that is busy now, by this look and the earlier ones, unless the pressure is
+    /// low.
     pub fn look(&mut self) -> Option<Busy> {
+        let pressure_percent = self.take_loads();
+        if pressure_percent.is_some_and(|percent| percent < LOW_PRESSURE_PERCENT) {
+            return None;
+        }
+        self.first_busy()
+    }
+
+    /// Look at the disks for a measurement so many times, one after the other, and
+    /// go by the load in these looks alone. The pressure does not count: with the
+    /// jobs ended there can be nobody who waits for the disk, while the writes
+    /// they left behind still slow down what is measured.
+    pub fn look_anew(&mut self, looks: u32) -> Option<Busy> {
+        for disk in &mut self.disks {
+            disk.loads.clear();
+        }
+        for _ in 0..looks {
+            self.take_loads();
+        }
+        self.first_busy()
+    }
+
+    /// Take in the load that each disk has now. Returns the pressure, if it is
+    /// known.
+    fn take_loads(&mut self) -> Option<f64> {
         let sources: Vec<_> = self.disks.iter().map(|disk| &disk.source).collect();
         let mut loads = watch(&sources, |source| match source {
             Source::Counters(disk) => disk.counters(),
@@ -316,15 +343,24 @@ impl Watch {
         for (disk, load) in self.disks.iter_mut().zip(loads) {
             add_load(&mut disk.loads, load, now);
         }
-        if pressure_percent.is_some_and(|percent| percent < LOW_PRESSURE_PERCENT) {
-            return None;
-        }
+        pressure_percent
+    }
+
+    /// The first disk whose loads are over its threshold.
+    fn first_busy(&self) -> Option<Busy> {
         self.disks.iter().find_map(|disk| {
             Some(Busy {
                 directory: disk.directory,
                 load: busy(&disk.loads, disk.threshold)?,
             })
         })
+    }
+
+    /// The mean load of each disk whose load the looks measured, and the first
+    /// directory that is on it.
+    pub fn loads(&self) -> impl Iterator<Item = (Directory, MeanLoad)> {
+        let load = |disk: &Watched| Some((disk.directory, mean_load(&disk.loads)?));
+        self.disks.iter().filter_map(load)
     }
 
     /// The disk of the working directory, as the last look that found it saw it.
@@ -368,24 +404,30 @@ fn add_load(loads: &mut Vec<(Instant, Load)>, load: Option<Load>, now: Instant) 
     loads.extend(load.map(|load| (now, load)));
 }
 
-/// The mean of `loads`, one if there is no more, if that says that the disk is
-/// busy. One in which no request finished counts with the least that those in
-/// flight have taken, so that a disk that finishes nothing at all is busy.
-fn busy(loads: &[(Instant, Load)], threshold: Threshold) -> Option<MeanLoad> {
+/// The mean of `loads`, if there is any. One in which no request finished counts
+/// with the least that those in flight have taken, so that a disk that finishes
+/// nothing at all is busy.
+fn mean_load(loads: &[(Instant, Load)]) -> Option<MeanLoad> {
     let latency_ms = |(_, load): &(Instant, Load)| load.latency_ms.or(load.at_least_ms);
     let latencies: Vec<f64> = loads.iter().filter_map(latency_ms).collect();
     let depths: Vec<f64> = loads
         .iter()
         .map(|(_, load)| load.requests_in_flight)
         .collect();
-    let mean = MeanLoad {
-        latency_ms: mean(&latencies)?,
+    Some(MeanLoad {
+        latency_ms: mean(&latencies),
         at_least: loads.iter().any(|(_, load)| load.at_least_ms.is_some()),
         requests_in_flight: mean(&depths)?,
-    };
-    let over = mean.latency_ms > threshold.latency_ms
-        && mean.requests_in_flight > threshold.requests_in_flight;
-    over.then_some(mean)
+    })
+}
+
+/// The mean of `loads`, one if there is no more, if that says that the disk is
+/// busy.
+fn busy(loads: &[(Instant, Load)], threshold: Threshold) -> Option<MeanLoad> {
+    mean_load(loads).filter(|mean| {
+        mean.latency_ms.is_some_and(|ms| ms > threshold.latency_ms)
+            && mean.requests_in_flight > threshold.requests_in_flight
+    })
 }
 
 fn mean(figures: &[f64]) -> Option<f64> {
@@ -814,6 +856,23 @@ mod tests {
         assert_eq!(seen.len(), 1);
         seen.clear();
         assert!(watch.look().is_none(), "without any look it is not busy");
+    }
+
+    #[test]
+    fn looks_anew_forget_the_earlier_ones() {
+        let (root, mut watch) = watch_of(&[("here", Some("20 8 -"))]);
+        assert!(watch.look().is_some());
+        fs::write(root.path().join("here/disk"), "0.1 0 -").unwrap();
+        assert!(watch.look().is_some(), "the look before it still counts");
+        assert!(watch.look_anew(2).is_none());
+        assert_eq!(watch.disks[0].loads.len(), 2);
+        let load = MeanLoad {
+            latency_ms: Some(0.1),
+            at_least: false,
+            requests_in_flight: 0.0,
+        };
+        let loads: Vec<_> = watch.loads().collect();
+        assert_eq!(loads, [(Directory::Named("here"), load)]);
     }
 
     #[test]

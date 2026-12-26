@@ -715,3 +715,369 @@ fn a_job_that_waited_goes_by_the_space_that_is_left_when_it_starts() {
     finish(&e, held, "held");
     finish(&e, running, "running");
 }
+
+/// How a measurement's lines about its disks start.
+const AT_START: &str = "gatr: disk at the start: ";
+const AT_END: &str = "gatr: disk at the end: ";
+
+/// The figures of [`BUSY`] and [`FREE`], and what is said of a busy disk.
+const BUSY_LOAD: &str = "20.00 ms a request, 8.0 in flight";
+const FREE_LOAD: &str = "0.10 ms a request, 0.0 in flight";
+const SPOILS: &str = " is busy, so the numbers may suffer";
+
+impl Env {
+    /// Start a measurement at work, and wait until its command runs.
+    fn measuring_at_work(&self) -> usize {
+        let idx = self.bg_at_work(&["perf"], "measured");
+        self.wait_until("the measurement runs", || self.started("measured"));
+        idx
+    }
+
+    /// The lines of `name` about its disks.
+    fn disk_lines(&self, name: &str) -> Vec<String> {
+        let log = self.log(name);
+        let lines = log.lines().filter(|line| line.contains("disk at the "));
+        lines.map(str::to_owned).collect()
+    }
+}
+
+#[test]
+fn a_measurement_says_what_its_disk_is_like_at_its_start_and_at_its_end() {
+    let e = Env::new();
+    e.set_disk(&e.work(), Some(BUSY));
+    let measured = e.measuring_at_work();
+    let here = "the working directory";
+    let start = format!("{AT_START}{BUSY_LOAD} ({here}); the disk of {here}{SPOILS}");
+    assert_eq!(e.disk_lines("measured"), std::slice::from_ref(&start));
+    e.set_disk(&e.work(), Some(FREE));
+    fs::write(e.m.join("measured.exit"), "7").unwrap();
+    e.release("measured");
+    assert_eq!(e.wait(measured), 7, "the command's own status");
+    // Of its last look alone, though the busy ones are not 10 s old.
+    let end = format!("{AT_END}{FREE_LOAD} ({here})");
+    assert_eq!(e.disk_lines("measured"), [start, end]);
+}
+
+#[test]
+fn a_measurement_remarks_only_on_a_busy_disk_and_says_nothing_of_one_not_measured() {
+    let e = Env::new();
+    for (load, said) in [
+        (Some(FREE), Some(FREE_LOAD)),
+        (Some("- 0 -"), Some("no requests")),
+        (Some("- - -"), None),
+        (None, None),
+    ] {
+        // Without a load, that of the case before is removed.
+        e.set_disk(&e.work(), load);
+        let cmd = e.at_work(e.gatr_helper(&["perf", "--"], "count", "measured"));
+        assert_eq!(e.run("measured", cmd), 0, "{}", e.log("measured"));
+        let expected = said.map_or_else(Vec::new, |load| {
+            [AT_START, AT_END]
+                .map(|at| format!("{at}{load} (the working directory)"))
+                .to_vec()
+        });
+        assert_eq!(e.disk_lines("measured"), expected, "{load:?}");
+    }
+}
+
+/// Unlike a job, which then does not wait.
+#[test]
+fn low_pressure_does_not_hide_a_busy_disk_from_a_measurement() {
+    let e = Env::new();
+    e.set_disk(&e.work(), Some("20 8 - some=3"));
+    let cmd = e.at_work(e.gatr_helper(&["perf", "--"], "count", "measured"));
+    assert_eq!(e.run("measured", cmd), 0, "{}", e.log("measured"));
+    let here = "the working directory";
+    let start = format!("{AT_START}{BUSY_LOAD} ({here}); the disk of {here}{SPOILS}");
+    assert_eq!(e.disk_lines("measured").first(), Some(&start));
+}
+
+#[test]
+fn a_measurement_says_the_load_of_each_of_its_disks_and_which_one_is_busy() {
+    let e = Env::new();
+    e.set_disk(&e.work(), Some(FREE));
+    let elsewhere = e.home.join("elsewhere");
+    e.set_disk(&elsewhere, Some(BUSY));
+    let mut cmd = e.at_work(e.gatr_helper(&["perf", "--"], "count", "measured"));
+    cmd.env("CARGO_TARGET_DIR", elsewhere.join("not/made"))
+        // One disk, so it is said once.
+        .env("TMPDIR", &elsewhere);
+    assert_eq!(e.run("measured", cmd), 0, "{}", e.log("measured"));
+    let loads = format!("{FREE_LOAD} (the working directory); {BUSY_LOAD} (CARGO_TARGET_DIR)");
+    let expected = [
+        format!("{AT_START}{loads}; the disk of CARGO_TARGET_DIR{SPOILS}"),
+        format!("{AT_END}{loads}"),
+    ];
+    assert_eq!(e.disk_lines("measured"), expected);
+}
+
+#[test]
+fn a_measurement_looks_at_the_disk_only_once_the_running_jobs_have_ended() {
+    let e = Env::new();
+    let running = e.running_at_work();
+    let measured = e.bg_at_work(&["perf"], "measured");
+    e.wait_until("the measurement waits for the job", || {
+        e.logged("measured", "waiting for 1 running job")
+    });
+    e.stays_false("it looked while a job ran", || {
+        e.logged("measured", AT_START)
+    });
+    e.set_disk(&e.work(), Some(FREE));
+    finish(&e, running, "running");
+    e.wait_until("the measurement runs", || e.started("measured"));
+    let start = format!("{AT_START}{FREE_LOAD} (the working directory)");
+    assert_eq!(e.disk_lines("measured"), [start]);
+    finish(&e, measured, "measured");
+}
+
+#[test]
+fn a_measurement_that_lost_its_lock_says_only_that_at_its_end() {
+    let e = Env::new();
+    e.set_disk(&e.work(), Some(BUSY));
+    let measured = e.measuring_at_work();
+    e.set_perf("expires", Value::from(1));
+    e.release("measured");
+    let status = e.wait(measured);
+    assert_eq!(status, i32::from(exit::LOST), "{}", e.log("measured"));
+    assert!(!e.logged("measured", AT_END), "{}", e.log("measured"));
+}
+
+#[test]
+fn a_measurement_of_several_commands_says_what_the_disk_is_like_only_at_its_start() {
+    let e = Env::new();
+    e.set_disk(&e.work(), Some(BUSY));
+    let mut acquire = e.at_work(e.gatr());
+    let out = acquire.arg("perf-acquire").output().unwrap();
+    assert_eq!(code(out.status), 0);
+    let said = String::from_utf8(out.stderr).unwrap();
+    let start = format!("{AT_START}{BUSY_LOAD} (the working directory); ");
+    assert!(said.contains(&start), "{said}");
+    // The id alone, for a script to take.
+    let id = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(id.lines().count(), 1, "{id}");
+    let mut inside = e.at_work(e.gatr_helper(&["perf", "--"], "count", "inside"));
+    inside.env("GATR_PERF_ID", id.trim());
+    let mut release = e.at_work(e.gatr());
+    release.args(["perf-release", id.trim()]);
+    for (name, cmd) in [("inside", inside), ("release", release)] {
+        assert_eq!(e.run(name, cmd), 0, "{}", e.log(name));
+        assert!(e.disk_lines(name).is_empty(), "{}", e.log(name));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_measurement_whose_command_a_signal_ends_says_what_the_disk_is_like_then() {
+    let e = Env::new();
+    e.set_disk(&e.work(), Some(BUSY));
+    let measured = e.measuring_at_work();
+    // Passed on to the command.
+    signal(e.pid(measured), rustix::process::Signal::TERM);
+    assert_eq!(e.wait(measured), 143, "{}", e.log("measured"));
+    let end = format!("{AT_END}{BUSY_LOAD} (the working directory)");
+    assert_eq!(e.disk_lines("measured").last(), Some(&end));
+}
+
+#[cfg(unix)]
+fn make_fifo(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: mkfifo only reads the path, which ends in a nul and lives on.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+}
+
+/// Open a FIFO without ever waiting, neither here nor in a later read or write.
+/// That is of this opening alone: another of the same FIFO still waits.
+#[cfg(unix)]
+fn open_fifo(path: &Path, options: &mut OpenOptions) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    options.custom_flags(libc::O_NONBLOCK).open(path)
+}
+
+/// A stderr that is a pipe which nobody reads until the test does.
+#[cfg(unix)]
+struct Unread {
+    path: PathBuf,
+    reader: File,
+}
+
+#[cfg(unix)]
+impl Unread {
+    fn new(e: &Env) -> Self {
+        let path = e.home.join("stderr");
+        make_fifo(&path);
+        let reader = open_fifo(&path, OpenOptions::new().read(true)).unwrap();
+        Self { path, reader }
+    }
+
+    /// Start `cmd` with this as its stderr; returns its handle.
+    fn spawn(&self, e: &Env, name: &str, mut cmd: Command) -> usize {
+        let stderr = OpenOptions::new().write(true).open(&self.path).unwrap();
+        let child = cmd.stdout(Stdio::null()).stderr(stderr).spawn().unwrap();
+        let mut children = e.children.borrow_mut();
+        children.push((name.to_owned(), child));
+        children.len() - 1
+    }
+
+    /// Fill it, so that the next write blocks.
+    fn fill(&self) {
+        use std::io::{ErrorKind, Write};
+
+        let mut writer = open_fifo(&self.path, OpenOptions::new().write(true)).unwrap();
+        // To the last byte: the kernel takes a small write whole or not at all.
+        for size in [4096, 1] {
+            let full = loop {
+                if let Err(err) = writer.write_all(&vec![b'.'; size]) {
+                    break err;
+                }
+            };
+            assert_eq!(full.kind(), ErrorKind::WouldBlock);
+        }
+    }
+
+    /// Read what is there now into `said`.
+    fn read(&self, said: &mut Vec<u8>) {
+        use std::io::Read;
+
+        // Ends in an error once it is empty, with what was read in `said`.
+        let _ = (&self.reader).read_to_end(said);
+    }
+}
+
+/// A look at the disk that lasts until the test gives it its reading.
+#[cfg(unix)]
+impl Env {
+    /// Let the next look at the disk at work last.
+    fn block_look(&self) {
+        let disk = self.work().join("disk");
+        if disk.exists() {
+            fs::remove_file(&disk).unwrap();
+        }
+        make_fifo(&disk);
+    }
+
+    /// Wait for that look, and return what to write its reading to.
+    fn blocked_look(&self) -> File {
+        let opened = RefCell::new(None);
+        self.wait_until("it looks at the disk", || {
+            // Fails, rather than waits, while nobody reads.
+            let disk = open_fifo(&self.work().join("disk"), OpenOptions::new().write(true));
+            *opened.borrow_mut() = disk.ok();
+            opened.borrow().is_some()
+        });
+        opened.into_inner().unwrap()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_load_at_the_start_is_the_mean_of_several_looks() {
+    use std::io::Write;
+
+    let e = Env::new();
+    fs::create_dir_all(e.work()).unwrap();
+    e.block_look();
+    let measured = e.bg_at_work(&["perf"], "measured");
+    let mut first = e.blocked_look();
+    // For all looks but the first.
+    e.set_disk(&e.work(), Some(FREE));
+    first.write_all(BUSY.as_bytes()).unwrap();
+    drop(first);
+    e.wait_until("the measurement runs", || e.started("measured"));
+    let start = format!("{AT_START}4.08 ms a request, 1.6 in flight (the working directory)");
+    assert_eq!(e.disk_lines("measured"), [start]);
+    finish(&e, measured, "measured");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signal_during_the_look_at_the_end_changes_no_status_and_no_job_starts_before_it() {
+    use std::io::Write;
+
+    for sent in [rustix::process::Signal::INT, rustix::process::Signal::TERM] {
+        let e = Env::new();
+        e.set_disk(&e.work(), Some(FREE));
+        let measured = e.measuring_at_work();
+        e.block_look();
+        e.release("measured");
+        let mut look = e.blocked_look();
+        assert!(!e.gate_free(), "it let go of the lock before the look");
+        signal(e.pid(measured), sent);
+        // Fails if the signal ended it, which its status then tells.
+        let _ = look.write_all(BUSY.as_bytes());
+        drop(look);
+        assert_eq!(e.wait(measured), 0, "{sent:?}: {}", e.log("measured"));
+        let end = format!("{AT_END}{BUSY_LOAD} (the working directory)");
+        assert_eq!(e.disk_lines("measured").last(), Some(&end));
+        assert!(e.gate_free());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_measurement_whose_stderr_nobody_reads_lets_go_of_the_lock_and_keeps_its_status() {
+    let e = Env::new();
+    e.set_disk(&e.work(), Some(FREE));
+    let stderr = Unread::new(&e);
+    let cmd = e.at_work(e.gatr_helper(&["perf", "--"], "gate", "measured"));
+    let measured = stderr.spawn(&e, "measured", cmd);
+    e.wait_until("the measurement runs", || e.started("measured"));
+    stderr.fill();
+    fs::write(e.m.join("measured.exit"), "7").unwrap();
+    e.release("measured");
+    e.wait_until("the lock is free though nobody reads", || e.gate_free());
+    assert_eq!(
+        e.run_gatr(
+            "next",
+            &["job", "--", env!("CARGO_BIN_EXE_gatr"), "--version"]
+        ),
+        0
+    );
+    let ended = e.children.borrow_mut()[measured].1.try_wait().unwrap();
+    assert_eq!(ended, None, "its last line did not block");
+    let said = RefCell::new(Vec::new());
+    let end = format!("{AT_END}{FREE_LOAD} (the working directory)\n");
+    e.wait_until("it says the rest once somebody reads", || {
+        stderr.read(&mut said.borrow_mut());
+        String::from_utf8_lossy(&said.borrow()).ends_with(&end)
+    });
+    assert_eq!(e.wait(measured), 7);
+}
+
+/// There the lock is held, so that a signal has to end it.
+#[cfg(unix)]
+#[test]
+fn a_signal_ends_a_measurement_whose_first_line_nobody_reads_and_frees_the_lock() {
+    for (args, sent, status) in [
+        (&["perf"][..], rustix::process::Signal::INT, 130),
+        (&["perf"], rustix::process::Signal::TERM, 143),
+        (&["perf-acquire"], rustix::process::Signal::TERM, 143),
+    ] {
+        let e = Env::new();
+        e.set_disk(&e.work(), Some(BUSY));
+        let stderr = Unread::new(&e);
+        stderr.fill();
+        let cmd = match args {
+            ["perf"] => e.gatr_helper(&["perf", "--"], "gate", "measured"),
+            _ => {
+                let mut cmd = e.gatr();
+                cmd.args(args);
+                cmd
+            }
+        };
+        let measured = stderr.spawn(&e, "measured", e.at_work(cmd));
+        e.wait_until("it holds the lock", || !e.gate_free());
+        // Longer than its looks take.
+        e.stays_false("its first line did not block", || {
+            let ended = e.children.borrow_mut()[measured].1.try_wait().unwrap();
+            e.started("measured") || ended.is_some()
+        });
+        assert!(!e.gate_free());
+        signal(e.pid(measured), sent);
+        assert_eq!(e.wait(measured), status, "{args:?}");
+        e.wait_until("the lock is free", || e.gate_free());
+        assert!(!e.started("measured"));
+    }
+}
