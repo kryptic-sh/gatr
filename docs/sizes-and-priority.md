@@ -106,24 +106,29 @@ A medium or large job waits while its limit is full, and a job of any size while
 a measurement holds the lock or [its graphics card](gpu-lock.md) is taken. Each
 size has its order, and each graphics card one across all sizes.
 
-Below, a session means its jobs of one size that take the same card, or none.
-Each such group takes turns like a session of its own, so a session's linters do
-not push back its own waiting GPU job. The next job is chosen like this:
+Turns are counted apart for each size and each card: a session's jobs of one
+size that take the same card, every card or none take turns as if they were a
+session of their own. So a session's linters do not push back its own waiting
+GPU job.
+
+The next job is chosen like this:
 
 1. **The highest priority**, `high` before `normal` before `low`. Waiting raises
    it by one level an hour, up to `high`. The hours count from when the job
-   arrived, or from when its session last got a job started, if that is later.
+   arrived, or from when its session last got a job of that size and card
+   started, if that is later.
 2. **Then the sessions take turns.** A session that got no job started within
    the last hour goes before one that did. Among those that did, the one with
    the fewest jobs running goes first, then the one whose last start is longest
    ago.
-3. **Then the longest wait.** Within a session, a job that was given a higher
-   priority still goes before one that only rose to it.
+3. **Then the longest wait.** Among a session's own jobs of one size and card,
+   one that was given a higher priority still goes before one that only rose to
+   it.
 
-So the first job of one session does not wait behind ten of another. A session
-that queues jobs with and without a card, or for several cards, gets a turn for
-each. If nobody else waits, a session may use everything. Nothing that runs is
-ever stopped or slowed for a job that waits.
+So the first job of one session does not wait behind ten of another. One that
+queues jobs with and without a card, or for several cards, gets a turn for each.
+If nobody else waits, a session may use everything. Nothing that runs is ever
+stopped or slowed for a job that waits.
 
 Which session a job belongs to is what `GATR_SESSION` or the agent's own session
 id names ([variables](commands.md#environment-variables)). Jobs without one take
@@ -137,7 +142,8 @@ urgent work of its own session, size and card can a job wait without end.
 
 Priorities are on trust, as is the whole lock. `gatr status` shows them, and who
 changed one if that was another session. Card names are on trust too: a session
-that made up a name for each job would never wait for its turn.
+that made up a name for each job would count as new each time, and go ahead of
+its turn.
 
 ### Measurements
 
@@ -149,9 +155,10 @@ arrival. Before a measurement takes the lock, it lets these waiting jobs start:
 - those started from inside a running job, which that job may be waiting for.
 
 The other waiting jobs stay behind it. So a measurement whose priority has risen
-to `high` waits for one more job, at most, of each session that got none started
-since it arrived. No job waits for a measurement that is itself still in the
-queue, only for one that has taken the lock.
+to `high` waits for one more job, at most, of each size and card from each
+session that got no such job started since it arrived. No job waits for a
+measurement that is itself still in the queue, only for one that has taken the
+lock.
 
 ### If the turns cannot be saved
 

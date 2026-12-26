@@ -68,7 +68,7 @@ gatr mode normal
 
 There is no server and nothing to configure. Everything started by one user on
 one machine shares the same lock, whichever agent or terminal it comes from.
-WSL, virtual machines and containers have
+WSL, virtual machines and containers with a home of their own have
 [a lock of their own](https://github.com/kryptic-sh/gatr/blob/main/docs/locking.md#where-the-lock-does-not-reach).
 
 ## Highlights
