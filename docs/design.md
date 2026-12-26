@@ -2,8 +2,8 @@
 
 Why the locks, the dependencies and CI are the way they are, what no test
 reaches, and what was declined. The lock protocol itself is the module doc of
-`src/gate.rs`, the job budget's that of `src/budget.rs` and the queue's that of
-`src/queue.rs`.
+`src/gate.rs`, the lanes' and their limits' that of `src/budget.rs` and the
+queue's that of `src/queue.rs`.
 
 ## Replacing agent-lock
 
@@ -38,12 +38,16 @@ and `serde_json` for the records; `rustix` on Unix; `windows-sys` on Windows;
   back (a kernel lock cannot be taken from a live holder) and it is not killed.
   It exits `LOST` (3) when it notices, and a second measurement still waits for
   it to exit.
-- Jobs and measurements go in arrival order across both kinds (chosen in review
-  on 2026-12-12; no record says by whom). Letting a measurement wait only for
-  the first queued job, and only while that job fits, broke the queue's
-  guarantee: with a budget of 1 and back-to-back measurements, jobs queued
-  during one hold went out one per hold. The guarantee as written elsewhere is
-  [too broad](backlog/queue-promise-too-broad.md).
+- A measurement lets every job queued before it start first (chosen in review on
+  2026-12-12; no record says by whom). Letting a measurement wait only for the
+  first queued job, and only while that job could start, broke the queue's
+  guarantee: with a limit of 1 and back-to-back measurements, jobs queued during
+  one hold went out one per hold.
+- No job waits for a measurement that is still queued. Declined: holding later
+  jobs back while the measurement waits for one in a full lane. The other lane
+  would stand idle, for up to the whole `--drain`, and the measurement might
+  still give up, while the jobs that start meanwhile mostly overlap the run of
+  the one it waits for.
 - `clean` and a drain remove a dead entry without taking `gate`. Declined:
   having whoever removes one take `gate` exclusive first, to guard the instant
   between a job creating its lock file and locking it. Instead the job creates

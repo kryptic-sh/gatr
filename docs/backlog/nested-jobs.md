@@ -2,12 +2,12 @@
 
 2026-12-07
 
-**A nested job that left its parent runs past the budget.** When `GATR_JOB_ID`
+**A nested job that left its parent runs past the limits.** When `GATR_JOB_ID`
 names a running job this process is no longer part of (Unix, inherited
 descriptors closed, as Python's `subprocess` does with `close_fds`), `gatr job`
-registers it with no slots (`Budgeted::Nested`), so that it cannot deadlock
-waiting for its own parent's slot. A harness that starts many such children, or
-a daemon that keeps the variable, therefore runs past the budget for as long as
+registers it outside the lanes (`Owner::nested_in`), so that it cannot deadlock
+waiting for its own parent's place. A harness that starts many such children, or
+a daemon that keeps the variable, therefore runs past the limits for as long as
 the named job runs. A stricter check would admit it that way only when the named
 job's recorded pid is an ancestor of this process.
 

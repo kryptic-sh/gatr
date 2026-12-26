@@ -25,9 +25,9 @@ pub fn run(cmd: Command) -> Status {
     let result = match cmd {
         Command::Job {
             what,
-            slots,
+            size,
             command,
-        } => job::job(what, slots, &command),
+        } => job::job(what, size, &command),
         Command::Perf { opts, command } => perf::perf(opts, &command),
         Command::PerfAcquire { opts } => acquire::perf_acquire(opts),
         Command::Hold { opts } => acquire::hold(opts),

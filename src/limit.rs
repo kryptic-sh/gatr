@@ -1,8 +1,7 @@
 //! Process limits for low compute mode and normal-mode dynamic CPU pinning:
 //! the limits a job takes on as it starts, turning low compute limits on and
 //! off for jobs already running, and dynamically partitioning/widening CPU
-//! affinity across running jobs in normal mode when no explicit job budget is
-//! set.
+//! affinity across the running medium and large jobs in normal mode.
 //!
 //! - **Linux:** low compute mode applies the [`LOW_COMPUTE_CPUS`] highest CPUs
 //!   of the allowed set, niceness 19, and the lowest best-effort I/O priority,
@@ -27,12 +26,12 @@ use std::process::Command;
 #[cfg(any(not(target_os = "macos"), test))]
 use crate::budget::NORMAL_MIN_CPUS_PER_JOB;
 #[cfg(not(target_os = "macos"))]
-use crate::budget::read_budget_quietly;
+use crate::budget::takes_share;
 use crate::gate::{Job, JobState, scan_jobs};
 use crate::log::log;
 #[cfg(any(not(target_os = "macos"), test))]
 use crate::mode::LOW_COMPUTE_CPUS;
-use crate::mode::capped_env;
+use crate::mode::{LOW_COMPUTE_PARALLELISM, capped_env};
 #[cfg(not(target_os = "macos"))]
 use crate::mode::{Mode, read_mode_quietly};
 use crate::state::{Paths, env_nonempty};
@@ -109,20 +108,18 @@ fn cpu_list(cpus: &[usize]) -> String {
 
 /// Prepare a job that starts in low compute mode: limit this process (on
 /// Windows, the job's job object) so that the command inherits it, and cap
-/// the parallelism variables in `cmd`'s environment at `n` (in low compute
-/// mode, [`crate::mode::LOW_COMPUTE_PARALLELISM`]), `why` saying which set it.
-/// Returns the line saying what was applied, for the caller to log once it
-/// holds no lock.
-pub fn job_start(job: &Job, cmd: &mut Command, n: usize, why: &str) -> String {
-    let parallelism = cap_parallelism(cmd, n, why);
+/// the parallelism variables in `cmd`'s environment at
+/// [`LOW_COMPUTE_PARALLELISM`]. Returns the line saying what was applied, for
+/// the caller to log once it holds no lock.
+pub fn job_start(job: &Job, cmd: &mut Command) -> String {
+    let parallelism = cap_parallelism(cmd, LOW_COMPUTE_PARALLELISM);
     let applied = limit_job_start(job);
     format!("low compute mode: {}, {parallelism}", applied.join(", "))
 }
 
 /// Cap the parallelism variables in `cmd`'s environment at `n`, and say so:
-/// `parallelism N`, then `why` (which cap set it, if that needs saying), then
-/// a note on a `MAKEFLAGS` left uncapped.
-pub fn cap_parallelism(cmd: &mut Command, n: usize, why: &str) -> String {
+/// `parallelism N`, then a note on a `MAKEFLAGS` left uncapped.
+pub fn cap_parallelism(cmd: &mut Command, n: usize) -> String {
     let get = |name: &str| -> Option<OsString> { env_nonempty(name) };
     let vars = capped_env(get, n);
     let makeflags = vars.iter().any(|(var, _)| *var == "MAKEFLAGS");
@@ -130,7 +127,7 @@ pub fn cap_parallelism(cmd: &mut Command, n: usize, why: &str) -> String {
         cmd.env(var, value);
     }
     format!(
-        "parallelism {n}{why}{}",
+        "parallelism {n}{}",
         if makeflags {
             ""
         } else {
@@ -139,7 +136,7 @@ pub fn cap_parallelism(cmd: &mut Command, n: usize, why: &str) -> String {
     )
 }
 
-/// How many CPUs a job's share of the budget is counted from: those its
+/// How many CPUs a job's limits and share are counted from: those its
 /// `gatr job` could use as it started (`recorded`, from [`own_cpus`]), else,
 /// where none are recorded (macOS, which has no CPU affinity, or a failed
 /// read), the parallelism the standard library says is available, else one.
@@ -265,9 +262,9 @@ struct Running {
     /// [`MAX_CPUS`].
     #[cfg(any(target_os = "linux", windows))]
     cpus: Option<Vec<usize>>,
-    /// The job slots it holds (`0` for nested jobs).
+    /// Whether it takes a share of the CPUs in normal mode.
     #[cfg(any(target_os = "linux", windows))]
-    slots: u32,
+    takes_share: bool,
     #[cfg(windows)]
     job_object: Option<String>,
 }
@@ -297,7 +294,7 @@ fn running_jobs(paths: &Paths) -> Vec<Running> {
                 .and_then(|o| o.cpus.clone())
                 .filter(|cpus| cpus.iter().all(|&cpu| cpu < MAX_CPUS)),
             #[cfg(any(target_os = "linux", windows))]
-            slots: crate::budget::slots_of(j.owner.as_ref()),
+            takes_share: takes_share(j.owner.as_ref()),
             #[cfg(windows)]
             job_object: j.owner.as_ref().and_then(|o| o.job_object.clone()),
             id: j.id,
@@ -316,24 +313,23 @@ pub fn follow_mode(paths: &Paths, low: bool) -> usize {
     jobs.len()
 }
 
-/// Whether `paths` is currently in normal mode with no explicit job budget
-/// configured (the dynamic normal-mode default).
+/// Whether normal mode is on, without a word about a damaged mode file.
 #[cfg(not(target_os = "macos"))]
-fn in_normal_dynamic(paths: &Paths) -> bool {
-    read_mode_quietly(paths).0 == Mode::Normal && read_budget_quietly(paths).0.is_none()
+fn in_normal(paths: &Paths) -> bool {
+    read_mode_quietly(paths).0 == Mode::Normal
 }
 
-/// Rebalance CPU affinity across all running budgeted jobs when in normal mode
-/// with no explicit job budget configured. Never called while holding
-/// `perf.lock` or `budget.lock`.
+/// In normal mode, split the CPUs evenly between the running medium and large
+/// jobs ([`takes_share`]), leaving the small and nested ones as they are.
+/// Never called while holding `perf.lock` or `budget.lock`.
 #[cfg(not(target_os = "macos"))]
 pub fn rebalance_normal(paths: &Paths) {
-    if !in_normal_dynamic(paths) {
+    if !in_normal(paths) {
         return;
     }
     let mut jobs: Vec<Running> = running_jobs(paths)
         .into_iter()
-        .filter(|j| j.slots > 0)
+        .filter(|j| j.takes_share)
         .collect();
     if jobs.is_empty() {
         return;
@@ -341,36 +337,11 @@ pub fn rebalance_normal(paths: &Paths) {
     jobs.sort_by(|a, b| a.id.cmp(&b.id));
     let count = jobs.len();
     for (index, job) in jobs.iter().enumerate() {
-        if !in_normal_dynamic(paths) {
+        if !in_normal(paths) {
             return;
         }
         rebalance_job(paths, job, index, count);
-        if read_mode_quietly(paths).0 == Mode::LowCompute {
-            follow_job(paths, job, true);
-            return;
-        }
-    }
-}
-
-/// Widen all running budgeted jobs back to their original CPUs when in normal
-/// mode (for example when an explicit `gatr limit jobs N` override replaces
-/// normal mode's dynamic pinning). Never called while holding `perf.lock` or
-/// `budget.lock`.
-#[cfg(not(target_os = "macos"))]
-pub fn widen_normal(paths: &Paths) {
-    if read_mode_quietly(paths).0 != Mode::Normal {
-        return;
-    }
-    let jobs: Vec<Running> = running_jobs(paths)
-        .into_iter()
-        .filter(|j| j.slots > 0)
-        .collect();
-    for job in &jobs {
-        if read_mode_quietly(paths).0 != Mode::Normal {
-            return;
-        }
-        widen_job(paths, job);
-        if read_mode_quietly(paths).0 == Mode::LowCompute {
+        if !in_normal(paths) {
             follow_job(paths, job, true);
             return;
         }
@@ -380,11 +351,6 @@ pub fn widen_normal(paths: &Paths) {
 /// macOS has no CPU affinity API, so dynamic CPU rebalancing is a no-op.
 #[cfg(target_os = "macos")]
 pub fn rebalance_normal(_paths: &Paths) {}
-
-/// macOS has no CPU affinity API, so widening normal-mode CPU affinity is a
-/// no-op.
-#[cfg(target_os = "macos")]
-pub fn widen_normal(_paths: &Paths) {}
 
 /// The pids of a job's processes among `procs`: those holding its entry lock
 /// as members ([`sys::ProcInfo::member`]), `recorded` (its `gatr job`, whose
@@ -628,34 +594,11 @@ fn change_thread(
 /// `count`), leaving alone any thread that chose its own custom CPU affinity.
 #[cfg(target_os = "linux")]
 fn rebalance_job(paths: &Paths, job: &Running, index: usize, count: usize) {
+    use std::os::unix::fs::MetadataExt;
     let Some(original) = job.cpus.as_deref() else {
         return;
     };
     let target = partition_cpus(original, index, count);
-    pin_job_slice(paths, job, original, target, || in_normal_dynamic(paths));
-}
-
-/// Widen `job`'s threads back to its `original` CPUs while still in normal
-/// mode, leaving alone any thread that chose its own custom CPU affinity.
-#[cfg(target_os = "linux")]
-fn widen_job(paths: &Paths, job: &Running) {
-    let Some(original) = job.cpus.as_deref() else {
-        return;
-    };
-    pin_job_slice(paths, job, original, original, || {
-        read_mode_quietly(paths).0 == Mode::Normal
-    });
-}
-
-#[cfg(target_os = "linux")]
-fn pin_job_slice(
-    paths: &Paths,
-    job: &Running,
-    original: &[usize],
-    target: &[usize],
-    still_valid: impl Fn() -> bool,
-) {
-    use std::os::unix::fs::MetadataExt;
     let Ok(lock) = std::fs::canonicalize(paths.job_lock(&job.id))
         .and_then(|path| std::fs::metadata(&path).map(|meta| (path, meta.ino())))
     else {
@@ -664,19 +607,19 @@ fn pin_job_slice(
     let _ = change_members(
         || sys::linux::processes(&lock.0, lock.1),
         |_| None,
-        |p| rebalance_process(p, original, target, &still_valid),
+        |p| rebalance_process(paths, p, original, target),
     );
 }
 
 #[cfg(target_os = "linux")]
 fn rebalance_process(
+    paths: &Paths,
     p: &sys::ProcInfo,
     original: &[usize],
     target: &[usize],
-    still_valid: &dyn Fn() -> bool,
 ) -> Option<Outcome> {
     use sys::linux;
-    if !still_valid() || linux::start_time(p.pid) != Some(p.start) {
+    if !in_normal(paths) || linux::start_time(p.pid) != Some(p.start) {
         return None;
     }
     let tids = linux::threads(p.pid).ok()?;
@@ -689,7 +632,7 @@ fn rebalance_process(
             && now != target
             && is_gatr_affinity(&now, original)
         {
-            if !still_valid() {
+            if !in_normal(paths) {
                 return None;
             }
             if linux::pin(Some(tid), target).is_ok() {
@@ -833,22 +776,6 @@ fn rebalance_job(_paths: &Paths, job: &Running, index: usize, count: usize) {
         sys::JobLimits::Affinity(cpus_mask(target))
     };
     let _ = sys::follow_mode(name, limits);
-}
-
-/// Lift normal-mode dynamic CPU affinity from `job`'s job object back to its
-/// `original` CPUs.
-#[cfg(windows)]
-fn widen_job(_paths: &Paths, job: &Running) {
-    let Some(name) = &job.job_object else {
-        return;
-    };
-    let Some(original) = job.cpus.as_deref() else {
-        return;
-    };
-    if original.is_empty() {
-        return;
-    }
-    let _ = sys::follow_mode(name, sys::JobLimits::LiftAffinity(cpus_mask(original)));
 }
 
 #[cfg(test)]

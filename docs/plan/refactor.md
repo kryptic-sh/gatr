@@ -60,14 +60,13 @@ name and size.
   `cpus_mask`, `cpu_list`.
 - `limit/members.rs` (Unix): `job_members`, `change_members`, `Outcome`,
   `Tally`, `report`, `refused`.
-- `limit/rebalance.rs`: `rebalance_normal`, `widen_normal`.
+- `limit/rebalance.rs`: `rebalance_normal`.
 - `limit/{linux,macos,windows}.rs`: each OS's `limit_job_start`, `own_cpus`,
   `follow_job`, `change_process` and pinning.
 - `limit/mod.rs`: `job_start`, `cpu_count`, `MAX_CPUS`, `Running`,
-  `running_jobs`, `follow_mode`, `in_normal_dynamic` and `said`.
-  `rebalance_normal` and Linux's `rebalance_job` both use `in_normal_dynamic`,
-  so in `rebalance.rs` it would make a cycle. `said` serves the Linux and macOS
-  start limits.
+  `running_jobs`, `follow_mode`, `in_normal` and `said`. `rebalance_normal` and
+  Linux's `rebalance_job` both use `in_normal`, so in `rebalance.rs` it would
+  make a cycle. `said` serves the Linux and macOS start limits.
 - `parallelism.rs`: `PARALLELISM_VARS`, `capped_env`, `count_within`,
   `cap_makeflags`, then `cap_parallelism` from `limit`.
 - `record.rs`: `Owner`, `PerfKind`, `PerfRecord`, `STALE_MARGIN_MIN`,
@@ -76,7 +75,7 @@ name and size.
 - `resolve/git_bash.rs`: `comparable`, `is_wsl_launcher`, `bash_beside_git`,
   `git_bash`. `resolve/msys.rs`: `msys_globs`, `msys_arg`, `bash_command`,
   `unicode`.
-- `budget/admit.rs`: `Waiting`, `Admitted`, `Admission`, `Budgeted`, `Deferred`,
+- `budget/admit.rs`: `Waiting`, `Place`, `Admitted`, `Admission`, `Deferred`,
   `admit`, `jobs_first`.
 - `sys/windows/job_object.rs`: `JobObject`, `JobLimits`, `follow_mode`, the
   limit helpers, `job_object_running`, `in_job_object`, `owned`, `wide`.
@@ -99,21 +98,20 @@ passes. One target with modules also keeps the name `protocol` and one link.
 
 Counted from `fn` to its closing brace. Cut these:
 
-| Function                                                               | Lines | Cut at                                                                   |
-| ---------------------------------------------------------------------- | ----- | ------------------------------------------------------------------------ |
-| `Measurement::acquire`                                                 | 157   | waiting for its turn at `gate`; storing the deadline, id lock and record |
-| `status::human`                                                        | 132   | the perf lock, the budget, the jobs, the queue                           |
-| `enter_job`                                                            | 104   | registering past a lapsed measurement                                    |
-| `perf_extend`                                                          | 92    | the look under the mutex; reporting what it found                        |
-| `status::status`                                                       | 89    | the perf view; the budget view                                           |
-| `Measurement::drain`                                                   | 80    | the restamp under the mutex                                              |
-| `mode::mode`                                                           | 74    | the `switch` closure becomes a function                                  |
-| `clean`                                                                | 74    | removing a dead measurement's record                                     |
-| `start_in_mode`                                                        | 70    | the `apply` closure becomes a function                                   |
-| `job`                                                                  | 70    | working out the job's `Share`                                            |
-| `hold`                                                                 | 70    | watching stdin; holding until released or lapsed                         |
-| test `admit_in_low_compute_enforces_cap_and_returns_configured_budget` | 124   | one helper that admits a job                                             |
-| test `helper`                                                          | 82    | the `nested`, `locker` and `probes` arms become functions in `roles.rs`  |
+| Function               | Lines | Cut at                                                                   |
+| ---------------------- | ----- | ------------------------------------------------------------------------ |
+| `Measurement::acquire` | 157   | waiting for its turn at `gate`; storing the deadline, id lock and record |
+| `status::human`        | 132   | the perf lock, the lanes, the jobs, the queue                            |
+| `enter_job`            | 104   | registering past a lapsed measurement                                    |
+| `perf_extend`          | 92    | the look under the mutex; reporting what it found                        |
+| `status::status`       | 89    | the perf view; the lanes view                                            |
+| `Measurement::drain`   | 80    | the restamp under the mutex                                              |
+| `mode::mode`           | 74    | the `switch` closure becomes a function                                  |
+| `clean`                | 74    | removing a dead measurement's record                                     |
+| `start_in_mode`        | 70    | the `apply` closure becomes a function                                   |
+| `job`                  | 70    | working out the job's size                                               |
+| `hold`                 | 70    | watching stdin; holding until released or lapsed                         |
+| test `helper`          | 82    | the `nested`, `locker` and `probes` arms become functions in `roles.rs`  |
 
 `Measurement::acquire` must still drop its ticket after the loop and before the
 deadline is stored. Every cut keeps the printed text byte for byte.
@@ -140,8 +138,6 @@ script can notice is `GATR_POLL`.
 | `PERF_EXPIRES_MIN`            | `DEFAULT_EXPIRES_MIN`             | constant        | no           |
 | `DRAIN_MIN`                   | `DEFAULT_DRAIN_MIN`               | constant        | in docs      |
 | `STALL_MIN`                   | `MIN_STALL_ALLOWANCE`             | constant        | in README    |
-| `LOW_COMPUTE_JOBS`            | `LOW_COMPUTE_SLOTS`               | constant        | no           |
-| `DAMAGED_BUDGET`              | `DAMAGED_BUDGET_SLOTS`            | constant        | no           |
 | `LATEST_DEADLINE`             | `LATEST_DEADLINE_SECS`            | constant        | no           |
 | `READ_RETRY`                  | `READ_RETRY_DELAY`                | constant        | no           |
 | `MINUTE`, `DAY`               | `SECS_PER_MINUTE`, `SECS_PER_DAY` | constant        | no           |
@@ -150,7 +146,6 @@ script can notice is `GATR_POLL`.
 | `gate::lost`, `acquire::lost` | `report_lost`                     | function        | no           |
 | `limit::said`                 | `outcome_text`                    | function        | no           |
 | `limit::refused`              | `note_refusal`                    | function        | no           |
-| `budget::held`                | `slots_of_each`                   | function        | no           |
 | `acquire::live`               | `check_live`                      | function        | no           |
 | `sys::follow_mode`            | `set_job_limits`                  | function        | no           |
 | `limit::Running`              | `RunningJob`                      | type            | no           |
@@ -194,16 +189,8 @@ org's Rust rules:
 - **`allow` where `expect` fits.** `lib.rs` allows `unsafe_code` on `mod sys`.
   Every OS build has `unsafe` there, so it becomes `expect` with a reason.
 - **Types that should carry a rule.**
-  - `enter_job` returns a tuple. It returns `Admitted`, which it already takes
-    apart.
   - `admit`'s `ticket: Option<Ticket>` and `queued: bool` encode three states.
     One enum holds them.
-  - `jobs_first`'s `budgeted` is `true` at its only caller. Drop it, and fix the
-    wording of [the queue's promise](../backlog/queue-promise-too-broad.md) in
-    the same commit.
-  - In `cmd::status`, `BudgetView`'s `slots` is always `Some`. Make it `u32`,
-    and drop the dead `None` arms and `queue_entries`' `budgeted`. `--json` does
-    not change.
   - `follow_mode`, `follow_job`, `change_process` and `change_thread` take
     `low: bool`. They take `Mode`.
   - `Command::Job` and `Command::Perf` hold a `Vec<OsString>` that `run::run`
@@ -222,10 +209,10 @@ org's Rust rules:
 - **One piece of knowledge written twice.**
   - `gate_held_quietly` and `measurement_live_quietly` probe a shared lock with
     the same code.
-  - `mode::holds_low_compute` and `budget::parse_budget` both strip a state
+  - `mode::holds_low_compute` and `budget::parse_limit` both strip a state
     file's one line.
   - `change_process` and `rebalance_process` share the thread walk and its
-    reused-id warning. `follow_job` and `pin_job_slice` both resolve the entry
+    reused-id warning. `follow_job` and `rebalance_job` both resolve the entry
     lock's path and inode.
   - The tests of `state`, `queue` and `budget` each spell out an `Owner`. One
     `#[cfg(test)]` constructor replaces them.
@@ -280,9 +267,9 @@ statuses, state files or `--json`.
     changes with the release that ships the rename, not when this slice lands.
 23. **Lints.** `[lints.clippy]` with the shared set, what it finds, and the
     `expect` in `lib.rs`.
-24. **Admission types:** the `Admitted` return, the queue place, `budgeted`.
-25. **The other types:** `Mode` for `low`, one `Status`, the sink enum, the
-    status `slots`, and the empty-command check.
+24. **Admission types:** the queue place.
+25. **The other types:** `Mode` for `low`, one `Status`, the sink enum, and the
+    empty-command check.
 26. **Standard traits, borrowing and the shared helpers.** Each `Display` prints
     what `describe` printed.
 
@@ -309,8 +296,8 @@ statuses, state files or `--json`.
   (`resolve::msys_arg`, `limit::MAX_LOOKS`, `sys::windows::JobObject`).
 - The shared agent rules in the dotfiles repository cite `DRAIN_MIN` and
   `STALE_MARGIN_MIN` in `src/state.rs`, `src/budget.rs`, and `LOW_COMPUTE_CPUS`
-  and `LOW_COMPUTE_JOBS` in `src/mode.rs`. Slices 7, 8 and 20 need a change
-  there.
+  and `LOW_COMPUTE_JOBS` (now `LOW_COMPUTE_LANE_LIMIT`) in `src/mode.rs`. Slices
+  7, 8 and 20 need a change there.
 - The website page for gatr, in the organisation's site repository, documents
   `GATR_POLL`. It changes with the release that ships slice 22's rename.
 - `scripts/smoke.sh`, the Homebrew template's `test do` and the protocol cases
@@ -358,9 +345,8 @@ runs, so a slice that touches per-OS code (2 to 4, 6, 9, 11, 14 to 20 and 23 to
   estimates edit `state`, `status` and every event in `gate`; the build
   directory lock edits `status` and `sys/linux`.
 - **Backlog fixes** in `resolve`
-  ([Windows commands](../backlog/windows-command-resolution.md)) and `limit`
-  ([`--slots` and CPU slices](../backlog/slots-cpu-slices.md)) wait for their
-  file's move, or land before it starts.
+  ([Windows commands](../backlog/windows-command-resolution.md)) wait for its
+  move, or land before it starts.
 - The open Dependabot pull request changes only an action pin in `ci.yml`.
 
 ## Left alone
@@ -374,7 +360,7 @@ runs, so a slice that touches per-OS code (2 to 4, 6, 9, 11, 14 to 20 and 23 to
 - **`cli.rs`.** Completions and man pages come from the one clap definition.
 - **`sys/unix.rs`, `sys/linux.rs`, `sys/macos.rs`.** One OS each.
 - **State file names, record fields and `--json` fields,** including
-  `PerfRecord`'s `draining`, `expires` and `released`, `slots: 0` for a nested
+  `PerfRecord`'s `draining`, `expires` and `released`, `nested_in` for a nested
   job, `session: "-"`, and `Owner`'s `String` paths. Other running versions and
   scripts read them.
 - **Atomics in the Unix signal handlers.** A handler can use nothing richer.

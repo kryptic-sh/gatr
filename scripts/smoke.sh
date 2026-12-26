@@ -44,7 +44,7 @@ gatr --man > /dev/null
 man_dir=$(mktemp -d)
 gatr --man-dir "$man_dir"
 test -s "$man_dir/gatr.1"
-test -s "$man_dir/gatr-limit-jobs.1"
+test -s "$man_dir/gatr-limit-medium.1"
 # A job is registered while its command runs and gone once it exits; a
 # measurement holds the lock while its command runs.
 gatr job --what smoke -- gatr status | grep -Fx 'jobs: 1 running, 0 stale'

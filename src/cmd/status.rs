@@ -1,5 +1,5 @@
-//! `gatr status`: the mode, the measurement lock, the running jobs, the job
-//! budget and the queue of waiters, for people or (`--json`) for agents and
+//! `gatr status`: the mode, the measurement lock, the lanes, the running jobs
+//! and the queue of waiters, for people or (`--json`) for agents and
 //! scripts. It changes nothing.
 
 use std::io::{self, Write};
@@ -8,14 +8,17 @@ use std::time::SystemTime;
 use serde::Serialize;
 
 use super::{Status, paths};
-use crate::budget::{self, read_budget_quietly};
+use crate::budget::{self, ahead_in_lane, read_limit_quietly};
 use crate::exit;
-use crate::gate::{JobState, gate_held, holder, scan_jobs};
+use crate::gate::{JobState, JobView, gate_held, holder, scan_jobs};
 use crate::limit;
 use crate::log::log;
 use crate::mode::{Mode, read_mode};
-use crate::queue::{TicketRecord, TicketView, WaiterKind, Watched, ahead_of_kind, scan_queue};
-use crate::state::{Owner, PerfRecord, sanitize};
+use crate::queue::{
+    TicketRecord, TicketView, WaiterKind, Watched, ahead_of, last_before, scan_queue,
+};
+use crate::size::{Lane, Size};
+use crate::state::{Owner, Paths, PerfRecord, sanitize};
 use crate::time;
 
 /// The measurement lock's state, as `--json` spells it.
@@ -61,23 +64,34 @@ enum EntryState {
 struct JobEntry {
     id: String,
     state: EntryState,
+    /// `None` while the job registers, and for a nested one, which is part of
+    /// its parent ([`Owner::job_size`]).
+    size: Option<Size>,
     /// `None` while the job registers.
     record: Option<Owner>,
 }
 
-/// The job budget, and the slots the running jobs hold.
+/// One lane: its limit, and the jobs running in it.
 #[derive(Serialize)]
-struct BudgetView {
-    /// The effective budget's job slots; `None` without one.
-    slots: Option<u32>,
-    /// The slots the running jobs hold.
-    in_use: u64,
-    /// The running jobs hold more than the budget (it was set or lowered
-    /// under them): no job starts until they fit ([`budget::over`]).
+struct LaneView {
+    /// The limit in force.
+    limit: u32,
+    /// The limit set, if one is.
+    set: Option<u32>,
+    /// The jobs running in it ([`budget::running`]).
+    running: u64,
+    /// More run than the limit allows (it was set or lowered under them): no
+    /// job of the lane starts until fewer do.
     over: bool,
-    /// The `budget` file is damaged (or cannot be read): `slots` is what it
-    /// reads as, not what anyone set.
+    /// The limit file is damaged (or cannot be read): `set` is what it reads
+    /// as, not what anyone set.
     damaged: bool,
+}
+
+#[derive(Serialize)]
+struct Lanes {
+    medium: LaneView,
+    large: LaneView,
 }
 
 /// A waiter, in queue order.
@@ -90,11 +104,13 @@ struct QueueEntry {
     stalled: bool,
     /// The id of what it waits for. A measurement: the measurement queued just
     /// before it that holds it back, else the measurement holding the lock,
-    /// else, under a job budget, the job queued just before it. A job: the
-    /// measurement holding the lock, else, under a job budget, the job queued
-    /// just before it. `None` when there is none of these (a job under a
-    /// budget then waits for job slots), or the holder has no record.
+    /// else the job queued just before it. A job: the measurement holding the
+    /// lock, else the job of its lane queued just before it. `None` when there
+    /// is none of these (a medium or large job then waits for a place in its
+    /// lane), or the holder has no record.
     waiting_on: Option<String>,
+    /// A job's size; `None` for a measurement or a nested job.
+    size: Option<Size>,
     /// When it started waiting (Unix seconds).
     since: Option<u64>,
     record: Option<Owner>,
@@ -104,8 +120,8 @@ struct QueueEntry {
 struct Report {
     mode: Mode,
     perf: PerfView,
+    lanes: Lanes,
     jobs: Vec<JobEntry>,
-    budget: BudgetView,
     queue: Vec<QueueEntry>,
 }
 
@@ -145,17 +161,10 @@ pub fn status(json: bool) -> Result<Status, Status> {
     let mode = read_mode(&paths);
     let views = scan_jobs(&paths, false)
         .map_err(|e| fail(format!("cannot read {}", paths.jobs.display()), e))?;
-    let (configured_slots, warning) = read_budget_quietly(&paths);
-    if let Some(warning) = &warning {
-        log!("{warning}");
-    }
     let cpus = limit::cpu_count(limit::own_cpus().as_deref());
-    let slots = Some(budget::effective(configured_slots, mode, cpus));
-    let budget = BudgetView {
-        slots,
-        in_use: budget::in_use(&views, slots),
-        over: slots.is_some_and(|n| budget::over(&views, n)),
-        damaged: warning.is_some(),
+    let lanes = Lanes {
+        medium: lane_view(&paths, Lane::Medium, mode, cpus, &views),
+        large: lane_view(&paths, Lane::Large, mode, cpus, &views),
     };
     let jobs = views
         .into_iter()
@@ -166,6 +175,7 @@ pub fn status(json: bool) -> Result<Status, Status> {
                 JobState::Ended => EntryState::Stale,
                 JobState::Unknown => EntryState::Unknown,
             },
+            size: view.owner.as_ref().and_then(Owner::job_size),
             record: view.owner,
         })
         .collect();
@@ -176,12 +186,12 @@ pub fn status(json: bool) -> Result<Status, Status> {
     // nothing, so a waiter can show stalled after a suspend before it has
     // looked again, though no measurement would pass it then.
     let wall = Some(Watched::wall_clock(SystemTime::now()));
-    let queue = queue_entries(tickets, holder_id, slots.is_some(), wall);
+    let queue = queue_entries(tickets, holder_id, wall);
     let report = Report {
         mode,
         perf,
+        lanes,
         jobs,
-        budget,
         queue,
     };
     let text = if json {
@@ -190,7 +200,7 @@ pub fn status(json: bool) -> Result<Status, Status> {
         text.push('\n');
         text
     } else {
-        human(&report, configured_slots)
+        human(&report)
     };
     let mut out = io::stdout().lock();
     out.write_all(text.as_bytes())
@@ -199,34 +209,50 @@ pub fn status(json: bool) -> Result<Status, Status> {
     Ok(0)
 }
 
+/// `lane` under `mode`, with `jobs` registered. A damaged limit file is
+/// logged.
+fn lane_view(paths: &Paths, lane: Lane, mode: Mode, cpus: usize, jobs: &[JobView]) -> LaneView {
+    let (set, warning) = read_limit_quietly(paths, lane);
+    if let Some(warning) = &warning {
+        log!("{warning}");
+    }
+    let limit = budget::effective_limit(lane, set, mode, cpus);
+    let running = budget::running(jobs, lane, limit);
+    LaneView {
+        limit,
+        set,
+        running,
+        over: running > u64::from(limit),
+        damaged: warning.is_some(),
+    }
+}
+
 /// The live tickets as entries, each with what it waits on (see
-/// [`QueueEntry::waiting_on`]); `budgeted` says a job budget is set.
+/// [`QueueEntry::waiting_on`]).
 fn queue_entries(
     tickets: Vec<TicketView>,
     holder_id: Option<String>,
-    budgeted: bool,
     wall: Option<Watched>,
 ) -> Vec<QueueEntry> {
     let waiting_on: Vec<_> = tickets
         .iter()
         .map(|t| {
             let key = t.record.as_ref().map(TicketRecord::key);
-            let ahead = |kind| {
-                let ahead = ahead_of_kind(&tickets, kind, key.as_ref()?, wall)?;
-                Some(ahead.id.clone())
-            };
-            let job_ahead = || {
-                if budgeted {
-                    ahead(WaiterKind::Job)
-                } else {
-                    None
-                }
-            };
+            let id = |ahead: Option<&TicketView>| ahead.map(|t| t.id.clone());
             match t.kind {
-                WaiterKind::Measurement => ahead(WaiterKind::Measurement)
-                    .or_else(|| holder_id.clone())
-                    .or_else(job_ahead),
-                WaiterKind::Job => holder_id.clone().or_else(job_ahead),
+                WaiterKind::Measurement => {
+                    id(key.as_ref().and_then(|key| ahead_of(&tickets, key, wall)))
+                        .or_else(|| holder_id.clone())
+                        .or_else(|| {
+                            id(last_before(&tickets, key.as_ref()?, wall, |t| {
+                                t.kind == WaiterKind::Job
+                            }))
+                        })
+                }
+                WaiterKind::Job => holder_id.clone().or_else(|| {
+                    let lane = t.record.as_ref()?.owner.lane()?;
+                    id(ahead_in_lane(&tickets, lane, key.as_ref()?, wall))
+                }),
             }
         })
         .collect();
@@ -239,6 +265,11 @@ fn queue_entries(
             stalled: t.stalled(wall),
             waiting_on,
             id: t.id,
+            size: t
+                .record
+                .as_ref()
+                .filter(|_| t.kind == WaiterKind::Job)
+                .and_then(|r| r.owner.job_size()),
             since: t.record.as_ref().map(|r| r.since),
             record: t.record.map(|r| r.owner),
         })
@@ -246,7 +277,7 @@ fn queue_entries(
 }
 
 /// The report for people.
-fn human(report: &Report, configured_slots: Option<u32>) -> String {
+fn human(report: &Report) -> String {
     let mut s = format!("mode: {}\n", report.mode);
     let perf = &report.perf;
     // Set whenever the lock is held.
@@ -287,34 +318,11 @@ fn human(report: &Report, configured_slots: Option<u32>) -> String {
         "jobs: {} running, {stale} stale\n",
         report.jobs.len() - stale
     ));
-    let budget = &report.budget;
-    match budget.slots {
-        None => s.push_str("budget: off\n"),
-        Some(n) => {
-            let source = match (report.mode, configured_slots) {
-                (Mode::LowCompute, None) => " (low compute mode)".to_owned(),
-                (Mode::LowCompute, Some(c)) if c > n => {
-                    format!(" (low compute mode; configured: {c})")
-                }
-                (Mode::Normal, None) => " (dynamic)".to_owned(),
-                _ => String::new(),
-            };
-            let damaged = if budget.damaged {
-                " [DAMAGED: the budget file cannot be read as a count; read as this]"
-            } else {
-                ""
-            };
-            let over = if budget.over {
-                " [OVER: the running jobs hold more than the budget; no job starts until they fit]"
-            } else {
-                ""
-            };
-            let tag = format!("{source}{damaged}{over}");
-            s.push_str(&format!(
-                "budget: {} of {n} job slot(s) in use{tag}\n",
-                budget.in_use
-            ));
-        }
+    for (lane, view) in [
+        (Lane::Medium, &report.lanes.medium),
+        (Lane::Large, &report.lanes.large),
+    ] {
+        s.push_str(&lane_line(lane, view, report.mode));
     }
     for job in &report.jobs {
         let tag = match job.state {
@@ -329,7 +337,7 @@ fn human(report: &Report, configured_slots: Option<u32>) -> String {
                     "    since {}, pid {}{}\n",
                     time::iso8601(owner.started),
                     owner.pid,
-                    slots_held(budget, owner)
+                    size_said(job.size)
                 ));
                 s.push_str(&format!("    $ {}\n", owner.command_line()));
             }
@@ -339,10 +347,7 @@ fn human(report: &Report, configured_slots: Option<u32>) -> String {
     s.push_str(&format!("queue: {} waiting\n", report.queue.len()));
     let held = perf.state != PerfState::Free;
     for waiter in &report.queue {
-        let kind = match waiter.kind {
-            WaiterKind::Job => "job",
-            WaiterKind::Measurement => "measurement",
-        };
+        let kind = waiter.kind.name();
         let tag = if waiter.stalled {
             " [STALLED: it stopped looking; it holds nobody back]"
         } else {
@@ -351,10 +356,10 @@ fn human(report: &Report, configured_slots: Option<u32>) -> String {
         let on = match &waiter.waiting_on {
             Some(id) => format!("waiting on {}", sanitize(id)),
             None if held => "waiting on the perf lock".to_owned(),
-            None if waiter.kind == WaiterKind::Job && budget.slots.is_some() => {
-                "waiting for job slots".to_owned()
-            }
-            None => "next".to_owned(),
+            None => waiter.size.and_then(Size::lane).map_or_else(
+                || "next".to_owned(),
+                |lane| format!("waiting for a place in the {lane} lane"),
+            ),
         };
         match (&waiter.record, waiter.since) {
             (Some(owner), Some(since)) => {
@@ -363,10 +368,7 @@ fn human(report: &Report, configured_slots: Option<u32>) -> String {
                     "    since {}, {on}, pid {}{}\n",
                     time::iso8601(since),
                     owner.pid,
-                    match waiter.kind {
-                        WaiterKind::Job => slots_held(budget, owner),
-                        WaiterKind::Measurement => String::new(),
-                    }
+                    size_said(waiter.size)
                 ));
                 s.push_str(&format!("    $ {}\n", owner.command_line()));
             }
@@ -379,11 +381,34 @@ fn human(report: &Report, configured_slots: Option<u32>) -> String {
     s
 }
 
-/// `, K slot(s)` for a job under a job budget, else nothing: without one, the
-/// slots a job declared decide nothing.
-fn slots_held(budget: &BudgetView, owner: &Owner) -> String {
-    match budget.slots {
-        Some(_) => format!(", {} slot(s)", budget::slots_of(Some(owner))),
-        None => String::new(),
-    }
+/// `medium: 2 of 7 running`, where the limit comes from when it is not simply
+/// the one set, and what is wrong with it.
+fn lane_line(lane: Lane, view: &LaneView, mode: Mode) -> String {
+    let source = match (mode, view.set) {
+        (Mode::LowCompute, Some(set)) if set > view.limit => {
+            format!(" (low compute mode; set: {set})")
+        }
+        (Mode::LowCompute, _) => " (low compute mode)".to_owned(),
+        (Mode::Normal, None) => " (default)".to_owned(),
+        (Mode::Normal, Some(_)) => String::new(),
+    };
+    let damaged = if view.damaged {
+        " [DAMAGED: its limit file cannot be read as a count; read as the lowest limit]"
+    } else {
+        ""
+    };
+    let over = if view.over {
+        " [OVER: more run than the limit; none starts until fewer do]"
+    } else {
+        ""
+    };
+    format!(
+        "{lane}: {} of {} running{source}{damaged}{over}\n",
+        view.running, view.limit
+    )
+}
+
+/// `, medium` for a job of that size, else nothing.
+fn size_said(size: Option<Size>) -> String {
+    size.map_or_else(String::new, |size| format!(", {size}"))
 }

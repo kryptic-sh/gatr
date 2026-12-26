@@ -26,11 +26,10 @@ unprivileged `gatr` could not set it there.
 What the CPU stage costs:
 
 - `gatr` has nothing that detects a desktop session; how to on each OS is open.
-- More than job start: `limit::rebalance_normal` re-pins running jobs at every
-  start and exit, and `widen_normal` and `gatr mode normal` put them back on
-  `Owner::cpus`, so all of them must leave the core out. Under
-  `gatr limit jobs N` there are no CPU slices, so that needs new pinning, and a
-  lone job is not pinned at all.
+- More than job start: `limit::rebalance_normal` re-pins the medium and large
+  jobs at every start and exit, and `gatr mode normal` puts every job back on
+  `Owner::cpus`, so both must leave the core out. A lone job and small ones are
+  not pinned at all.
 - Linux numbers SMT siblings apart (0 and 16 on a 16-core, 32-thread machine),
   so freeing a physical core means leaving both its numbers out of a job's
   recorded CPUs. `partition_cpus` and `is_gatr_affinity` work on runs of that

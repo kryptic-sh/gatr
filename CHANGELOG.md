@@ -8,6 +8,42 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Breaking
+
+- `gatr job --slots K` is gone, replaced by `gatr job --size small|medium|large`
+  (see Added). `--slots` is a usage error that names it.
+- `gatr limit jobs N|off` is gone, replaced by `gatr limit medium N|off` and
+  `gatr limit large N|off`, and is a usage error that names them. A job budget
+  set with gatr 0.2.0 is ignored: set the new limits instead. `gatr clean`
+  removes the old `budget` file.
+- The default limit on jobs has changed. It was `CPUs / 2` jobs of any kind; now
+  medium and large jobs have one each, 7 and 3 on 32 CPUs (the README says how
+  they are counted), so fewer run at once except on a machine with few CPUs. A
+  job without `--size` is medium.
+- `gatr status` shows a `medium:` and a `large:` line in place of `budget:`, and
+  `--json` a `lanes` object in place of `budget`. Each entry of `jobs` and
+  `queue` has a `size`, null for a measurement or a nested job. A job's record
+  has `size` in place of `slots`, and one started inside another job that it has
+  left has `nested_in`, that job's id.
+- Upgrade every `gatr` on a machine together: 0.2.0 still keeps the lock beside
+  this version, but knows nothing of sizes and their limits.
+
+### Added
+
+- `gatr job --size small|medium|large` says what a job costs. Medium and large
+  jobs each have a limit and a first-come queue of their own, so queued test
+  suites hold up no linter; any number of small jobs run, each with its build
+  tools held to a parallelism of 1. Without `--size` a job is medium and names
+  the choices on stderr.
+
+### Changed
+
+- Jobs split the CPUs evenly (parallelism, and CPU pinning on Linux and Windows)
+  whether or not a limit is set. Before, a set job budget turned the pinning off
+  and gave each job a fixed share.
+- Low compute mode runs at most 1 medium and 1 large job at a time, in place of
+  2 job slots, and does not limit how many small ones run.
+
 ### Fixed
 
 - A damaged record of a running job (`jobs/<id>.json`) that still parses no

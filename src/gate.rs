@@ -4,9 +4,9 @@
 //! on Windows a job's entry is also alive while its job object has processes.
 //!
 //! - **Job:** take `gate` shared (queued while a measurement holds it) →
-//!   take the `budget.lock` mutex → under a job budget, look whether the job
-//!   fits (see `budget.rs`); when it does not, release the mutex and `gate`,
-//!   and wait (queued) holding neither, then start again → register an entry
+//!   take the `budget.lock` mutex → look whether the job may start (see
+//!   `budget.rs`); when it may not, release the mutex and `gate`, and wait
+//!   (queued) holding neither, then start again → register an entry
 //!   (`jobs/<id>.lock`, locked exclusive before it becomes visible, then
 //!   `jobs/<id>.json`) → release the mutex, then `gate` → run the command,
 //!   which keeps the entry alive → remove the entry once nothing of the job
@@ -26,36 +26,35 @@
 //!
 //! **The queue.** Waiters take turns through tickets in `queue/` (see
 //! `queue.rs`), not by whoever looks first once `gate` is let go. A job takes
-//! one when it finds a measurement holding `gate`, and gives it back once
-//! registered; a measurement takes one before it first tries `gate`, and gives
-//! it back once it holds `gate` or gives up.
+//! one when it first has to wait, and gives it back once registered; a
+//! measurement takes one before it first tries `gate`, and gives it back once
+//! it holds `gate` or gives up.
 //!
 //! A ticket holds others back only while it counts: its waiter is alive and
 //! still looking ([`TicketView::counts`]). One whose waiter stopped looking (a
-//! stopped process), as a measurement watched it, is stalled, and holds
-//! nobody back until it looks again.
+//! stopped process), as the waiter it holds back watched it, is stalled, and
+//! holds nobody back until it looks again.
 //!
-//! 1. Waiting jobs go before any waiting measurement: a measurement that has
-//!    taken `gate` exclusive looks at the queue before it stores its deadline,
-//!    and lets go and waits again while a job ticket counts. Jobs never wait
-//!    for a queued measurement, only for the one holding `gate`, so every job
-//!    waiting as a hold ends registers before the next measurement drains.
-//!    Under a job budget, the jobs queued before the measurement's own ticket,
-//!    fitting or not, and not those queued after it ([`jobs_first`]):
-//!    arrival order across both kinds.
+//! 1. A measurement lets every job queued before it start first, whatever its
+//!    size and whether or not it can start yet, and none queued after it
+//!    ([`jobs_first`]): once it has taken `gate` exclusive it looks at the
+//!    queue before it stores its deadline, and lets go and waits again while
+//!    the ticket of such a job counts. Jobs never wait for a queued
+//!    measurement, only for the one holding `gate`, so later ones may start
+//!    meanwhile (see `budget.rs`).
 //! 2. Measurements go in arrival order: one tries `gate` only while no
 //!    measurement ticket older than its own ([`queue::Key`]) counts, and looks
 //!    again once it holds `gate`, for one whose record landed meanwhile.
-//! 3. Neither starves: without a budget, a job ticket exists only while a
-//!    measurement holds `gate` (or for the instant between a job finding it
-//!    held and registering), so a measurement waits only for the jobs queued
-//!    behind the last hold, which register within a look or two of its
-//!    release; under one, only for the jobs queued before it, which jobs
-//!    arriving later cannot add to. A stopped waiter of either kind stops
-//!    counting once it is stalled. A measurement's `--drain` bounds its
-//!    whole wait for jobs, the ones it lets go first included, on one clock
-//!    ([`Measurement::acquire`]): it gives up rather than wait without end
-//!    behind a job that cannot get its slots.
+//! 3. Neither starves the other: of the measurements, a queued job waits only
+//!    for those that take `gate` before its turn, as one queued after it lets
+//!    it go first (it also waits for the jobs of its lane queued before it and
+//!    for a place in the lane, see `budget.rs`); and a measurement waits only
+//!    for the jobs queued before it to start, which jobs arriving later cannot
+//!    add to; from then on it holds `gate`, and no job starts. A stopped waiter
+//!    of either kind stops counting once it is stalled. A measurement's
+//!    `--drain` bounds its whole wait for jobs, the ones it lets go first
+//!    included, on one clock ([`Measurement::acquire`]): it gives up rather
+//!    than wait without end behind a job that cannot get a place in its lane.
 //! 4. Jobs still go past a lapsed measurement, and give their ticket back
 //!    once registered.
 //! 5. `perf-extend` refuses to move a hold's expiry later while a job ticket
@@ -83,7 +82,7 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::budget::{Admission, Admitted, Budgeted, Waiting, admit, jobs_first};
+use crate::budget::{Admission, Admitted, Waiting, admit, jobs_first};
 use crate::exit;
 use crate::log::log;
 use crate::mode::{Mode, read_mode, read_mode_quietly};
@@ -737,11 +736,11 @@ impl WaitLog {
         self.last = Some(key);
     }
 
-    /// A job waiting for the job budget.
-    pub fn budget(&mut self, why: &Waiting) {
+    /// A job waiting to be admitted, while no measurement holds the lock.
+    pub fn admission(&mut self, why: &Waiting) {
         let key = match why {
             Waiting::Behind { id, .. } => format!("behind {id}"),
-            Waiting::Slots { in_use, budget, .. } => format!("slots {in_use} {budget}"),
+            Waiting::Full { running, limit, .. } => format!("full {running} {limit}"),
         };
         if self.last.as_ref() == Some(&key) {
             return;
@@ -750,19 +749,11 @@ impl WaitLog {
             Waiting::Behind { describe, .. } => {
                 log!("waiting: queued behind job {describe}");
             }
-            Waiting::Slots {
-                in_use,
-                budget,
-                slots,
-            } if slots > budget => log!(
-                "waiting: {in_use} of {budget} job slot(s) in use; this job needs {slots}, \
-                 more than the budget, so it runs once no other job does"
-            ),
-            Waiting::Slots {
-                in_use,
-                budget,
-                slots,
-            } => log!("waiting: {in_use} of {budget} job slot(s) in use; this job needs {slots}"),
+            Waiting::Full {
+                lane,
+                running,
+                limit,
+            } => log!("waiting: {running} of {limit} {lane} job(s) running"),
         }
         self.last = Some(key);
     }
@@ -783,24 +774,17 @@ impl WaitLog {
 }
 
 /// Register a job, waiting while a measurement holds the lock and going past
-/// one that lapsed, and while it does not fit the job budget (see
-/// `budget.rs`; unless `budgeted` says it is nested). Queued (see the module
-/// doc) from the first look that has to wait until it has registered.
-/// Returns its registration, the configured budget it was admitted under
-/// (`None`: no budget file, or nested), and the total active slots including
-/// this job (`0` when nested).
-pub fn enter_job(
-    paths: &Paths,
-    owner: &Owner,
-    budgeted: Budgeted,
-) -> io::Result<(Job, Option<u32>, u64)> {
+/// one that lapsed, and while it may not start yet (see `budget.rs`). Queued
+/// (see the module doc) from the first look that has to wait until it has
+/// registered. Returns its registration and its place in its lane.
+pub fn enter_job(paths: &Paths, owner: &Owner) -> io::Result<Admitted> {
     let gate = paths.open_gate()?;
     let mut waiting = WaitLog::default();
     let mut said_once = SaidOnce::default();
     let mut queued = false;
     let mut ticket: Option<Ticket> = None;
-    // Judges stalled jobs queued before this one, under a budget, by what
-    // this job itself watched (see `queue.rs`).
+    // Judges stalled jobs queued before this one by what this job itself
+    // watched (see `queue.rs`).
     let mut watcher = Watcher::default();
     loop {
         if let Some(ticket) = &mut ticket {
@@ -809,26 +793,21 @@ pub fn enter_job(
         let watched = watcher.look(SystemTime::now(), Instant::now());
         match gate.try_lock_shared() {
             Ok(()) => {
-                let (admitted, said) =
-                    admit(paths, owner, budgeted, &mut ticket, &mut queued, watched);
+                let (admitted, said) = admit(paths, owner, &mut ticket, &mut queued, watched);
                 match admitted {
-                    Ok(Admission::Admitted(Admitted {
-                        job,
-                        configured,
-                        active_slots,
-                    })) => {
+                    Ok(Admission::Admitted(admitted)) => {
                         // Before `gate` is let go: a measurement that takes
                         // it next must not find the ticket of a job that has
                         // registered.
                         drop(ticket);
                         gate.unlock()?;
                         said_once.log(said);
-                        return Ok((*job, configured, active_slots));
+                        return Ok(admitted);
                     }
                     Ok(Admission::Waiting(why)) => {
                         gate.unlock()?;
                         said_once.log(said);
-                        waiting.budget(&why);
+                        waiting.admission(&why);
                         sleep();
                         continue;
                     }
@@ -848,16 +827,12 @@ pub fn enter_job(
         }
         let held = holder(paths);
         if held.lapsed(time::now()) {
-            let (admitted, said) = admit(paths, owner, budgeted, &mut ticket, &mut queued, watched);
+            let (admitted, said) = admit(paths, owner, &mut ticket, &mut queued, watched);
             said_once.log(said);
-            let job = match admitted? {
-                Admission::Admitted(Admitted {
-                    job,
-                    configured,
-                    active_slots,
-                }) => (*job, configured, active_slots),
+            let admitted = match admitted? {
+                Admission::Admitted(admitted) => admitted,
                 Admission::Waiting(why) => {
-                    waiting.budget(&why);
+                    waiting.admission(&why);
                     sleep();
                     continue;
                 }
@@ -867,7 +842,7 @@ pub fn enter_job(
             if gate.try_lock_shared().is_ok() {
                 drop(ticket);
                 gate.unlock()?;
-                return Ok(job);
+                return Ok(admitted);
             }
             // Still held, by the same lapsed measurement: a measurement that
             // stored its deadline after the first look drains after the entry
@@ -880,12 +855,12 @@ pub fn enter_job(
                     held.describe(),
                     time::iso8601(held.deadline)
                 );
-                return Ok(job);
+                return Ok(admitted);
             }
             // Another measurement, or a later deadline: look again from the
             // start, after the usual pause, so a record that keeps changing
             // cannot make this register and drop entries in a tight loop.
-            drop(job);
+            drop(admitted);
             sleep();
             continue;
         }
@@ -895,7 +870,7 @@ pub fn enter_job(
 }
 
 /// What a waiter has said, so that a warning it meets on every look (a
-/// damaged budget file, an entry it cannot open) is said once, not on every
+/// damaged limit file, an entry it cannot open) is said once, not on every
 /// poll.
 #[derive(Default)]
 struct SaidOnce(BTreeSet<String>);
@@ -1062,13 +1037,12 @@ impl Measurement {
                         // is stored: until then no job takes this measurement
                         // for one holding. Rule 2 again, for a measurement
                         // whose record landed since the look above; then rule
-                        // 1 (normal mode always has an effective budget, so
-                        // arrival order holds across jobs and measurements).
+                        // 1.
                         let queue = read_queue().inspect_err(|_| {
                             state::unlock(&gate, &paths.gate);
                         })?;
                         let ahead = ahead_of(&queue, &key, watched);
-                        let jobs = jobs_first(&queue, &key, true, watched);
+                        let jobs = jobs_first(&queue, &key, watched);
                         if ahead.is_none() && jobs.is_empty() {
                             break;
                         }

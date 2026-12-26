@@ -79,6 +79,8 @@ fn usage_errors_exit_with_usage_status() {
         &["perf-acquire", "--drain", "-1"],
         &["perf-extend"],
         &["mode", "turbo"],
+        &["job", "--size", "huge", "true"],
+        &["limit", "medium", "0"],
         &["--man", "status"],
         &["--man-dir", "unused", "status"],
         &["--man-dir", "unused", "--man"],
@@ -92,6 +94,20 @@ fn usage_errors_exit_with_usage_status() {
             stderr(&out)
         );
         assert!(out.stdout.is_empty(), "{args:?} wrote to stdout");
+    }
+}
+
+#[test]
+fn what_0_2_0_took_is_refused_with_its_replacement() {
+    let home = tempfile::tempdir().unwrap();
+    for (args, replacement) in [
+        (&["job", "--slots", "2", "true"][..], "--size"),
+        (&["limit", "jobs", "4"], "gatr limit medium"),
+    ] {
+        let out = gatr(home.path(), args);
+        assert_eq!(out.status.code(), Some(i32::from(exit::USAGE)), "{args:?}");
+        let said = stderr(&out);
+        assert!(said.contains(replacement), "{args:?}: {said}");
     }
 }
 
@@ -132,7 +148,7 @@ fn man_dir_writes_a_page_for_every_command_and_nothing_else() {
 
     let mut expected = BTreeSet::new();
     man_page_names(&Cli::command(), "gatr", &mut expected);
-    assert!(expected.contains("gatr-limit-jobs.1"), "got {expected:?}");
+    assert!(expected.contains("gatr-limit-medium.1"), "got {expected:?}");
     let written: BTreeSet<String> = std::fs::read_dir(pages.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())

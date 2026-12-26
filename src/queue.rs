@@ -138,15 +138,15 @@ impl Watcher {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WaiterKind {
-    /// `gatr job`, waiting for the measurement holding `gate`.
+    /// `gatr job`, waiting for a measurement or for a place in its lane.
     Job,
     /// `gatr perf` or `perf-acquire`, waiting to take `gate`.
     Measurement,
 }
 
 impl WaiterKind {
-    /// Its name in a ticket's file names.
-    fn name(self) -> &'static str {
+    /// Its name in a ticket's file names and in messages.
+    pub fn name(self) -> &'static str {
         match self {
             WaiterKind::Job => "job",
             WaiterKind::Measurement => "measurement",
@@ -433,21 +433,21 @@ pub fn ahead_of<'a>(
     key: &Key,
     watched: Option<Watched>,
 ) -> Option<&'a TicketView> {
-    ahead_of_kind(queue, WaiterKind::Measurement, key, watched)
+    last_before(queue, key, watched, |t| t.kind == WaiterKind::Measurement)
 }
 
-/// The waiter of `kind` queued last before `key` that counts, to a reader
-/// that has `watched`: [`ahead_of`] for measurements, and for jobs the one a
-/// job waits behind under a job budget (see `budget.rs`).
-pub fn ahead_of_kind<'a>(
+/// The waiter queued last before `key` that counts, to a reader that has
+/// `watched`, among those `holds_back` picks. One without a record yet is
+/// never picked.
+pub fn last_before<'a>(
     queue: &'a [TicketView],
-    kind: WaiterKind,
     key: &Key,
     watched: Option<Watched>,
+    holds_back: impl Fn(&TicketView) -> bool,
 ) -> Option<&'a TicketView> {
     queue
         .iter()
-        .filter(|t| t.counts(watched) && t.kind == kind)
+        .filter(|t| t.counts(watched) && holds_back(t))
         .filter_map(|t| Some((t.record.as_ref()?.key(), t)))
         .filter(|(k, _)| k < key)
         .max_by(|(a, _), (b, _)| a.cmp(b))
@@ -599,6 +599,8 @@ mod tests {
             started: 0,
             job_object: None,
             cpus: None,
+            size: None,
+            nested_in: None,
             slots: None,
         }
     }

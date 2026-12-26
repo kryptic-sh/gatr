@@ -77,6 +77,18 @@ pub fn clean() -> Result<Status, Status> {
         Err(err) => report(format!("cannot open {}", paths.gate.display()), Err(err)),
     }
 
+    match fs::remove_file(&paths.old_budget) {
+        Ok(()) => log!(
+            "removed the job budget an older gatr set, which nothing reads any more: \
+             set `gatr limit medium N` and `gatr limit large N` instead"
+        ),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => report(
+            format!("cannot remove {}", paths.old_budget.display()),
+            Err(err),
+        ),
+    }
+
     if let Err(err) = remove_unlocked(&paths.perf_locks) {
         report(
             format!("cannot clean {}", paths.perf_locks.display()),

@@ -17,6 +17,7 @@ mod queue;
 #[cfg(any(windows, test))]
 mod resolve;
 mod run;
+mod size;
 mod state;
 #[allow(unsafe_code)]
 mod sys;

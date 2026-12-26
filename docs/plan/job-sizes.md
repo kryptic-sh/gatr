@@ -169,10 +169,10 @@ priority.
 
 ## Mixed versions
 
-A v0.2.0 entry or ticket has no size or priority: it reads as medium and normal.
-An older `gatr` beside a new one keeps the lock but not the lanes, and the new
-version says nothing about it, so a machine is upgraded in one go. One machine
-is still on v0.1.1.
+A v0.2.0 entry or ticket has no size or priority: it reads as medium and normal,
+or as nested if it records 0 slots. An older `gatr` beside a new one keeps the
+lock but not the lanes, and the new version says nothing about it, so a machine
+is upgraded in one go. One machine is still on v0.1.1.
 
 ## Slices
 

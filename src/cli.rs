@@ -5,8 +5,11 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use clap::error::{ContextKind, ContextValue};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
+
+use crate::size::Size;
 
 /// `gatr`'s command line. Its `--help` summary is the package `description` in
 /// `Cargo.toml` (`about` with no value), not this comment.
@@ -40,10 +43,11 @@ pub enum Command {
         #[arg(long, value_name = "TEXT")]
         what: Option<String>,
 
-        /// The job slots it holds against the job budget (`gatr limit jobs`),
-        /// and so its share of the CPUs under one.
-        #[arg(long, value_name = "K", default_value_t = crate::budget::DEFAULT_SLOTS, value_parser = parse_slots)]
-        slots: u32,
+        /// What the job costs the machine; medium without it. Medium and
+        /// large jobs each have a limit and a queue of their own (`gatr
+        /// limit`).
+        #[arg(long, value_enum, value_name = "SIZE")]
+        size: Option<Size>,
 
         /// The command to run, with its arguments. Options stop at `--` or at
         /// the first word that is not an option.
@@ -107,7 +111,7 @@ pub enum Command {
         #[arg(value_enum)]
         mode: Option<ModeArg>,
     },
-    /// Show or set a machine-wide limit on jobs.
+    /// Show or set how many medium or large jobs may run at once.
     Limit {
         #[command(subcommand)]
         limit: LimitCommand,
@@ -144,38 +148,38 @@ pub struct MeasureOpts {
 /// The limits `gatr limit` shows and sets.
 #[derive(Debug, Subcommand)]
 pub enum LimitCommand {
-    /// Show the job budget, or set it: the job slots the running jobs may
-    /// hold between them, or `off` for no budget.
-    Jobs {
-        /// A number of slots, or `off`; omit it to show the current budget.
-        #[arg(value_name = "N|off", value_parser = parse_budget)]
-        budget: Option<BudgetArg>,
-    },
+    /// Show or set how many medium jobs may run at once.
+    Medium(LimitOpts),
+    /// Show or set how many large jobs may run at once.
+    Large(LimitOpts),
 }
 
-/// The job budget `gatr limit jobs` sets.
+/// What `gatr limit medium` and `gatr limit large` take.
+#[derive(Debug, Clone, Args)]
+pub struct LimitOpts {
+    /// A number of jobs, or `off` for the default, which follows from the
+    /// number of CPUs; omit it to show the limit set.
+    #[arg(value_name = "N|off", value_parser = parse_limit)]
+    pub limit: Option<LimitArg>,
+}
+
+/// The limit `gatr limit` sets on a lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BudgetArg {
-    /// No budget: any number of jobs run at once.
+pub enum LimitArg {
+    /// No limit of its own: the default one.
     Off,
-    /// This many job slots.
-    Slots(u32),
+    /// This many jobs.
+    Jobs(u32),
 }
 
-/// Parse a job budget: `off`, or a count as [`parse_slots`] takes it.
-fn parse_budget(s: &str) -> Result<BudgetArg, String> {
+/// Parse a limit: `off`, or ASCII digits only, at least 1.
+fn parse_limit(s: &str) -> Result<LimitArg, String> {
     if s == "off" {
-        return Ok(BudgetArg::Off);
+        return Ok(LimitArg::Off);
     }
-    parse_slots(s)
-        .map(BudgetArg::Slots)
-        .map_err(|_| "takes a whole number of slots, at least 1, or `off`".to_owned())
-}
-
-/// Parse a count of job slots: ASCII digits only, at least 1.
-fn parse_slots(s: &str) -> Result<u32, String> {
     crate::budget::parse_count(s)
-        .ok_or_else(|| "takes a whole number of slots, at least 1".to_owned())
+        .map(LimitArg::Jobs)
+        .ok_or_else(|| "takes a whole number of jobs, at least 1, or `off`".to_owned())
 }
 
 /// Compute modes `gatr mode` switches between.
@@ -210,9 +214,19 @@ fn parse_minutes(s: &str) -> Result<u32, String> {
 }
 
 impl Cli {
+    /// Parse `args`, the program's name first. An option or subcommand that
+    /// was removed is refused with what replaced it.
+    pub fn from_args(
+        args: impl IntoIterator<Item = impl Into<OsString> + Clone>,
+    ) -> Result<Self, clap::Error> {
+        let cli = Self::try_parse_from(args).map_err(name_the_replacement)?;
+        cli.validate()?;
+        Ok(cli)
+    }
+
     /// Reject combinations clap's `exclusive = true` does not catch on its own
     /// (`--completions`, `--man` or `--man-dir` combined with a subcommand).
-    pub fn validate(&self) -> Result<(), clap::Error> {
+    fn validate(&self) -> Result<(), clap::Error> {
         if self.command.is_some() {
             for (given, flag) in [
                 (self.completions.is_some(), "--completions <SHELL>"),
@@ -229,6 +243,35 @@ impl Cli {
         }
         Ok(())
     }
+}
+
+/// `err`, with a tip naming what replaced the option or subcommand it refuses,
+/// if that was one of gatr 0.2.0's: `job --slots` or `limit jobs`.
+fn name_the_replacement(mut err: clap::Error) -> clap::Error {
+    let refused = |kind| match err.get(kind) {
+        Some(ContextValue::String(refused)) => Some(refused.as_str()),
+        _ => None,
+    };
+    // clap tells which subcommand refused it only in the usage line it shows:
+    // `Usage: gatr job [OPTIONS] ...`.
+    let usage = match err.get(ContextKind::Usage) {
+        Some(ContextValue::StyledStr(usage)) => usage.to_string(),
+        _ => return err,
+    };
+    let tip = match usage.split_whitespace().nth(2) {
+        Some("job") if refused(ContextKind::InvalidArg) == Some("--slots") => {
+            "`--slots` is gone: say what the job costs with `--size small|medium|large`"
+        }
+        Some("limit") if refused(ContextKind::InvalidSubcommand) == Some("jobs") => {
+            "`limit jobs` is gone: use `gatr limit medium N|off` and `gatr limit large N|off`"
+        }
+        _ => return err,
+    };
+    err.insert(
+        ContextKind::Suggested,
+        ContextValue::StyledStrs(vec![tip.into()]),
+    );
+    err
 }
 
 /// Write shell completion definitions for `shell` to `out`.
@@ -272,7 +315,7 @@ pub fn write_man(out: &mut impl Write) -> io::Result<()> {
 
 /// Write the man page of `gatr` and of each of its visible subcommands, nested
 /// ones included, into `dir`, which must exist: `gatr.1`, `gatr-job.1`,
-/// `gatr-limit-jobs.1` and so on.
+/// `gatr-limit-medium.1` and so on.
 pub fn write_man_dir(dir: &Path) -> io::Result<()> {
     clap_mangen::generate_to(Cli::command(), dir)
 }
@@ -283,8 +326,7 @@ mod tests {
     use clap::error::ErrorKind;
 
     fn parse(args: &[&str]) -> Result<Command, clap::Error> {
-        let cli = Cli::try_parse_from(std::iter::once("gatr").chain(args.iter().copied()))?;
-        cli.validate()?;
+        let cli = Cli::from_args(std::iter::once("gatr").chain(args.iter().copied()))?;
         Ok(cli.command.expect("a subcommand was given"))
     }
 
@@ -474,47 +516,94 @@ mod tests {
     }
 
     #[test]
-    fn job_slots_default_to_one_and_are_whole_counts() {
-        let slots_of = |args: &[&str]| match parse(args).unwrap() {
-            Command::Job { slots, .. } => slots,
+    fn a_job_takes_one_of_three_sizes_or_none() {
+        let size_of = |args: &[&str]| match parse(args).unwrap() {
+            Command::Job { size, .. } => size,
             other => panic!("expected job, got {other:?}"),
         };
-        assert_eq!(slots_of(&["job", "true"]), 1);
-        assert_eq!(slots_of(&["job", "--slots", "3", "true"]), 3);
-        assert_eq!(slots_of(&["job", "--slots", "007", "true"]), 7);
-        for bad in ["", "0", "-1", "+2", "1.5", "two", "4294967296"] {
-            assert!(
-                parse(&["job", "--slots", bad, "true"]).is_err(),
-                "--slots {bad:?} should be rejected"
-            );
+        assert_eq!(size_of(&["job", "true"]), None);
+        for (word, size) in [
+            ("small", Size::Small),
+            ("medium", Size::Medium),
+            ("large", Size::Large),
+        ] {
+            assert_eq!(size_of(&["job", "--size", word, "true"]), Some(size));
         }
+        assert_eq!(
+            parse(&["job", "--size", "huge", "true"])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidValue
+        );
     }
 
     #[test]
-    fn limit_jobs_takes_a_count_or_off() {
-        let budget_of = |args: &[&str]| match parse(args).unwrap() {
-            Command::Limit {
-                limit: LimitCommand::Jobs { budget },
-            } => budget,
-            other => panic!("expected limit jobs, got {other:?}"),
-        };
-        assert_eq!(budget_of(&["limit", "jobs"]), None);
-        assert_eq!(
-            budget_of(&["limit", "jobs", "4"]),
-            Some(BudgetArg::Slots(4))
-        );
-        assert_eq!(budget_of(&["limit", "jobs", "off"]), Some(BudgetArg::Off));
-        for bad in ["0", "Off", "none", "2.5", "+2"] {
-            assert_eq!(
-                parse(&["limit", "jobs", bad]).unwrap_err().kind(),
-                ErrorKind::ValueValidation,
-                "{bad:?}"
-            );
+    fn a_limit_takes_a_count_or_off() {
+        for lane in ["medium", "large"] {
+            let limit_of = |args: &[&str]| match (lane, parse(args).unwrap()) {
+                (
+                    "medium",
+                    Command::Limit {
+                        limit: LimitCommand::Medium(opts),
+                    },
+                )
+                | (
+                    "large",
+                    Command::Limit {
+                        limit: LimitCommand::Large(opts),
+                    },
+                ) => opts.limit,
+                (_, other) => panic!("expected limit {lane}, got {other:?}"),
+            };
+            assert_eq!(limit_of(&["limit", lane]), None);
+            assert_eq!(limit_of(&["limit", lane, "4"]), Some(LimitArg::Jobs(4)));
+            assert_eq!(limit_of(&["limit", lane, "007"]), Some(LimitArg::Jobs(7)));
+            assert_eq!(limit_of(&["limit", lane, "off"]), Some(LimitArg::Off));
+            for bad in ["", "0", "Off", "none", "2.5", "+2", "4294967296"] {
+                assert_eq!(
+                    parse(&["limit", lane, bad]).unwrap_err().kind(),
+                    ErrorKind::ValueValidation,
+                    "{bad:?}"
+                );
+            }
+            // Taken for an option, which `limit` has none of.
+            assert!(parse(&["limit", lane, "-2"]).is_err());
+            assert!(parse(&["limit", lane, "2", "3"]).is_err());
         }
-        // Taken for an option, which `limit jobs` has none of.
-        assert!(parse(&["limit", "jobs", "-2"]).is_err());
         assert!(parse(&["limit"]).is_err());
-        assert!(parse(&["limit", "jobs", "2", "3"]).is_err());
+    }
+
+    #[test]
+    fn what_was_removed_is_refused_with_its_replacement() {
+        for (args, replacement) in [
+            (&["job", "--slots", "2", "true"][..], "--size"),
+            (&["job", "--slots=2", "--", "true"], "--size"),
+            (&["job", "--what", "w", "--slots"], "--size"),
+            (&["limit", "jobs"], "gatr limit medium"),
+            (&["limit", "jobs", "4"], "gatr limit large"),
+            (&["limit", "jobs", "off"], "gatr limit large"),
+        ] {
+            let err = parse(args).unwrap_err();
+            assert_eq!(err.exit_code(), i32::from(crate::exit::USAGE), "{args:?}");
+            let text = err.to_string();
+            assert!(text.contains(replacement), "{args:?}: {text}");
+        }
+        // Nothing else gets a tip, nor the same words anywhere else.
+        for args in [
+            &["job", "--bogus", "true"][..],
+            &["jobs"],
+            &["help", "jobs"],
+            &["perf", "--slots", "2", "true"],
+            &["status", "--slots"],
+            &["--slots", "2", "job", "true"],
+            &["limit", "--slots"],
+            &["limit", "medium", "--slots"],
+        ] {
+            let text = parse(args).unwrap_err().to_string();
+            assert!(!text.contains("is gone"), "{args:?}: {text}");
+        }
+        // The command's own options are its own.
+        assert!(parse(&["job", "make", "--slots", "2"]).is_ok());
     }
 
     #[test]

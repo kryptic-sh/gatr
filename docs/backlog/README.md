@@ -22,14 +22,12 @@ deletes its file and its line.
 - [Confirm the harness markers gatr reads](agent-harness-markers.md)
 - [A process stopped inside a mutex blocks every job](budget-mutex-stall.md)
 - [Two ways a nested job goes wrong](nested-jobs.md)
-- [The queue's promise is stated too broadly](queue-promise-too-broad.md)
 - [A measurement without a ticket resets an older one's drain clock](ticketless-measurement-drain-clock.md)
 
 ## CPU limits and low compute mode
 
 - [`gatr` moves a thread that chose a run of CPUs](chosen-cpu-runs-moved.md)
 - [`gatr mode normal` leaves macOS jobs in the background band](macos-background-band.md)
-- [`--slots` does not widen a job's CPU slice](slots-cpu-slices.md)
 
 ## Windows
 

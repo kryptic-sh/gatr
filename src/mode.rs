@@ -1,4 +1,4 @@
-//! Low compute mode: the mode file, the job budget cap, and the parallelism
+//! Low compute mode: the mode file, its cap on each lane, and the parallelism
 //! a job's command is held to while it is on. What it does to processes is in
 //! `limit.rs`.
 
@@ -16,8 +16,9 @@ use crate::state::{Paths, remove_if_exists, write_atomic};
 #[cfg(any(not(target_os = "macos"), test))]
 pub const LOW_COMPUTE_CPUS: usize = 2;
 
-/// Maximum job slots in use at once while low compute mode is on.
-pub const LOW_COMPUTE_JOBS: u32 = 2;
+/// Jobs of each lane that run at once while low compute mode is on, whatever
+/// limit is set: the least a limit can be.
+pub const LOW_COMPUTE_LANE_LIMIT: u32 = 1;
 
 /// Parallelism each job's command is capped at while low compute mode is on.
 pub const LOW_COMPUTE_PARALLELISM: usize = 1;
@@ -26,7 +27,7 @@ pub const LOW_COMPUTE_PARALLELISM: usize = 1;
 const LOW_COMPUTE_TEXT: &str = "low-compute";
 
 /// The parallelism variables of the common build tools, capped while low
-/// compute mode is on, and to a job's share of the CPUs under a job budget.
+/// compute mode is on, and to a job's share of the CPUs otherwise.
 pub const PARALLELISM_VARS: [&str; 5] = [
     "CARGO_BUILD_JOBS",
     "RUST_TEST_THREADS",

@@ -13,9 +13,11 @@
 //!   measurement waiting to take `gate`. The lock file's modification time is
 //!   when the waiter counts as stalled unless it looks again (see `queue.rs`).
 //! - `mode`: present while low compute mode is on (see `mode.rs`).
-//! - `budget`: the job budget, a number of job slots on one line, present
-//!   while one is set; `budget.lock`: the mutex every job's admission and
-//!   every change of the budget take (see `budget.rs`).
+//! - `medium-limit`, `large-limit`: how many jobs of that size may run at
+//!   once, on one line, each present while it is set; `budget.lock`: the mutex
+//!   every job's admission and every change of a limit take (see `budget.rs`).
+//! - `budget`: the job budget of gatr 0.2.0 and older, ignored; `clean`
+//!   removes it.
 //! - `.NAME.tmp`: a record being written, renamed over `NAME` when complete.
 
 use std::borrow::Cow;
@@ -30,6 +32,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::size::{Lane, Size};
 use crate::time;
 
 /// Minutes a measurement's deadline may pass before jobs stop honouring it.
@@ -57,8 +60,8 @@ pub struct Paths {
     /// The waiters' tickets (see `queue.rs`).
     pub queue: PathBuf,
     pub mode: PathBuf,
-    /// The job budget (see `budget.rs`).
-    pub budget: PathBuf,
+    /// The job budget gatr 0.2.0 and older kept: only `clean` looks at it.
+    pub old_budget: PathBuf,
     pub budget_mutex: PathBuf,
 }
 
@@ -104,7 +107,7 @@ impl Paths {
             jobs: dir.join("jobs"),
             queue: dir.join("queue"),
             mode: dir.join("mode"),
-            budget: dir.join("budget"),
+            old_budget: dir.join("budget"),
             budget_mutex: dir.join("budget.lock"),
             dir,
         }
@@ -123,6 +126,11 @@ impl Paths {
 
     pub fn job_json(&self, id: &str) -> PathBuf {
         self.jobs.join(format!("{id}.json"))
+    }
+
+    /// The limit set on `lane` (see `budget.rs`).
+    pub fn limit(&self, lane: Lane) -> PathBuf {
+        self.dir.join(format!("{lane}-limit"))
     }
 
     /// Measurement `id`'s own lock.
@@ -305,8 +313,8 @@ pub fn with_perf_mutex<T>(paths: &Paths, f: impl FnOnce() -> io::Result<T>) -> i
 }
 
 /// Run `f` holding the `budget.lock` mutex, which every job's admission takes
-/// from its look at the budget to its entry being in place, and every change
-/// of the budget takes (see `budget.rs`).
+/// from its look at the lanes to its entry being in place, and every change
+/// of a lane's limit takes (see `budget.rs`).
 pub fn with_budget_mutex<T>(paths: &Paths, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     with_mutex(&paths.budget_mutex, f)
 }
@@ -344,13 +352,39 @@ pub struct Owner {
     /// which `gatr mode normal` gives the job back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpus: Option<Vec<usize>>,
-    /// The job slots a job holds against the budget (`gatr job --slots`);
-    /// an entry without it holds one (see `budget.rs`).
+    /// A job's size (`gatr job --size`). `None` for a measurement, a nested
+    /// job, and a job recorded by gatr 0.2.0 or older: see
+    /// [`job_size`](Self::job_size).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<Size>,
+    /// The running job a nested one was started from inside, and is no longer
+    /// part of (a process that closed the inherited `GATR_JOB_FD`, as
+    /// Python's `close_fds` does). Its parent already holds a place in a
+    /// lane, and waiting for one could wait for itself: it holds none and
+    /// waits for none (see `budget.rs`). A process that left a job and kept
+    /// its `GATR_JOB_ID` (a daemon it started) is nested the same way for as
+    /// long as that job runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_in: Option<String>,
+    /// The job slots gatr 0.2.0 recorded in place of a size, read and never
+    /// written: 0 for a nested job, which it marked in no other way.
+    #[serde(default, skip_serializing)]
     pub slots: Option<u32>,
 }
 
 impl Owner {
+    /// The size of the job this describes: medium for one that records none.
+    /// `None` for a nested job, which is part of its parent.
+    pub fn job_size(&self) -> Option<Size> {
+        let nested = self.nested_in.is_some() || self.slots == Some(0);
+        (!nested).then(|| self.size.unwrap_or_default())
+    }
+
+    /// The lane the job this describes runs in, if it is in one.
+    pub fn lane(&self) -> Option<Lane> {
+        self.job_size().and_then(Size::lane)
+    }
+
     /// `AGENT (ID, session SESSION) in REPO on HOST: WHAT`, [`sanitize`]d for
     /// a terminal: every part of it comes from a record anyone could write.
     pub fn describe(&self) -> String {
@@ -506,6 +540,8 @@ mod tests {
                 started: 0,
                 job_object: None,
                 cpus: None,
+                size: None,
+                nested_in: None,
                 slots: None,
             },
             kind: PerfKind::Perf,
