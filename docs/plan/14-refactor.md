@@ -8,7 +8,10 @@ organisation rules in [AGENTS.md](../../AGENTS.md): "File size", "Finding a
 seam", "Splitting is a move", "Naming" and "Rust".
 
 A planned refactor goes before new work in its area, so these slices go before
-phases 09 to 13. The parked memory cap is the open question (first decision).
+phases 09 to 13. [Phase 15](15-job-sizes.md) is the exception, by the owner's
+decision (2026-12-26): it rewrites the budget and CPU limits, so survey those
+files again after it. The parked memory cap is the open question (first
+decision).
 
 ## Survey
 

@@ -17,8 +17,9 @@ they are done.
 - [10 — Jobs that do not block the caller](10-detached-jobs.md) — planned
 - [11 — Start estimates and a history log](11-status-eta-and-history.md) —
   planned
-- [12 — Priorities, with ageing](12-priorities.md) — planned
+- 12 — Priorities, with ageing — part of 15
 - [13 — Show jobs blocked on a build directory lock](13-cargo-lock-visibility.md)
   — planned
 - [14 — Refactor: modules, long functions, names and idiom](14-refactor.md) —
-  planned, goes before 09–13
+  planned, goes after 15 and before 09–13
+- [15 — Job sizes and queue priority](15-job-sizes.md) — in progress, goes first
