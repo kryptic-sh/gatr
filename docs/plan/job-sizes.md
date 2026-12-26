@@ -1,7 +1,7 @@
-# 15 — Job sizes and queue priority
+# Job sizes and queue priority
 
-Planned 2026-12-26 with the owner. It goes before the refactor (plan 14) by the
-owner's decision, and takes over the former phase 12 (priorities). Released as
+Planned 2026-12-26 with the owner. It goes before the [refactor](refactor.md) by
+the owner's decision, and takes over the former plan for priorities. Released as
 v0.3.0.
 
 ## Why
@@ -28,7 +28,7 @@ it can place its own.
 - The sessions share one machine, so the queue is fair between them.
 - Jobs leave 5 to 10% of the machine free, so that the desktop does not lag or
   freeze while agents work.
-- The GPU lock ([phase 09](09-gpu-lock.md)) ships in the same release.
+- The GPU lock ([plan](gpu-lock.md)) ships in the same release.
 
 ## Sizes
 
@@ -138,7 +138,7 @@ is still on v0.1.1.
 2. CPUs, niceness and priority class per size, weighted shares and the headroom.
 3. Priority: ordering, ageing, `gatr priority`, the rule for measurements.
 4. Fairness between sessions and the memory limit.
-5. The GPU lock ([phase 09](09-gpu-lock.md)).
+5. The GPU lock ([plan](gpu-lock.md)).
 6. `status` and the waiting messages. Each slice keeps the README true as it
    goes.
 7. The README and the docs, below: a move first, then the rewrite. Before the
@@ -175,10 +175,11 @@ the model: a short landing page, with the reference in `docs/`.
   cut to what stays open; `AGENTS.md` gains a line for each new topic doc that
   says when to read it. `AGENTS.md` itself is one rule behind the template, the
   dev build profile, which lands with the first code push.
-- **Closing the phases:** what 08, 09 and 15 established goes to the topic docs,
-  their files go and `docs/plan/README.md` marks them done, except that the
-  memory cap of 08 stays open. Backlog items they settle are deleted with their
-  lines, and the rest are checked against the tree.
+- **Closing the phases:** what this plan, the GPU lock and the job budget
+  established goes to the topic docs, their files go and `docs/plan/README.md`
+  marks them done, except that the [memory cap](memory-cap.md) stays open.
+  Backlog items they settle are deleted with their lines, and the rest are
+  checked against the tree.
 - **Website**, `content/gatr.html` in the `kryptic-sh.github.io` repository,
   once v0.3.0 is out. It predates the job budget: it says that any number of
   jobs run at once and that low compute pins them to 2 CPUs, and knows neither

@@ -1,7 +1,7 @@
-# 09 — A GPU lock
+# A GPU lock
 
-Built as a slice of [phase 15](15-job-sizes.md) and released with it in v0.3.0,
-by the owner's decision (2026-12-26): agents need it urgently.
+Built as a slice of the [job sizes plan](job-sizes.md) and released with it in
+v0.3.0, by the owner's decision (2026-12-26): agents need it urgently.
 
 ## Why
 

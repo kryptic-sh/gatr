@@ -1,11 +1,11 @@
-# 13 — Show jobs blocked on a build directory lock
+# Show jobs blocked on a build directory lock
 
 ## Why
 
 Agents building the same repo block on cargo's own build-directory lock
 ("Blocking waiting for file lock on build directory"). To gatr such a job is
-running, and it counts against the budget (phase 08) and delays a measurement's
-drain while doing nothing.
+running, and it counts against the budget and delays a measurement's drain while
+doing nothing.
 
 ## What to build
 

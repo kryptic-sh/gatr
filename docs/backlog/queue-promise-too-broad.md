@@ -11,4 +11,4 @@ already waiting when a job queues goes ahead of that job. Read in the code, not
 run.
 
 Reword the README and the module doc. Dropping the `budgeted` parameter is part
-of the admission-types slice of [plan 14](../plan/14-refactor.md).
+of the admission-types slice of the [refactor plan](../plan/refactor.md).

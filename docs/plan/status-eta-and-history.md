@@ -1,10 +1,10 @@
-# 11 — Start estimates and a history log
+# Start estimates and a history log
 
 ## Why
 
-With the queue visible (phase 07), agents still guess when their job will start.
-And today's starvation had to be pieced together from timestamps; a disputed
-wait should take one command to explain.
+With the queue visible, agents still guess when their job will start. And
+today's starvation had to be pieced together from timestamps; a disputed wait
+should take one command to explain.
 
 ## What to build
 
@@ -26,8 +26,8 @@ wait should take one command to explain.
 - Estimates match the rules for a holder plus queued measurements, and say
   unbounded where nothing bounds them.
 - Concurrent writers never interleave lines; rotation keeps the newest events.
-- The phase 07 starvation scenario shows up in `gatr log` as release, job start,
-  then measurement grant.
+- The starvation scenario of the fair queue shows up in `gatr log` as release,
+  job start, then measurement grant.
 
 ## Docs
 

@@ -1,4 +1,4 @@
-# 14 — Refactor: modules, long functions, names and idiom
+# Refactor: modules, long functions, names and idiom
 
 ## Status
 
@@ -8,10 +8,10 @@ organisation rules in [AGENTS.md](../../AGENTS.md): "File size", "Finding a
 seam", "Splitting is a move", "Naming" and "Rust".
 
 A planned refactor goes before new work in its area, so these slices go before
-phases 10 to 13. [Phase 15](15-job-sizes.md), with the GPU lock in it, is the
-exception, by the owner's decision (2026-12-26): it rewrites the budget and CPU
-limits, so survey those files again after it. The parked memory cap is the open
-question (first decision).
+the other planned features. The [job sizes plan](job-sizes.md), with the GPU
+lock in it, is the exception, by the owner's decision (2026-12-26): it rewrites
+the budget and CPU limits, so survey those files again after it. The parked
+memory cap is the open question (first decision).
 
 ## Survey
 
@@ -353,10 +353,10 @@ runs, so a slice that touches per-OS code (2 to 4, 6, 9, 11, 14 to 20 and 23 to
   - Its cases go to `tests/protocol/memory.rs`, its `hog` role and constants to
     `main.rs` and `roles.rs`. Its CI steps filter `--test protocol memory` and
     require exactly 2 passed, so that module holds only the cases they mean.
-- **Phases 09 to 13** follow these slices. 09 and 10 edit `cli`, `cmd/job`,
-  `cmd/status` and the job side of `gate`; 11 edits `state`, `status` and every
-  event in `gate`; 12 edits `queue`, `gate` and `cli`; 13 edits `status` and
-  `sys/linux`.
+- **The other planned features** follow these slices. The GPU lock and detached
+  jobs edit `cli`, `cmd/job`, `cmd/status` and the job side of `gate`; the start
+  estimates edit `state`, `status` and every event in `gate`; the build
+  directory lock edits `status` and `sys/linux`.
 - **Backlog fixes** in `resolve`
   ([Windows commands](../backlog/windows-command-resolution.md)) and `limit`
   ([`--slots` and CPU slices](../backlog/slots-cpu-slices.md)) wait for their

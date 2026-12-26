@@ -2,7 +2,7 @@
 
 2026-12-13
 
-The second half of [phase 08](../plan/08-job-budget.md) is parked on
+The second half of the [job budget plan](../plan/memory-cap.md) is parked on
 `wip/memory-cap` (commit `00ecdc1`, one commit on top of `b53f0af`). It adds
 `gatr limit memory SIZE|off` (`src/memory.rs`): a systemd user slice with
 `MemoryMax` and `MemorySwapMax=0` on Linux, a job object around the jobs' own on
@@ -30,10 +30,10 @@ Left:
   each after `rust-checks` in its OS's job, gated on `setup-ok` as the steps
   there are.
 - Correct that reason in the module doc of `src/memory.rs` and in the "Decided"
-  bullet the branch adds to phase 08.
+  bullet the branch adds to that plan.
 - A fresh review of the whole branch, the full gate, then a dispatched CI run.
-- Fast-forward `main`, close phase 08, and add the cap to the global agent rules
-  ("Performance measurements" in the dotfiles repository's
+- Fast-forward `main`, close that plan, and add the cap to the global agent
+  rules ("Performance measurements" in the dotfiles repository's
   `.config/agents/AGENTS.md`), which cover the fair queue and the job budget as
   of v0.2.0.
 

@@ -1,4 +1,4 @@
-# 10 — Jobs that do not block the caller
+# Jobs that do not block the caller
 
 ## Why
 

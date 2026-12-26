@@ -1,4 +1,4 @@
-# 08 — A memory cap for all jobs together
+# A memory cap for all jobs together
 
 The first half of this phase, a job budget (`gatr limit jobs`,
 `gatr job --slots`), shipped in v0.1.2: `src/budget.rs` and
