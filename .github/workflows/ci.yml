@@ -423,7 +423,7 @@ jobs:
           version: '0.15.1'
       - name: Install cargo-zigbuild
         if: matrix.zig == 'true'
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: cargo-zigbuild
       - name: Build binary (zigbuild)
@@ -489,7 +489,7 @@ jobs:
           cargo run --locked -q -- --man-dir pkgext/man
       - name: Install cargo-deb
         if: matrix.deb == 'true'
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: cargo-deb
       - name: Build .deb
@@ -512,7 +512,7 @@ jobs:
           done
       - name: Install cargo-generate-rpm
         if: matrix.rpm == 'true'
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: cargo-generate-rpm
       - name: Build .rpm
