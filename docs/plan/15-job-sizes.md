@@ -25,6 +25,9 @@ it can place its own.
   `gatr limit large N|off` replace them.
 - Each job has a priority, waiting jobs run in priority order, and an agent can
   raise its job's priority for urgent work, such as a security fix.
+- The sessions share one machine, so the queue is fair between them.
+- Jobs leave 5 to 10% of the machine free, so that the desktop does not lag or
+  freeze while agents work.
 
 ## Sizes
 
@@ -43,9 +46,16 @@ it can place its own.
   neither waits for the other's slots, so a queue of test suites holds up no
   lint. The default limit is half the shared CPUs over the size's least CPUs, at
   least 1: 7 medium and 3 large on 32 CPUs.
-- **Shared CPUs** are all but the small jobs' 2. Where that would leave fewer
-  than 6, nothing is set aside: small jobs still run on the 2 highest, and the
-  others may use them too.
+- **Headroom.** The desktop keeps CPUs / 16 (rounded down, at least 1) that no
+  job is pinned to: 2 of 32. A lone job leaves them free too. A measurement does
+  not: it runs alone and needs the whole machine.
+- **Shared CPUs** are what is left after the headroom and the small jobs' 2: 28
+  of 32. Where fewer than 6 would be left, nothing is set aside: small jobs
+  still run on the 2 highest, and the others may use every CPU.
+- **Memory** lowers the default limits: half the machine's memory over 4 GiB for
+  medium and over 8 GiB for large, at least 1. A 15 GiB machine gets 1 and 1, a
+  60 GiB one keeps 7 and 3. The figures are a first guess; measure real jobs
+  before the release. A limit the user sets is taken as it is.
 - **Shares** follow the weights and are redone as jobs start and end, as
   `limit::rebalance_normal` does today; a lone job has every shared CPU. This
   settles the backlog item on slots and CPU slices. A job's parallelism
@@ -67,14 +77,20 @@ it can place its own.
 `--priority high|normal|low` on `job`, `perf` and `perf-acquire`; normal without
 it. `gatr priority ID LEVEL` changes that of a waiting job or measurement.
 
-- **Order in a lane:** effective priority first, then arrival. A job starts only
-  when no job that ranks before it in its lane still waits. Nothing running is
-  stopped or slowed for one that waits.
+- **Order in a lane:** effective priority, then fairness, then arrival. A job
+  starts only when no job that ranks before it in its lane still waits. Nothing
+  running is stopped or slowed for one that waits.
+- **Fair between sessions:** among waiters of the same effective priority, the
+  one whose session has the fewest medium and large jobs running goes first, a
+  large one counting double, then arrival decides. So a session that queues ten
+  jobs does not hold up one that queues its first. Work without a session id
+  counts by repository. With nobody else waiting, a session may use everything.
 - **Ageing:** a waiter's effective priority rises one level for every
-  `PRIORITY_AGE` it has waited, up to high. An aged waiter arrived before the
-  high ones that came later, so it goes before them, and nobody waits forever
-  behind a stream of urgent jobs. The interval is a constant, to be set and
-  tested here; 20 minutes to start with.
+  `PRIORITY_AGE` it has waited, up to high. One interval after it has reached
+  high it is overdue: it goes before every waiter that is not, fairness
+  included, and overdue waiters go in arrival order. So nobody waits forever
+  behind urgent jobs or behind sessions with fewer running. The interval is a
+  constant, to be set and tested here; 20 minutes to start with.
 - **Between jobs and measurements** arrival order stays, with one addition: a
   measurement also lets a later job go first when that job's effective priority
   is higher than its own. Ageing bounds how long that can go on, and `--drain`
@@ -84,14 +100,20 @@ it. `gatr priority ID LEVEL` changes that of a waiting job or measurement.
   are serialized under `budget.lock`, so the worst case is one job overtaking
   another as it ages; it must never leave both waiting.
 - A clock step backwards must not lower or freeze a rank for good.
-- Priority is on trust, as the lock itself is: `status` shows who asked for
-  what.
+- Priority is on trust, as the lock itself is: `status` shows it, and who
+  changed it when that was another session.
 
 ## What an agent sees
 
 `gatr status` has to be short enough to read before each job:
 
+- first, whether a small, a medium and a large job would start now, and if not,
+  what each would wait on; `--json` has the same;
+- a measurement's holder and the latest time its hold ends;
 - one line per lane: running of limit, and how many wait;
+- one line per running job: size, session, repository, what it is, how long it
+  has run and how long it waited before that; the caller's own first and marked,
+  long text cut (`--json` has it whole);
 - the queue in the order it will be served, each with size, priority (and the
   effective one where ageing raised it), owner, what it is and how long it has
   waited;
@@ -104,16 +126,18 @@ priority.
 ## Mixed versions
 
 A v0.2.0 entry or ticket has no size or priority: it reads as medium and normal.
-A v0.2.0 `gatr` beside a new one keeps the lock but not the lanes, so the new
-version says nothing about it and the machines are upgraded in one go.
+An older `gatr` beside a new one keeps the lock but not the lanes, and the new
+version says nothing about it, so a machine is upgraded in one go. One machine
+is still on v0.1.1.
 
 ## Slices
 
 1. Sizes and lanes: `--size`, the two limits, admission, low compute's 1 and 1,
    the usage errors for the old flags.
-2. CPUs, niceness and priority class per size, and weighted shares.
+2. CPUs, niceness and priority class per size, weighted shares and the headroom.
 3. Priority: ordering, ageing, `gatr priority`, the rule for measurements.
-4. `status`, the waiting messages and the README rewrite around all of it.
+4. Fairness between sessions and the memory limit.
+5. `status`, the waiting messages and the README rewrite around all of it.
 
 Then the release, the upgrade of every machine, and last the global agent rules
 in the dotfiles repository, drafted with that session on 2026-12-26: rules that
@@ -130,13 +154,31 @@ name `--size` break an older `gatr`.
 - High before normal before low within a lane and among measurements; raising a
   waiting job; an aged low job starts before later high ones, and a stream of
   high jobs cannot hold it back past the bound.
+- A session with jobs running lets another session's first job go before its own
+  queued ones; an overdue waiter goes before both.
+- No job of any size runs on the headroom CPUs, alone or among others, and a
+  measurement may.
 - A measurement lets go for the jobs above and no others, and starts in the end.
 - An entry and a ticket from v0.2.0 are read as above.
 
-## Open, not part of this
+## What a size means
 
-- Holding new large jobs back while the disk is saturated:
-  [backlog](../backlog/desktop-session-room.md). Sizes do not cure disk
-  contention.
-- Hybrid CPUs and SMT: the 2 highest CPUs may be efficiency cores or share a
-  physical core with a job's. State it in the README.
+By cost, not by the tool's name or how long it takes: a test suite of a small
+repository can be medium, and a lint that compiles a whole workspace from
+nothing is as heavy as its test build. The README and the agent rules say so,
+with the owner's examples as the usual case.
+
+## Not part of this
+
+- **Holding jobs back while the disk is busy.** Checked on 2026-12-26: Linux's
+  `io full` pressure stayed near 60% with the disk 100% busy, while one stray
+  `find /` was blocked on it in every sample. A single process can hold that
+  figure up, so it cannot say whether another job fits. Left in the
+  [backlog](../backlog/desktop-session-room.md).
+- From the sessions' input (2026-12-26), for later: a group whose jobs run one
+  at a time, for steps that share a build directory; pausing a session's own
+  queue; a GPU lock ([phase 09](09-gpu-lock.md)), asked for by the infr session.
+- Hybrid CPUs and SMT: which cores a share lands on can change a job's speed.
+  State it in the README.
+- Work in a container daemon is outside the job's process tree, so CPU limits do
+  not reach it. State it in the README.
