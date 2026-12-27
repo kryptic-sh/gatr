@@ -56,3 +56,6 @@ on CI's runner ([both](../platforms.md#the-disk-on-windows)). Open:
   that a volume is mounted in, and on a Dev Drive, a load as on the disk that
   holds it (for a Dev Drive in a file, its own). On a network drive, a RAM disk
   and a spanned volume, `load not measured` and no error.
+- **`TEMP` and `TMP` on a second physical drive:** in the tests files give the
+  readings. `gatr perf` should show a load for each of the two drives, the
+  second as `(TMP)`.

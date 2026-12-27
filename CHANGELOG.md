@@ -27,6 +27,13 @@ and this project adheres to
   decide alone. `busy` in the `disk` of `gatr status --json` now names a
   directory there too. Jobs started by an older copy of `gatr` do not wait for
   the disk, so upgrade every copy on the machine.
+- On Windows `gatr` now looks at the directories in `TMP` and `TEMP` too, where
+  programs there put their temporary files, beside the working directory,
+  `CARGO_TARGET_DIR` and `TMPDIR`. So the warning of low space, the figures of
+  `gatr perf` and `gatr perf-acquire`, the wait for a busy disk and `busy` in
+  `gatr status --json` can name `TMP` or `TEMP`: mostly the system drive, when
+  the checkout is on another. Directories on one disk still count once, under
+  the first of them.
 
 ## [0.4.0] - 2026-12-27
 

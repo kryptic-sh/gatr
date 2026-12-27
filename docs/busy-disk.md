@@ -42,9 +42,15 @@ you.
 ## When a disk is busy
 
 `gatr` goes by the disk of the job's working directory, and by those of the
-directories that `CARGO_TARGET_DIR` and `TMPDIR` name, if they are set. A
-directory that does not exist yet counts as the one above it. If any of these
+directories that `CARGO_TARGET_DIR` and `TMPDIR` name, if they are set, on
+Windows those of `TMP` and `TEMP` too ([why](platforms.md#the-disk-on-windows)).
+A directory that does not exist yet counts as the one above it. If any of these
 disks is busy, the job waits.
+
+Two directories on one disk count once, under the first of them in that order.
+On Windows `TMP` and `TEMP` are nearly always set and mostly on the system
+drive, so with a checkout on another drive a job waits for the system drive as
+well.
 
 A disk is busy while both of these are over their threshold:
 
@@ -145,8 +151,9 @@ gatr: disk at the end: 0.10 ms a request, 0.0 in flight (the working directory)
 ## Low space
 
 A medium or large job says so if little space is left as it starts, for its
-working directory or for the directories in `CARGO_TARGET_DIR` and `TMPDIR`. It
-names the first of them that is low, and runs all the same:
+working directory or for
+[the other directories it goes by](#when-a-disk-is-busy). It names the first of
+them that is low, and runs all the same:
 
 ```
 gatr: low disk space: 32.3 GiB left for CARGO_TARGET_DIR; delete build output and temporary files that you no longer need
@@ -166,13 +173,13 @@ in.
 
 ## A mount that does not answer
 
-A medium or large job looks at the working directory and at the directories in
-`CARGO_TARGET_DIR` and `TMPDIR`: for the space left as it starts, and with
-`gatr limit disk on` also to find their disks while another such job runs.
-`gatr status` does so on every call. If one of them is on a network mount whose
-server is gone, that look can hang until the mount answers. It holds no lock
-then that every job needs, so other jobs go on. One that hangs while it waits
-loses its place once it
+A medium or large job looks at the working directory and at
+[the others it goes by](#when-a-disk-is-busy): for the space left as it starts,
+and with `gatr limit disk on` also to find their disks while another such job
+runs. `gatr status` does so on every call. If one of them is on a network mount
+whose server is gone, that look can hang until the mount answers. It holds no
+lock then that every job needs, so other jobs go on. One that hangs while it
+waits loses its place once it
 [counts as stopped](locking.md#a-waiting-process-that-is-stopped). One that
 hangs as it starts counts as running, as it would if its command hung there. A
 measurement finds its disks before it queues, so one that hangs there holds

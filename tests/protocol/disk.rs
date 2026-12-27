@@ -188,6 +188,13 @@ fn where_there_is_no_disk_status_says_so_and_does_not_fail() {
     assert_eq!(said, "");
 }
 
+/// The variables that name a directory whose disk counts too.
+const DIRECTORY_VARS: &[&str] = if cfg!(windows) {
+    &["CARGO_TARGET_DIR", "TMPDIR", "TMP", "TEMP"]
+} else {
+    &["CARGO_TARGET_DIR", "TMPDIR"]
+};
+
 /// The longest a job is held and how far apart jobs start on a busy disk, for
 /// `gatr`, in seconds.
 const HOLD_TIMES: &str = "GATR_TEST_DISK_HOLD";
@@ -219,10 +226,11 @@ impl Env {
 
     /// `cmd` as run in [`work`](Self::work), with the disk that has there.
     fn at_work(&self, mut cmd: Command) -> Command {
-        cmd.current_dir(self.work())
-            .env(DISK, "@disk")
-            .env_remove("CARGO_TARGET_DIR")
-            .env_remove("TMPDIR");
+        cmd.current_dir(self.work()).env(DISK, "@disk");
+        // Not those of the machine, which on Windows has the last two set.
+        for variable in ["CARGO_TARGET_DIR", "TMPDIR", "TMP", "TEMP"] {
+            cmd.env_remove(variable);
+        }
         cmd
     }
 
@@ -513,7 +521,7 @@ fn a_job_waits_for_the_disks_of_the_directories_it_builds_in_too() {
     e.running_at_work();
     e.set_disk(&e.work(), Some(FREE));
     let elsewhere = e.home.join("elsewhere");
-    for variable in ["CARGO_TARGET_DIR", "TMPDIR"] {
+    for &variable in DIRECTORY_VARS {
         e.set_disk(&elsewhere, Some(BUSY));
         let args = ["job", "--size", "large", "--"];
         let mut cmd = e.at_work(e.gatr_helper(&args, "gate", variable));
@@ -723,25 +731,23 @@ fn a_medium_or_large_job_says_once_that_little_space_is_left_and_runs() {
     };
     let elsewhere = e.home.join("elsewhere");
     e.set_disk(&elsewhere, Some(LOW_SPACE));
-    for (size, variable) in [
-        ("medium", None),
-        ("large", None),
-        ("medium", Some("CARGO_TARGET_DIR")),
-        ("large", Some("TMPDIR")),
-    ] {
+    let named = DIRECTORY_VARS.iter().copied().map(Some);
+    for variable in std::iter::once(None).chain(named) {
         let here = if variable.is_none() { LOW_SPACE } else { FREE };
         e.set_disk(&e.work(), Some(here));
-        let mut cmd = e.at_work(e.gatr_helper(&["job", "--size", size, "--"], "count", "job"));
-        if let Some(variable) = variable {
-            cmd.env(variable, elsewhere.join("not/made"));
+        for size in ["medium", "large"] {
+            let mut cmd = e.at_work(e.gatr_helper(&["job", "--size", size, "--"], "count", "job"));
+            if let Some(variable) = variable {
+                cmd.env(variable, elsewhere.join("not/made"));
+            }
+            assert_eq!(e.run("job", cmd), 0, "{}", e.log("job"));
+            let log = e.log("job");
+            assert!(
+                log.contains(&says(variable.unwrap_or("the working directory"))),
+                "{log}"
+            );
+            assert_eq!(log.matches(LOW).count(), 1, "{log}");
         }
-        assert_eq!(e.run("job", cmd), 0, "{}", e.log("job"));
-        let log = e.log("job");
-        assert!(
-            log.contains(&says(variable.unwrap_or("the working directory"))),
-            "{log}"
-        );
-        assert_eq!(log.matches(LOW).count(), 1, "{log}");
     }
 }
 
@@ -889,6 +895,40 @@ fn a_measurement_says_the_load_of_each_of_its_disks_and_which_one_is_busy() {
         format!("{AT_END}{loads}"),
     ];
     assert_eq!(e.disk_lines("measured"), expected);
+}
+
+#[test]
+fn tmp_and_temp_count_on_windows_alone_and_once_when_they_name_one_disk() {
+    let e = Env::new();
+    e.set_disk(&e.work(), Some(FREE));
+    let [one, other] = ["one", "other"].map(|name| e.home.join(name));
+    e.set_disk(&one, Some(BUSY));
+    e.set_disk(&other, Some(FREE));
+    for (name, temp, on_windows) in [
+        (
+            "both",
+            &other,
+            format!("; {BUSY_LOAD} (TMP); {FREE_LOAD} (TEMP)"),
+        ),
+        ("same", &one, format!("; {BUSY_LOAD} (TMP)")),
+        // Another directory on the disk of the first.
+        (
+            "below",
+            &one.join("not/made"),
+            format!("; {BUSY_LOAD} (TMP)"),
+        ),
+    ] {
+        let mut cmd = e.at_work(e.gatr_helper(&["perf", "--"], "count", name));
+        cmd.env("TMP", &one).env("TEMP", temp);
+        assert_eq!(e.run(name, cmd), 0, "{}", e.log(name));
+        let named = if cfg!(windows) {
+            on_windows.as_str()
+        } else {
+            ""
+        };
+        let end = format!("{AT_END}{FREE_LOAD} (the working directory){named}");
+        assert_eq!(e.disk_lines(name).last(), Some(&end));
+    }
 }
 
 #[test]

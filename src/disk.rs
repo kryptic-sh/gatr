@@ -11,9 +11,9 @@
 //! ([`Watch::look_anew`]). So where the requests in flight are not measured, as on
 //! macOS, no disk is ever busy.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::iter;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -73,8 +73,13 @@ pub const COUNTERS_MAY_HOLD: bool = ONLY_SHOWN_ON.is_none();
 const LOW_PRESSURE_PERCENT: f64 = 10.0;
 
 /// The variables that name a directory which a job writes much to, beside the
-/// one it runs in.
-const DIRECTORY_VARS: [&str; 2] = ["CARGO_TARGET_DIR", "TMPDIR"];
+/// one it runs in. The programs of Windows do not agree on the one for temporary
+/// files, so there it is each that a common one goes by (docs/platforms.md).
+const DIRECTORY_VARS: &[&str] = if cfg!(windows) {
+    &["CARGO_TARGET_DIR", "TMPDIR", "TMP", "TEMP"]
+} else {
+    &["CARGO_TARGET_DIR", "TMPDIR"]
+};
 
 /// Test knob: the reading to take the disk to have, so that a test does not
 /// depend on where it runs. `LATENCY_MS IN_FLIGHT FREE_BYTES`, each a number or
@@ -445,11 +450,26 @@ impl Watch {
 /// The directories that a job started here works in: the working directory and
 /// those that [`DIRECTORY_VARS`] name.
 fn directories() -> impl Iterator<Item = (Directory, PathBuf)> {
-    let named = DIRECTORY_VARS.into_iter().filter_map(|variable| {
-        let path = state::env_nonempty(variable)?;
-        Some((Directory::Named(variable), PathBuf::from(path)))
-    });
-    iter::once((Directory::Working, PathBuf::from("."))).chain(named)
+    directories_named_by(DIRECTORY_VARS, state::env_nonempty).into_iter()
+}
+
+/// The working directory and those that `variables` name, with the `value` of
+/// each. One that several name comes once, under the first: on Windows `TMP` and
+/// `TEMP` are mostly the same.
+fn directories_named_by(
+    variables: &[&'static str],
+    value: impl Fn(&str) -> Option<OsString>,
+) -> Vec<(Directory, PathBuf)> {
+    let mut directories = vec![(Directory::Working, PathBuf::from("."))];
+    for &variable in variables {
+        let Some(path) = value(variable).map(PathBuf::from) else {
+            continue;
+        };
+        if directories.iter().all(|(_, known)| *known != path) {
+            directories.push((Directory::Named(variable), path));
+        }
+    }
+    directories
 }
 
 /// `path`, or the nearest directory above it that exists: a build directory is
@@ -611,6 +631,7 @@ fn parse_figure(text: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::iter;
 
     use super::*;
 
@@ -1085,6 +1106,30 @@ mod tests {
             fs::canonicalize(above).unwrap(),
             fs::canonicalize(".").unwrap()
         );
+    }
+
+    #[test]
+    fn a_directory_that_several_variables_name_comes_once_under_the_first() {
+        let named = |tmp: Option<&str>, temp: Option<&str>| -> Vec<_> {
+            let value = |variable: &str| match variable {
+                "TMP" => tmp.map(OsString::from),
+                "TEMP" => temp.map(OsString::from),
+                _ => None,
+            };
+            directories_named_by(&["TMPDIR", "TMP", "TEMP"], value)
+                .into_iter()
+                .map(|(directory, path)| (directory.name(), path))
+                .collect()
+        };
+        let here = ("working-directory", PathBuf::from("."));
+        let [tmp, temp] = [("TMP", "a"), ("TEMP", "b")].map(|(name, path)| (name, path.into()));
+        assert_eq!(named(Some("a"), Some("a")), [here.clone(), tmp.clone()]);
+        assert_eq!(
+            named(Some("a"), Some("b")),
+            [here.clone(), tmp, temp.clone()]
+        );
+        assert_eq!(named(None, Some("b")), [here.clone(), temp]);
+        assert_eq!(named(None, None), [here]);
     }
 
     #[test]

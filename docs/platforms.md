@@ -283,6 +283,19 @@ documentation where it is linked, else reasoned, but for the measurement
 - **There is no pressure** as on Linux, so nothing lets a job start on a disk
   whose load is high though hardly anybody waits for it. A Linux kernel without
   it does the same.
-- **`TEMP` and `TMP` are not looked at,** though they name the directory for
-  temporary files on Windows: only `CARGO_TARGET_DIR` and `TMPDIR` are, as
-  everywhere.
+- **The directories for temporary files** are those that `TMPDIR`, `TMP` and
+  `TEMP` name, each if it is set. On other systems only `TMPDIR` counts. Windows
+  programs do not agree on one:
+  [`GetTempPath2`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-gettemppath2w),
+  and so Rust's `env::temp_dir`, takes `TMP`, then `TEMP`;
+  [Node.js](https://nodejs.org/api/os.html#ostmpdir) takes `TEMP`, then `TMP`;
+  and
+  [Python](https://docs.python.org/3/library/tempfile.html#tempfile.gettempdir)
+  takes `TMPDIR` first, then `TEMP` and `TMP`, so `TMPDIR` counts on Windows
+  too. Mostly `TMP` and `TEMP` name one directory, which is looked at once, as
+  `TMP`. A second disk adds a few calls and no time, as all are watched in the
+  same tenth of a second. Only where the load of the working directory's disk is
+  not measured, as on a network drive, does that time come on top.
+- **Without any of the three** no directory for temporary files is looked at,
+  though Windows then falls back to the user's profile. Nor is the one that it
+  gives to a process that runs as SYSTEM, whatever the three say.
