@@ -31,9 +31,7 @@ impl Env {
 const LIMIT_OFF: &str = " (limit off: it holds no job back)";
 
 /// The system here, if it only shows the load of a disk.
-const ONLY_SHOWN_ON: Option<&str> = if cfg!(windows) {
-    Some("Windows")
-} else if cfg!(target_os = "macos") {
+const ONLY_SHOWN_ON: Option<&str> = if cfg!(target_os = "macos") {
     Some("macOS")
 } else {
     None
@@ -116,7 +114,7 @@ fn status_shows_the_load_and_the_free_space_of_the_disk_and_what_is_not_measured
 
 /// The real disk here, whatever it is: every figure is in `--json`, the
 /// free space is known, macOS gives no requests in flight, and with the limit on
-/// the line says on Windows and macOS that the load is only shown.
+/// the line says there that the load is only shown.
 #[test]
 fn the_disk_here_is_read_and_a_damaged_test_variable_changes_nothing() {
     let e = Env::new();
@@ -429,18 +427,19 @@ fn no_job_waits_for_a_disk_with_the_limit_off() {
 #[test]
 fn the_disk_limit_says_where_it_holds_no_job_back_yet_once_it_is_on() {
     let e = Env::new();
-    let says = ONLY_SHOWN_ON.map_or_else(
-        || "a busy disk holds no job back on this system yet".to_owned(),
-        |system| format!("on {system} a busy disk holds no job back yet"),
-    );
-    let says = says.as_str();
+    let says = "a busy disk holds no job back";
     assert_eq!(e.limit("disk", &["off"]), "off");
     assert_eq!(e.limit("disk", &[]), "off");
     assert!(!e.logged("limit", says), "{}", e.log("limit"));
     assert_eq!(e.limit("disk", &["on"]), "on");
     assert_eq!(e.limit("disk", &[]), "on");
     let said = e.log("limit").matches(says).count();
-    assert_eq!(said, if cfg!(target_os = "linux") { 0 } else { 2 });
+    let holds = cfg!(any(target_os = "linux", windows));
+    assert_eq!(said, if holds { 0 } else { 2 });
+    if let Some(system) = ONLY_SHOWN_ON {
+        let says = format!("on {system} {says} yet");
+        assert!(e.logged("limit", &says), "{}", e.log("limit"));
+    }
 }
 
 #[test]

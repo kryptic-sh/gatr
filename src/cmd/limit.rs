@@ -47,7 +47,7 @@ fn disk_limit(want: Option<DiskLimit>) -> Result<Status, Status> {
                 "on {system} a busy disk holds no job back yet, whatever is set: `gatr status` \
                  only shows its load"
             );
-        } else if cfg!(not(target_os = "linux")) {
+        } else if cfg!(not(any(target_os = "linux", windows))) {
             log!(
                 "a busy disk holds no job back on this system yet, whatever is set: its load is \
                  not measured"

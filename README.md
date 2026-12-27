@@ -82,9 +82,9 @@ WSL, virtual machines and containers with a home of their own have
   turns, so one agent's ten jobs do not hold up another's first one
   ([order](https://github.com/kryptic-sh/gatr/blob/main/docs/sizes-and-priority.md#whose-turn-it-is)).
 - **The disk is watched.** `gatr status` shows how busy it is (on macOS only how
-  long a request takes), and a job says when little space is left. On Linux,
-  `gatr limit disk on` also makes medium and large jobs wait for a while when
-  the disk is busy, which is off by default
+  long a request takes), and a job says when little space is left. On Linux and
+  Windows, `gatr limit disk on` also makes medium and large jobs wait for a
+  while when the disk is busy, which is off by default
   ([busy disk](https://github.com/kryptic-sh/gatr/blob/main/docs/busy-disk.md)).
 - **The desktop stays usable.** On Linux and Windows with 9 CPUs or more, jobs
   leave some of them free
@@ -168,7 +168,7 @@ offers:
 | ------------------------------------------------------------- | ----- | ----- | ------- |
 | Keeps jobs to some of the CPUs                                | yes   | no    | yes     |
 | Runs jobs at a lower priority                                 | yes   | yes   | yes     |
-| Holds jobs back while the disk is busy, if turned on          | yes   | no    | no      |
+| Holds jobs back while the disk is busy, if turned on          | yes   | no    | yes     |
 | Gives running jobs their priority back after low compute mode | no    | no    | yes     |
 
 - macOS has no way to keep a program to some of the CPUs.

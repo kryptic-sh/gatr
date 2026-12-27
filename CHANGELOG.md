@@ -17,6 +17,17 @@ and this project adheres to
   watch the disk on macOS as well: `gatr status` takes a tenth of a second
   longer, `gatr perf` about 0.6 seconds and `gatr perf-acquire` half a second.
 
+### Changed
+
+- `gatr limit disk on` now works on Windows too: a medium or large job waits for
+  a while when its disk is busy, by the same rule as on Linux. It is still off
+  by default, but takes effect with this upgrade where it was set to `on`
+  before. Windows does not tell how many tasks wait for a disk, which on Linux
+  can let a job start early, so the time of a request and the number in flight
+  decide alone. `busy` in the `disk` of `gatr status --json` now names a
+  directory there too. Jobs started by an older copy of `gatr` do not wait for
+  the disk, so upgrade every copy on the machine.
+
 ## [0.4.0] - 2026-12-27
 
 ### Added

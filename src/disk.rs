@@ -55,12 +55,11 @@ const SPINNING_THRESHOLD: Threshold = Threshold {
     requests_in_flight: 2.0,
 };
 
-/// The system here, if the counters of a disk are only shown on it: until someone
-/// has compared them on a real machine with what the system itself says
-/// (docs/backlog/windows-unchecked.md and macos-unchecked.md).
-pub const ONLY_SHOWN_ON: Option<&str> = if cfg!(windows) {
-    Some("Windows")
-} else if cfg!(target_os = "macos") {
+/// The system here, if the counters of a disk are only shown on it. macOS does not
+/// tell the requests in flight, and nobody has compared what it tells with the
+/// disk of a real Mac yet (docs/backlog/macos-disk-hold.md and
+/// macos-unchecked.md).
+pub const ONLY_SHOWN_ON: Option<&str> = if cfg!(target_os = "macos") {
     Some("macOS")
 } else {
     None
@@ -715,6 +714,28 @@ mod tests {
         assert_eq!(load.unwrap().at_least_ms, None);
     }
 
+    /// The counters are in whole milliseconds, so the time of a few quick requests
+    /// can be missing. However many wait, that must not look like a stall.
+    #[test]
+    fn requests_that_finish_without_a_counted_time_make_no_disk_busy() {
+        let first = DiskCounters {
+            in_flight: Some(50),
+            ..FIRST
+        };
+        let second = DiskCounters {
+            writes: first.writes + 3,
+            ..first
+        };
+        let load = load_between(&first, &second, APART).unwrap();
+        let expected = Load {
+            latency_ms: Some(0.0),
+            requests_in_flight: Some(50.0),
+            at_least_ms: None,
+        };
+        assert_eq!(load, expected);
+        assert_eq!(busy(&[(Instant::now(), load)], SOLID_STATE_THRESHOLD), None);
+    }
+
     #[test]
     fn a_disk_that_does_not_tell_what_is_in_flight_has_a_latency_and_is_never_busy() {
         let first = DiskCounters {
@@ -906,13 +927,16 @@ mod tests {
         assert!(!is_busy(&[(1, none_finished(0.0, None)), (0, light)]));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn a_spinning_disk_has_the_higher_threshold() {
         // A device that is none says nothing, and so spins.
-        let null = sys::Disk::numbered("0:0").unwrap();
-        assert!(null.is_spinning());
-        let threshold = Source::Counters(null).threshold();
+        #[cfg(target_os = "linux")]
+        let none = sys::Disk::numbered("0:0").unwrap();
+        #[cfg(windows)]
+        let none = sys::Disk::numbered(u32::MAX);
+        assert!(none.is_spinning());
+        let threshold = Source::Counters(none).threshold();
         assert_eq!(threshold.latency_ms, SPINNING_THRESHOLD.latency_ms);
     }
 
@@ -933,7 +957,7 @@ mod tests {
                 loads: vec![(Instant::now(), BUSY)],
             }],
         };
-        let checked = cfg!(target_os = "linux");
+        let checked = cfg!(any(target_os = "linux", windows));
         let test = TestDisk::File("disk".into());
         for (source, holds) in [
             (Source::Counters(disk), checked),

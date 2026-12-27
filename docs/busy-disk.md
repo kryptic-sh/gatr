@@ -11,11 +11,9 @@ builds started a few seconds apart. `gatr limit disk on`
 [turns it on](#turning-it-on). It may help where jobs arrive over a longer time,
 while the disk is already busy, which nobody has measured yet.
 
-It works on Linux only so far. On Windows `gatr`
-[measures the load](platforms.md#the-disk-on-windows) and shows it, but no job
-waits for it yet. On macOS it shows
+It works on Linux and Windows. On macOS `gatr` shows
 [the time of a request alone](platforms.md#the-disk-on-macos), which does not
-say whether a disk is busy, so no job waits there either.
+say whether a disk is busy, so no job waits there yet.
 
 Whether it is on or off, `gatr status` shows the load, a job
 [says when little space is left](#low-space), and a measurement
@@ -59,9 +57,10 @@ A disk is busy while both of these are over their threshold:
   many as it has. So a short spike costs a job a few seconds, and a free disk
   only the first look, a tenth of a second. Jobs that arrive together look one
   after the other.
-- For a job, no disk is busy if in less than 10% of the last 10 seconds at least
-  one task on the machine waited for a disk (`some avg10` in
-  `/proc/pressure/io`).
+- On Linux no disk is busy for a job if in less than 10% of the last 10 seconds
+  at least one task on the machine waited for a disk (`some avg10` in
+  `/proc/pressure/io`). Windows has no such figure, so there the two in the
+  table decide alone.
 - A disk that the system does not call an SSD counts as spinning.
 - If no request finished between the two looks, those that were in flight have
   taken as long as the looks are apart, at least. That time counts then, so a
@@ -105,8 +104,8 @@ If the file that keeps this is damaged, the rule is on until you set it again,
 and `gatr status` says so. There is such a file only once somebody has set it,
 and damage is not to lift a limit.
 
-On Windows and macOS no job waits for a busy disk yet, whatever is set.
-`gatr limit disk` says so when it is on, and so does `gatr status`.
+On macOS no job waits for a busy disk yet, whatever is set. `gatr limit disk`
+says so when it is on, and so does `gatr status`.
 
 ## Measurements
 

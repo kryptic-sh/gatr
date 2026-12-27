@@ -36,17 +36,12 @@ CI's tests do not settle these on Windows:
 
 2026-12-27
 
-`gatr status` shows it, but it holds no job back, even with
-`gatr limit disk on`. It was right on one PC with an NVMe SSD
-([the figures](../platforms.md#the-disk-on-windows)). Open:
+`gatr status` shows it, and with `gatr limit disk on` a job waits while it is
+high. The figures were right on one PC with an NVMe SSD, and for a standard user
+on CI's runner ([both](../platforms.md#the-disk-on-windows)). Open:
 
-- **A standard user:** that PC's was not elevated, but may have been an
-  administrator. CI's Windows job checks it with `scripts/disk-load.ps1`, which
-  has not run on Windows yet. Its first run also tells whether a runner's disk
-  is steady enough for `$Tolerance` in the script.
-- **Then let it hold a job:** take Windows out of `ONLY_SHOWN_ON` in
-  `src/disk.rs`, and out of what the docs say of "only shown". macOS stays shown
-  only.
+- **A job that waits for a disk that is really busy:** in the tests a file gives
+  the load, and a request on CI's runner took far less than the threshold.
 - **A spinning disk:** whether it is taken for one. `Get-PhysicalDisk` says HDD,
   and `cargo test --lib the_disk_under_this_crate -- --nocapture` should print
   `spinning Some(true)`. An SSD was told right.

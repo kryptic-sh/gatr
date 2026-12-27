@@ -173,8 +173,7 @@ headers and published sources where they are linked, else reasoned.
 ## Windows
 
 - The free space of a disk and the size are what `GetDiskFreeSpaceExW` gives for
-  the user, so a quota counts. Its load [is measured](#the-disk-on-windows), but
-  holds no job back yet.
+  the user, so a quota counts. Its load [is measured](#the-disk-on-windows) too.
 - A `LockFileEx` lock is freed when the process that took it dies, though a
   child still holds an inherited handle
   (`a_lock_outlives_its_taker_only_on_unix`), which is why a job runs in a job
@@ -217,11 +216,10 @@ headers and published sources where they are linked, else reasoned.
 ### The disk on Windows
 
 `sys::windows::disk` reads the counters of the whole physical disk, with
-`IOCTL_DISK_PERFORMANCE` on `\\.\PhysicalDriveN`. So far they are only shown, by
-`gatr status` and at a measurement: `ONLY_SHOWN_ON` in `src/disk.rs` keeps them
-from holding a job, even with `gatr limit disk on`. What follows is from
-Microsoft's documentation where it is linked, else reasoned, but for the
-measurement
+`IOCTL_DISK_PERFORMANCE` on `\\.\PhysicalDriveN`. They are used as
+[on Linux](#the-disk): shown, said by measurements and, with
+`gatr limit disk on`, waited for by jobs. What follows is from Microsoft's
+documentation where it is linked, else reasoned, but for the measurement
 ([what is still open](backlog/windows-unchecked.md#the-load-of-a-disk)).
 
 - **Measured** on one PC with an NVMe SSD (Windows 11 26H2, 2026-12-27, not
@@ -235,6 +233,9 @@ measurement
   `Get-Partition` and `Get-PhysicalDisk` give.
 - **CI's Windows job** makes the same comparison with `scripts/disk-load.ps1`,
   with `gatr` run by a standard user, and fails if the means are too far apart.
+  With 8 writers of 16 KiB each on a runner (2026-12-27): 0.44 ms a request and
+  7.57 in flight by `gatr` over 63 looks, 0.44 ms and 7.60 by Windows over 20
+  samples.
 - **From a path to its disk:** the path's volume by its GUID
   (`GetFinalPathNameByHandleW`), which sees through links, folders that a volume
   is mounted in and `SUBST` drives; then the volume's disk
@@ -250,9 +251,16 @@ measurement
   same by comparing them with `perfmon`, and
   [gopsutil](https://github.com/shirou/gopsutil/blob/master/disk/disk_windows.go)
   converts them so. `gatr` counts them in whole milliseconds, so the latency can
-  be off as on Linux.
+  be off as on Linux. A look in which less than one was counted shows 0.00 ms.
+  That makes a disk look less busy, never more, so it can only let a job start.
 - **The requests in flight** are `QueueDepth`, a snapshot by the same page, and
-  again the mean of two looks.
+  again the mean of two looks. In Microsoft's old sample driver for these
+  counters
+  ([a copy](https://github.com/uri247/wdk80/blob/master/DiskPerf%20Storage%20Filter%20Driver/Solution/src/diskperf.c))
+  it counts reads and writes alone, the same requests that are counted as they
+  finish. If today's Windows does the same, which is not documented, one that is
+  in flight while none finishes is a request that has taken as long, and
+  [a stalled disk is busy](busy-disk.md#when-a-disk-is-busy) as it should be.
 - **The counters can be off.** The call
   [turns them on](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntdddisk/ni-ntdddisk-ioctl_disk_performance)
   where it may. Each call adds a reference that `gatr` never gives back, so they
@@ -272,4 +280,9 @@ measurement
   does not know, as those of some RAM disks.
 - **A disk spins** unless it says that it has no seek penalty
   (`StorageDeviceSeekPenaltyProperty`).
-- There is no pressure as on Linux.
+- **There is no pressure** as on Linux, so nothing lets a job start on a disk
+  whose load is high though hardly anybody waits for it. A Linux kernel without
+  it does the same.
+- **`TEMP` and `TMP` are not looked at,** though they name the directory for
+  temporary files on Windows: only `CARGO_TARGET_DIR` and `TMPDIR` are, as
+  everywhere.
