@@ -211,6 +211,14 @@ pub fn new_id(host: &str) -> String {
         .collect()
 }
 
+/// A new id that starts with `name`, for a test that registers a job: on Windows
+/// the id names a job object, and with a fixed one a test would meet that of
+/// another, which runs in a process of its own.
+#[cfg(test)]
+pub fn new_test_id(name: &str) -> String {
+    format!("{name}-{}", new_id("h"))
+}
+
 /// The record describing this process doing `what` with `command`.
 pub fn owner(id: String, host: String, what: Option<String>, command: &[OsString]) -> Owner {
     let cwd = env::current_dir().unwrap_or_default();

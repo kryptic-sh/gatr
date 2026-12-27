@@ -543,6 +543,7 @@ pub fn admit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::identity::new_test_id;
     use crate::queue::now_nanos;
     use crate::rank::{LastServed, Priority};
     use crate::size::Size;
@@ -553,10 +554,10 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    /// A job's description, recording `size`.
-    fn owner(id: &str, size: Option<Size>) -> Owner {
+    /// The description of job `name`, recording `size`.
+    fn owner(name: &str, size: Option<Size>) -> Owner {
         Owner {
-            id: id.into(),
+            id: new_test_id(name),
             agent: "a".into(),
             session: "-".into(),
             host: "h".into(),
@@ -991,9 +992,9 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let paths = Paths::at(dir.path().join("state"));
             paths.ensure().unwrap();
-            let on_32_cpus = |id: String, size| Owner {
+            let on_32_cpus = |name: String, size| Owner {
                 cpus: Some((0..32).collect()),
-                ..owner(&id, Some(size))
+                ..owner(&name, Some(size))
             };
             let mut held = Vec::new();
             for (size, lane, limit) in [
@@ -1034,17 +1035,17 @@ mod tests {
         write_limit(&paths, Lane::Medium, Some(4)).unwrap();
         write_limit(&paths, Lane::Large, Some(4)).unwrap();
         let mut held = Vec::new();
-        for (id, size, total_weight) in [
+        for (name, size, total_weight) in [
             ("a", Size::Large, Some(2)),
             ("b", Size::Small, None),
             ("c", Size::Medium, Some(3)),
             ("d", Size::Large, Some(5)),
         ] {
-            let job = admitted(&paths, &owner(id, Some(size)));
+            let job = admitted(&paths, &owner(name, Some(size)));
             assert_eq!(
                 job.place.map(|place| place.total_weight),
                 total_weight,
-                "{id}"
+                "{name}"
             );
             held.push(job);
         }
@@ -1060,12 +1061,14 @@ mod tests {
         let paths = Paths::at(dir.path().join("state"));
         write_limit(&paths, Lane::Medium, Some(2)).unwrap();
         write_limit(&paths, Lane::Large, Some(2)).unwrap();
-        let _running = admitted(&paths, &owner("s", Some(Size::Small)));
-        let whole = fs::read_to_string(paths.job_json("s")).unwrap();
+        let running = owner("s", Some(Size::Small));
+        let _running = admitted(&paths, &running);
+        let entry = paths.job_json(&running.id);
+        let whole = fs::read_to_string(&entry).unwrap();
         assert!(whole.contains("\"small\""), "{whole}");
         // Damaged, and a size this gatr does not know.
         for unreadable in ["", &whole.replace("\"small\"", "\"huge\"")] {
-            fs::write(paths.job_json("s"), unreadable).unwrap();
+            fs::write(&entry, unreadable).unwrap();
             for size in [Size::Medium, Size::Large] {
                 let (why, _) = waits(&paths, &owner("j", Some(size)));
                 assert!(matches!(why, Waiting::Full { running: 2, .. }), "{why:?}");
@@ -1106,9 +1109,10 @@ mod tests {
         let paths = Paths::at(dir.path().join("state"));
         write_limit(&paths, Lane::Medium, Some(1)).unwrap();
         let running = admitted(&paths, &owner("running", Some(Size::Medium)));
-        // In the way of its record.
-        fs::create_dir(tmp_path(&paths.queue.join("first.job.json"))).unwrap();
         let first = owner("first", Some(Size::Medium));
+        // In the way of its record.
+        let record = format!("{}.job.json", first.id);
+        fs::create_dir(tmp_path(&paths.queue.join(record))).unwrap();
         let (mut ticket, mut queued) = (None, None);
         let machine = Machine::with_cpus(1);
         let mut look_first = || {
@@ -1179,12 +1183,12 @@ mod tests {
         // In the way of the new file, before it takes the place of the old.
         let before = fs::read(&paths.last_served).unwrap();
         fs::create_dir(tmp_path(&paths.last_served)).unwrap();
-        for id in ["second", "third"] {
-            let (admission, said) = look(&paths, &owner(id, Some(Size::Small)), &mut None);
+        for name in ["second", "third"] {
+            let (admission, said) = look(&paths, &owner(name, Some(Size::Small)), &mut None);
             assert!(matches!(admission, Admission::Admitted(_)));
             let said = said.concat();
             for want in ["last-served.json", "can hold a measurement back"] {
-                assert!(said.contains(want), "{id} does not say {want:?}: {said}");
+                assert!(said.contains(want), "{name} does not say {want:?}: {said}");
             }
             assert_eq!(fs::read(&paths.last_served).unwrap(), before);
         }

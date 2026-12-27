@@ -988,9 +988,10 @@ mod tests {
         // A relative one is below the working directory.
         let above = nearest_existing(Path::new("missing/directory")).unwrap();
         assert!(above.is_dir(), "{above:?}");
+        // Both, as Windows spells a canonical path in another way.
         assert_eq!(
             fs::canonicalize(above).unwrap(),
-            std::env::current_dir().unwrap()
+            fs::canonicalize(".").unwrap()
         );
     }
 

@@ -1,7 +1,10 @@
+use std::path::PathBuf;
+
 use super::*;
-use crate::budget::{Admission, Admitted, Machine, Waiting, admit};
+use crate::budget::{Admission, Admitted, Machine, Waiting, admit, write_limit};
 use crate::disk::{COUNTERS_MAY_HOLD, Directory, MeanLoad};
 use crate::gpu::Gpu;
+use crate::identity::{self, new_test_id};
 use crate::queue::{Ticket, TicketRecord, WaiterKind, now_nanos};
 use crate::rank::Priority;
 use crate::size::{Lane, Size};
@@ -30,6 +33,10 @@ fn a_job_looks_at_no_disk_that_may_not_hold_it() {
     assert!(COUNTERS_MAY_HOLD || watch.is_empty());
 }
 
+/// The limit on each lane, more than any test here runs in one: the default
+/// follows the CPUs and the memory of the machine, down to one.
+const PLACES: u32 = 4;
+
 /// A state directory in which jobs ask to be admitted.
 struct World {
     _dir: tempfile::TempDir,
@@ -40,7 +47,9 @@ impl World {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::at(dir.path().join("state"));
-        paths.ensure().unwrap();
+        for lane in [Lane::Medium, Lane::Large] {
+            write_limit(&paths, lane, Some(PLACES)).unwrap();
+        }
         Self { _dir: dir, paths }
     }
 
@@ -51,8 +60,8 @@ impl World {
 
     /// [`ask`](Self::ask), with what the answer means for its time.
     fn ask_and_find(&self, job: &mut Asker, mut disk: Asking) -> (Admission, Found) {
-        // So many CPUs that no lane is full.
-        let machine = Machine::with_cpus(1024);
+        // Its limits are set, so the machine does not matter.
+        let machine = Machine::with_cpus(1);
         let Asker {
             owner,
             ticket,
@@ -81,9 +90,13 @@ impl World {
         write_json(&path, &entry).unwrap();
     }
 
+    /// Where the queue keeps the record of `job`.
+    fn record_path(&self, job: &Asker) -> PathBuf {
+        self.paths.queue.join(format!("{}.job.json", job.owner.id))
+    }
+
     fn record(&self, job: &Asker) -> TicketRecord {
-        let name = format!("{}.job.json", job.owner.id);
-        read_json(&self.paths.queue.join(name)).unwrap().unwrap()
+        read_json(&self.record_path(job)).unwrap().unwrap()
     }
 }
 
@@ -94,12 +107,13 @@ struct Asker {
     queued: Option<u64>,
 }
 
-fn asker(id: &str, size: Size) -> Asker {
+/// The job `name`, in a session of its own.
+fn asker(name: &str, size: Size) -> Asker {
     let owner = Owner {
         size: Some(size),
         priority: Some(Priority::default()),
-        session: id.into(),
-        ..crate::identity::owner(id.into(), "h".into(), None, &[])
+        session: name.into(),
+        ..identity::owner(new_test_id(name), "h".into(), None, &[])
     };
     Asker {
         owner,
@@ -302,7 +316,7 @@ fn only_a_job_that_the_disk_may_hold_is_asked_to_look_at_it() {
     assert_admitted(&w.ask(&mut asker("another", Size::Small), unseen));
     let mut nested = asker("nested", Size::Large);
     nested.owner.size = None;
-    nested.owner.nested_in = Some("first".into());
+    nested.owner.nested_in = Some(first.owner.id.clone());
     assert_admitted(&w.ask(&mut nested, unseen));
 }
 
@@ -325,19 +339,19 @@ fn a_held_job_says_so_once_and_starts_when_the_disk_is_free() {
     let until = w.record(&job).held_until.expect("it says that it is held");
     let expected = before + longest.as_secs();
     assert!((expected..expected + 60).contains(&until), "{until}");
-    let written = fs::read(w.paths.queue.join("job.job.json")).unwrap();
+    let written = fs::read(w.record_path(&job)).unwrap();
     let admission = w.ask(&mut job, on_a_busy_disk(Some(100)));
     let Admission::Waiting(Waiting::DiskBusy { left, .. }) = admission else {
         panic!("{}", said(&admission));
     };
     assert_eq!(left, longest - Duration::from_secs(100));
-    let again = fs::read(w.paths.queue.join("job.job.json")).unwrap();
+    let again = fs::read(w.record_path(&job)).unwrap();
     assert_eq!(written, again, "it was written again");
     // As a gatr that does not know the field leaves it, or once that is past.
     for lost in [None, Some(before - 1)] {
         let mut record = w.record(&job);
         record.held_until = lost;
-        write_json(&w.paths.queue.join("job.job.json"), &record).unwrap();
+        write_json(&w.record_path(&job), &record).unwrap();
         assert_held(&w.ask(&mut job, on_a_busy_disk(Some(100))));
         let until = w.record(&job).held_until.expect("it says so again");
         assert!(until > before + 200, "{until}");
@@ -361,7 +375,7 @@ fn a_job_kept_apart_later_than_it_said_says_until_when_again() {
     let mut record = w.record(&job);
     let now = crate::time::now();
     record.held_until = Some(now + 5);
-    write_json(&w.paths.queue.join("job.job.json"), &record).unwrap();
+    write_json(&w.record_path(&job), &record).unwrap();
     let (admission, found) = w.ask_and_find(&mut job, Asking::after_a_look(Some(nearly_all), BUSY));
     assert_held(&admission);
     assert_eq!(found, Found::KeptApart);
@@ -445,14 +459,14 @@ fn a_held_job_keeps_its_place_in_its_lane_and_its_card() {
     let Admission::Waiting(Waiting::Behind { id, .. }) = &admission else {
         panic!("{}", said(&admission));
     };
-    assert_eq!(id, "held");
+    assert_eq!(*id, held.owner.id);
     let mut card = asker("card", Size::Small);
     card.owner.gpu = Some(Gpu::Every);
     let admission = w.ask(&mut card, free);
     let Admission::Waiting(Waiting::CardAwaited { id, .. }) = &admission else {
         panic!("{}", said(&admission));
     };
-    assert_eq!(id, "held");
+    assert_eq!(*id, held.owner.id);
     // The other lane is free to go.
     assert_admitted(&w.ask(&mut asker("other", Size::Large), free));
     assert_admitted(&w.ask(&mut held, free));
@@ -464,10 +478,10 @@ fn a_held_job_keeps_its_place_in_its_lane_and_its_card() {
     ignore = "takes the blocking budget.lock flock, which Miri cannot emulate"
 )]
 fn a_job_that_a_queued_measurement_lets_go_first_is_not_held() {
-    let measurement = |id: &str, priority| Owner {
+    let measurement = |name: &str, priority| Owner {
         size: None,
         priority,
-        ..asker(id, Size::Medium).owner
+        ..asker(name, Size::Medium).owner
     };
     let normal = Some(Priority::Normal);
     // The measurement came after the job, or before it.
@@ -496,7 +510,8 @@ fn a_job_that_a_queued_measurement_lets_go_first_is_not_held() {
         if held {
             assert_held(&admission);
             // Its record cannot be read any more: nobody knows whom it lets go.
-            fs::write(w.paths.queue.join("m.measurement.json"), "{").unwrap();
+            let record = format!("{}.measurement.json", owner.id);
+            fs::write(w.paths.queue.join(record), "{").unwrap();
             assert_admitted(&w.ask(&mut job, on_a_busy_disk(Some(1))));
         } else {
             assert_admitted(&admission);
@@ -526,7 +541,7 @@ fn with_the_limit_off_no_job_is_held_or_looks() {
 )]
 fn a_job_waits_for_its_place_before_it_looks_at_the_disk() {
     let w = World::new();
-    crate::budget::write_limit(&w.paths, Lane::Large, Some(1)).unwrap();
+    write_limit(&w.paths, Lane::Large, Some(1)).unwrap();
     let _running = w.running(&mut asker("running", Size::Large), 100);
     let mut job = asker("job", Size::Large);
     let admission = w.ask(&mut job, Asking::without_a_look(None));
@@ -541,10 +556,10 @@ fn a_job_waits_for_its_place_before_it_looks_at_the_disk() {
 )]
 fn time_behind_a_held_job_counts_and_one_that_only_looks_is_soon_gone() {
     let w = World::new();
-    crate::budget::write_limit(&w.paths, Lane::Medium, Some(1)).unwrap();
+    write_limit(&w.paths, Lane::Medium, Some(1)).unwrap();
     let _running = w.running(&mut asker("running", Size::Large), 100);
     let [mut first, mut second, mut third] =
-        ["first", "second", "third"].map(|id| asker(id, Size::Medium));
+        ["first", "second", "third"].map(|name| asker(name, Size::Medium));
     let unseen = Asking::without_a_look(None);
     let behind = |job: &mut Asker, expected| {
         let (admission, found) = w.ask_and_find(job, unseen);
@@ -602,14 +617,14 @@ fn a_job_ahead_of_one_that_a_measurement_waits_for_is_not_held() {
             let w = World::new();
             let _running = w.running(&mut asker("running", Size::Large), 100);
             let size = if by_card { Size::Small } else { Size::Medium };
-            let of_served = |id: &str| {
-                let mut job = asker(id, size);
+            let of_served = |name: &str| {
+                let mut job = asker(name, size);
                 job.owner.session = "served".into();
                 job.owner.gpu = by_card.then_some(Gpu::Every);
                 job
             };
             if !by_card {
-                crate::budget::write_limit(&w.paths, Lane::Medium, Some(1)).unwrap();
+                write_limit(&w.paths, Lane::Medium, Some(1)).unwrap();
             }
             let place = w.running(&mut of_served("place"), 100);
             let mut first = of_served("first");
@@ -672,7 +687,7 @@ fn what_a_job_saw_too_long_ago_counts_for_nothing() {
 fn time_behind_a_job_that_the_disk_may_not_hold_any_more_does_not_count() {
     let w = World::new();
     let _running = w.running(&mut asker("running", Size::Large), 100);
-    let [mut first, mut second] = ["first", "second"].map(|id| asker(id, Size::Medium));
+    let [mut first, mut second] = ["first", "second"].map(|name| asker(name, Size::Medium));
     assert_held(&w.ask(&mut first, on_a_busy_disk(None)));
     let unseen = Asking::without_a_look(None);
     assert_eq!(w.ask_and_find(&mut second, unseen).1, Found::BehindHeld);
