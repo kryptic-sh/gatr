@@ -7,7 +7,6 @@ deletes its file and its line.
 ## Waiting on the owner
 
 - [The lock does not reach every process on a machine](lock-reach.md)
-- [Settle where the publish secrets live](publish-secrets-home.md)
 - [Answer the refactor plan's questions](refactor-plan-decisions.md)
 - [Three BiDi marks reach the terminal](sanitize-bidi-marks.md)
 
