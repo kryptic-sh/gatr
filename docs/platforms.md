@@ -218,13 +218,23 @@ headers and published sources where they are linked, else reasoned.
 
 `sys::windows::disk` reads the counters of the whole physical disk, with
 `IOCTL_DISK_PERFORMANCE` on `\\.\PhysicalDriveN`. So far they are only shown, by
-`gatr status` and at a measurement: none of this has been compared with a real
-machine's own figures yet
-([what to check](backlog/windows-unchecked.md#the-load-of-a-disk)), and until
-then `ONLY_SHOWN_ON` in `src/disk.rs` keeps them from holding a job, even with
-`gatr limit disk on`. What follows is from Microsoft's documentation where it is
-linked, else reasoned.
+`gatr status` and at a measurement: `ONLY_SHOWN_ON` in `src/disk.rs` keeps them
+from holding a job, even with `gatr limit disk on`. What follows is from
+Microsoft's documentation where it is linked, else reasoned, but for the
+measurement
+([what is still open](backlog/windows-unchecked.md#the-load-of-a-disk)).
 
+- **Measured** on one PC with an NVMe SSD (Windows 11 26H2, 2026-12-27, not
+  elevated), against `Avg. Disk sec/Transfer` and `Current Disk Queue Length`.
+  With one writer of 1 MiB blocks, write-through, once the SSD had slowed down:
+  7.58 ms a request and 1.18 in flight by `gatr`, 7.56 ms and 0.93 by Windows.
+  While it was fast: 0.38 ms and 0.58, against 0.38 ms and 0.50. Idle, `gatr`
+  said 0.10 ms and Windows 0.21 ms, as few requests of less than a millisecond
+  are lost in whole ones. A `SUBST` drive showed the load of the disk below it.
+  The number of the disk and that it does not spin were those that
+  `Get-Partition` and `Get-PhysicalDisk` give.
+- **CI's Windows job** makes the same comparison with `scripts/disk-load.ps1`,
+  with `gatr` run by a standard user, and fails if the means are too far apart.
 - **From a path to its disk:** the path's volume by its GUID
   (`GetFinalPathNameByHandleW`), which sees through links, folders that a volume
   is mounted in and `SUBST` drives; then the volume's disk

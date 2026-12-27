@@ -477,8 +477,9 @@ RUSTFLAGS=-Zsanitizer=address RUSTDOCFLAGS=-Zsanitizer=address cargo +nightly te
 ```
 
 - CI also tests with the `rust-version` in `Cargo.toml`, checks on Windows that
-  PowerShell passes arguments unchanged, and, outside pull requests, runs
-  `cargo package`, builds the release packages and rehearses the release
+  PowerShell passes arguments unchanged and that the load of the disk is right
+  (`scripts/disk-load.ps1`), and, outside pull requests, runs `cargo package`,
+  builds the release packages and rehearses the release
   (`.github/workflows/ci.yml`).
 - A leak guard there reruns the suite: no test or script may write the real
   state directory. Whatever runs the built binary sets `GATR_DIR` to a directory

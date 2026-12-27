@@ -25,11 +25,11 @@ Research of 2026-12-27, with two one-minute samples of a saturated NVMe disk:
   delegate to the user on the Arch machine checked (2026-12-24).
 - **A disk stays busy after its jobs:** 7.4 GB waited to be written at 35 MB/s.
 
-| System  | Source                                    | Open                                                                              |
-| ------- | ----------------------------------------- | --------------------------------------------------------------------------------- |
-| Linux   | `/proc/diskstats`, by the path's disk     | btrfs and stacked devices; none on tmpfs or a network filesystem                  |
-| Windows | `IOCTL_DISK_PERFORMANCE`                  | [the check on a real machine](../backlog/windows-unchecked.md#the-load-of-a-disk) |
-| macOS   | IOKit, `IOBlockStorageDriver` total times | [the check on a real Mac](../backlog/macos-unchecked.md); no requests in flight   |
+| System  | Source                                    | Open                                                                            |
+| ------- | ----------------------------------------- | ------------------------------------------------------------------------------- |
+| Linux   | `/proc/diskstats`, by the path's disk     | btrfs and stacked devices; none on tmpfs or a network filesystem                |
+| Windows | `IOCTL_DISK_PERFORMANCE`                  | [drives not tried](../backlog/windows-unchecked.md#the-load-of-a-disk)          |
+| macOS   | IOKit, `IOBlockStorageDriver` total times | [the check on a real Mac](../backlog/macos-unchecked.md); no requests in flight |
 
 No new dependency: macOS needs a few declarations of our own in
 `src/sys/macos/disk.rs`.
@@ -87,9 +87,10 @@ No new dependency: macOS needs a few declarations of our own in
 5. **The other systems**, each checked on a real machine before it may hold a
    job:
    - **Windows** measures and shows the load
-     ([how](../platforms.md#the-disk-on-windows)). Left:
-     [the check](../backlog/windows-unchecked.md#the-load-of-a-disk). If it
-     passes, take Windows out of `ONLY_SHOWN_ON` in `src/disk.rs`.
+     ([how](../platforms.md#the-disk-on-windows)), and it was right on a real
+     PC. Left: once `scripts/disk-load.ps1` has passed in CI as a standard user,
+     take Windows out of `ONLY_SHOWN_ON` in `src/disk.rs`, and out of what the
+     docs say of "only shown".
    - **macOS** measures and shows the time of a request
      ([how](../platforms.md#the-disk-on-macos)). It does not tell how many are
      in flight, so it cannot hold a job by the rules above. Left:

@@ -13,7 +13,7 @@ while the disk is already busy, which nobody has measured yet.
 
 It works on Linux only so far. On Windows `gatr`
 [measures the load](platforms.md#the-disk-on-windows) and shows it, but no job
-waits for it until that has been checked on a real machine. On macOS it shows
+waits for it yet. On macOS it shows
 [the time of a request alone](platforms.md#the-disk-on-macos), which does not
 say whether a disk is busy, so no job waits there either.
 

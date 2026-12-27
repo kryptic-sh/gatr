@@ -191,6 +191,16 @@ jobs:
         run: |
           export GATR_DIR="$RUNNER_TEMP/gatr-disk"
           target/debug/gatr status | grep '^disk: '
+      # Under a load that the script makes, and as a new local user who is no
+      # administrator, as the runner's own is one and elevated. The script gives
+      # up by itself long before the time limit, which is for a hang.
+      - name: The load of the disk is what Windows says, for a standard user
+        if: ${{ !cancelled() && steps.checks.outputs.setup-ok == 'true' }}
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          ./scripts/disk-load.ps1 -SelfTest
+          ./scripts/disk-load.ps1 -StandardUser
       # PowerShell mangled agent-lock.ps1's arguments (it ate `--` and read
       # 007 as the number 7); a native exe must get both as typed. The command
       # is cmd.exe copied as `--what.exe` (`/d` skips AutoRun): were the `--`
