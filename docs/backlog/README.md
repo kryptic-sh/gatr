@@ -22,6 +22,7 @@ deletes its file and its line.
 - [Confirm the harness markers gatr reads](agent-harness-markers.md)
 - [A job whose stderr nobody reads can hold its place](blocked-stderr-in-a-job.md)
 - [A process stopped inside a mutex blocks every job](budget-mutex-stall.md)
+- [The disk line of `gatr status` does not name its directory](disk-line-directory.md)
 - [A waiting measurement can cost a new job a second](measurement-look-delays-a-job.md)
 - [Two ways a nested job goes wrong](nested-jobs.md)
 - [Requests from the sessions](session-requests.md)
