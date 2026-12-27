@@ -3,11 +3,16 @@
 2026-12-07
 
 [Benchmarks](../benchmarks.md) has Linux figures of 0.1.0 only; nothing was
-measured since the queue, the sizes and the turns were added. The comparison
-that matters most is on Windows, where the bash `agent-lock` was slow: on the
-Windows dev machine `job -- true` took 0.43 to 0.46 s and `status` 67 to 71 ms.
-`agent-lock` has left the dotfiles (`0614b48`), so a comparison needs the script
-from before that commit.
+measured since the queue, the sizes and the turns were added. From v0.4.0 on,
+`gatr status` and `gatr perf` also look at the disk (Linux and Windows), which
+takes far longer than the figures of 0.1.0, so their rows need measuring again.
+The "Speed" table in the README gives the same old figures and changes with
+them.
+
+The comparison that matters most is on Windows, where the bash `agent-lock` was
+slow: on the Windows dev machine `job -- true` took 0.43 to 0.46 s and `status`
+67 to 71 ms. `agent-lock` has left the dotfiles (`0614b48`), so a comparison
+needs the script from before that commit.
 
 What `scripts/bench.sh` needs first:
 

@@ -11,8 +11,9 @@ should take one command to explain.
 - **Estimates in `status`:** for each waiter, the latest time it can start by
   the rules (the holder's deadline, plus the measurements ahead of it, plus
   their drain bounds), labelled as an upper bound, not a prediction. `--json`
-  gets the same field. Where nothing bounds it (a job behind a budget of running
-  jobs with no deadline), say "unbounded" rather than invent a number.
+  gets the same field. Where nothing bounds it (a job whose size is at its
+  limit, behind running jobs with no deadline), say "unbounded" rather than
+  invent a number.
 - **History:** an append-only event log in the state directory: grants,
   releases, queueing, starting, waits ended, bypasses of a lapsed lock, drain
   give-ups, mode switches, each with time, kind, owner and id, one JSON line

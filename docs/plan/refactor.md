@@ -2,40 +2,42 @@
 
 ## Status
 
-Planned 2026-12-23 at the owner's request. Nothing is done. No slice starts
-until the owner says so. The plan brings the whole repository in line with the
-organisation rules in [AGENTS.md](../../AGENTS.md): "File size", "Finding a
-seam", "Splitting is a move", "Naming" and "Rust".
+Planned 2026-12-23 at the owner's request. Only slice 10 is done, in v0.3.0
+(`5579222`). No other slice starts until the owner says so. The plan brings the
+whole repository in line with the organisation rules in
+[AGENTS.md](../../AGENTS.md): "File size", "Finding a seam", "Splitting is a
+move", "Naming" and "Rust".
 
 A planned refactor goes before new work in its area, so these slices go before
 the other planned features, except [the disk](disk-load.md), which the owner put
-first on 2026-12-27. v0.3.0 (job sizes, priorities, the GPU lock, short README)
-went before it by the owner's decision and rewrote the budget, the CPU limits,
-the queue and `status`. The survey, the names and the cuts below predate it, and
-some are gone or have moved: survey those files again, and where README is named
-for a setting look in `docs/`, before a slice starts. The parked memory cap is
-the open question (first decision).
+first on 2026-12-27: Linux ships in v0.4.0, while the check on Windows and the
+reading on macOS are in progress. v0.3.0 (job sizes, priorities, the GPU lock,
+short README) went before it by the owner's decision and rewrote the budget, the
+CPU limits, the queue and `status`. The survey, the names and the cuts below
+predate it, and some are gone or have moved: survey those files again, and where
+README is named for a setting look in `docs/`, before a slice starts. The parked
+memory cap is the open question (first decision).
 
 ## Survey
 
-Lines measured on 2026-12-23, production and test apart. The crate has 31 Rust
-files and 7,803 production lines. A slice that changes a listed file measures
-its row again. New directories use `mod.rs`, as `cmd/` and `sys/` do.
+Lines measured on 2026-12-23, those of `protocol.rs`, `gate.rs` and `budget.rs`
+again on 2026-12-27, production and test apart. The crate had 31 Rust files and
+7,803 production lines. A slice that changes a listed file measures its row
+again. New directories use `mod.rs`, as `cmd/` and `sys/` do.
 
-| File                       | Prod / test | Verdict                                                                                               |
-| -------------------------- | ----------- | ----------------------------------------------------------------------------------------------------- |
-| `tests/protocol.rs`        | 0 / 4,326   | past the test limit: `tests/protocol/{main,harness,roles}.rs` and one module per area                 |
-| `src/gate.rs`              | 1,341 / 102 | several responsibilities: `gate/{mod,holder,entries,member,wait_log,job_side,measurement}.rs`         |
-| `.github/workflows/ci.yml` | 960 / 0     | checks and release in one file: leave (see "Left alone")                                              |
-| `src/limit.rs`             | 853 / 163   | start limits, mode follow, CPU rebalance: `limit/{mod,cpus,members,rebalance,linux,macos,windows}.rs` |
-| `src/state.rs`             | 489 / 156   | the directory, the records, terminal text: `record.rs`, `text.rs`, `state.rs` keeps the rest          |
-| `src/cmd/acquire.rs`       | 454 / 0     | one purpose, a measurement held across commands: leave                                                |
-| `src/sys/windows.rs`       | 424 / 49    | job objects beside the rest: `sys/windows/{mod,job_object}.rs`                                        |
-| `src/resolve.rs`           | 414 / 344   | program search, finding Git Bash, MSYS2 quoting: `resolve/{mod,git_bash,msys}.rs`                     |
-| `src/budget.rs`            | 403 / 419   | the budget and admission into it: `budget/{mod,admit}.rs`                                             |
-| `src/cmd/status.rs`        | 389 / 0     | building the report and drawing it as text: `cmd/status/{mod,text}.rs`                                |
-| `src/identity.rs`          | 234 / 136   | small, all of it serves naming who asks: leave                                                        |
-| `src/mode.rs`              | 177 / 108   | the mode file, and parallelism caps used in both modes: `parallelism.rs`                              |
+| File                       | Prod / test | Verdict                                                                                                                              |
+| -------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `tests/protocol.rs`        | 0 / 3,769   | past the test limit, beside the areas already in `tests/protocol/`: `tests/protocol/{main,harness,roles}.rs` and one module per area |
+| `src/gate.rs`              | 1,469 / 159 | several responsibilities: `gate/{mod,holder,entries,member,wait_log,job_side,measurement}.rs`                                        |
+| `.github/workflows/ci.yml` | 960 / 0     | checks and release in one file: leave (see "Left alone")                                                                             |
+| `src/limit.rs`             | 853 / 163   | start limits, mode follow, CPU rebalance: `limit/{mod,cpus,members,rebalance,linux,macos,windows}.rs`                                |
+| `src/state.rs`             | 489 / 156   | the directory, the records, terminal text: `record.rs`, `text.rs`, `state.rs` keeps the rest                                         |
+| `src/cmd/acquire.rs`       | 454 / 0     | one purpose, a measurement held across commands: leave                                                                               |
+| `src/sys/windows.rs`       | 424 / 49    | job objects beside the rest: `sys/windows/{mod,job_object}.rs`                                                                       |
+| `src/resolve.rs`           | 414 / 344   | program search, finding Git Bash, MSYS2 quoting: `resolve/{mod,git_bash,msys}.rs`                                                    |
+| `src/budget.rs`            | 542 / 654   | the budget and admission into it: `budget/{mod,admit}.rs`                                                                            |
+| `src/identity.rs`          | 234 / 136   | small, all of it serves naming who asks: leave                                                                                       |
+| `src/mode.rs`              | 177 / 108   | the mode file, and parallelism caps used in both modes: `parallelism.rs`                                                             |
 
 The rest has one responsibility and nothing to split. Every file under `src/`,
 `tests/cli.rs`, `tests/windows_spawn.rs`, the shell scripts, both workflows and
@@ -139,8 +141,8 @@ script can notice is `GATR_POLL`.
 | `limit` (module)              | `throttle`                        | module          | no           |
 | `POLL_SECS`                   | `DEFAULT_POLL_SECS`               | constant        | no           |
 | `PERF_EXPIRES_MIN`            | `DEFAULT_EXPIRES_MIN`             | constant        | no           |
-| `DRAIN_MIN`                   | `DEFAULT_DRAIN_MIN`               | constant        | in docs      |
-| `STALL_MIN`                   | `MIN_STALL_ALLOWANCE`             | constant        | in README    |
+| `DRAIN_MIN`                   | `DEFAULT_DRAIN_MIN`               | constant        | no           |
+| `STALL_MIN`                   | `MIN_STALL_ALLOWANCE`             | constant        | in docs      |
 | `LATEST_DEADLINE`             | `LATEST_DEADLINE_SECS`            | constant        | no           |
 | `READ_RETRY`                  | `READ_RETRY_DELAY`                | constant        | no           |
 | `MINUTE`, `DAY`               | `SECS_PER_MINUTE`, `SECS_PER_DAY` | constant        | no           |
@@ -156,14 +158,13 @@ script can notice is `GATR_POLL`.
 `STALL_MIN` is renamed because `_MIN` means minutes in every other constant.
 
 `GATR_POLL` is a bare number with no unit. A user changes the variable's name in
-scripts and shell config. The website documents it
-(`kryptic-sh.github.io/content/gatr.html`), so that page changes too. A new
-binary that ignores a leftover `GATR_POLL` in silence polls at the default,
-which is a trap. It should say once that the name changed, only when
-`GATR_POLL_SECS` is unset (see the decisions). Mixed versions are safe: each
-process reads only its own poll, and each ticket records its own `stall_ms`, so
-no reader needs another's value. An old binary ignores `GATR_POLL_SECS`, so a
-machine with both versions needs both set, and then gets no warning.
+scripts and shell config. A new binary that ignores a leftover `GATR_POLL` in
+silence polls at the default, which is a trap. It should say once that the name
+changed, only when `GATR_POLL_SECS` is unset (see the decisions). Mixed versions
+are safe: each process reads only its own poll, and each ticket records its own
+`stall_ms`, so no reader needs another's value. An old binary ignores
+`GATR_POLL_SECS`, so a machine with both versions needs both set, and then gets
+no warning.
 
 A test name is a sentence that states the property. The ones that are not get
 renamed, mostly the mode, nesting and drain cases of `protocol` and the unit
@@ -248,7 +249,7 @@ statuses, state files or `--json`.
 7. **`state.rs`: `record.rs` and `text.rs`.** Re-exported from `state`.
 8. **`budget.rs` to `budget/`.**
 9. **`resolve.rs` to `resolve/`.** Windows CI runs `windows_spawn`.
-10. **`cmd/status.rs` to `cmd/status/`.**
+10. **`cmd/status.rs` to `cmd/status/`.** Done in `5579222`.
 11. **`sys/windows.rs` to `sys/windows/`.** Only Windows CI compiles it.
 12. **Cut `Measurement::acquire`, `drain` and `enter_job`.** The queue, budget
     and drain cases stay green, and the lock order in `gate`'s module doc holds.
@@ -263,11 +264,11 @@ statuses, state files or `--json`.
 19. **Rename `limit` to `throttle`.** `cmd::limit` is the job budget, a
     different thing. Update the symbol paths in the backlog and the topic docs.
 20. **Rename the constants, functions and types,** one commit per rename.
-    `STALL_MIN` is also in README.
+    `STALL_MIN` is also in `docs/locking.md`.
 21. **Rename the tests and `GATR_TEST_M`.**
-22. **Rename `GATR_POLL`.** README's variable table, the `ignoring GATR_POLL`
-    message, the harness, a `Breaking` entry with both names. The website page
-    changes with the release that ships the rename, not when this slice lands.
+22. **Rename `GATR_POLL`.** The variable table in `docs/commands.md`,
+    `docs/locking.md`, the `ignoring GATR_POLL` message, the harness, a
+    `Breaking` entry with both names.
 23. **Lints.** `[lints.clippy]` with the shared set, what it finds, and the
     `expect` in `lib.rs`.
 24. **Admission types:** the queue place.
@@ -293,22 +294,18 @@ statuses, state files or `--json`.
   `limit.rs` are cited from `state`, `gate`, `budget`, `queue` and `mode`.
 - The AGENTS.md project section names `src/gate.rs`, `queue.rs`, `budget.rs`,
   `mode.rs`, `limit.rs`, `tests/protocol.rs` and, in its list of what Linux does
-  not compile, `src/sys/windows.rs`. README names `src/queue.rs`, `STALL_LOOKS`
-  and `STALL_MIN`.
+  not compile, `src/sys/windows.rs`. `docs/locking.md` names `STALL_LOOKS` and
+  `STALL_MIN` in `src/queue.rs`, and `STALE_MARGIN_MIN` in `src/state.rs`.
 - The backlog and the topic docs cite symbols by module path
   (`resolve::msys_arg`, `limit::MAX_LOOKS`, `sys::windows::JobObject`).
-- The shared agent rules in the dotfiles repository cite `DRAIN_MIN` and
-  `STALE_MARGIN_MIN` in `src/state.rs`, `src/budget.rs`, and `LOW_COMPUTE_CPUS`
-  and `LOW_COMPUTE_JOBS` (now `LOW_COMPUTE_LANE_LIMIT`) in `src/mode.rs`. Slices
-  7, 8 and 20 need a change there.
-- The website page for gatr, in the organisation's site repository, documents
-  `GATR_POLL`. It changes with the release that ships slice 22's rename.
 - `scripts/smoke.sh`, the Homebrew template's `test do` and the protocol cases
   match output text.
 - `scripts/ci-changes.sh` skips `docs/`, so this plan's own commit runs no Rust
   job.
 
-No file uses `include_str!`, `#[path]`, `module_path!`, `file!` or a log target.
+`tests/protocol.rs` names its modules in `tests/protocol/` by `#[path]`,
+relative to its own directory: slice 2 moves it into that one, where plain `mod`
+lines do. No file uses `include_str!`, `module_path!`, `file!` or a log target.
 
 ## Checks
 
@@ -324,29 +321,30 @@ runs, so a slice that touches per-OS code (2 to 4, 6, 9, 11, 14 to 20 and 23 to
 
 ## Order against other plans and branches
 
-- **`wip/memory-cap`** (parked, 22 commits behind `main` when this was written)
-  changes `tests/protocol.rs`, `cli`, `cmd/{clean,job,limit,status}.rs`,
-  `state`, `sys/windows.rs`, a test line each in `budget` and `queue`, a line of
+- **`wip/memory-cap`** ([parked](../backlog/memory-cap-parked.md)) changes
+  `tests/protocol.rs`, `cli`, `cmd/{clean,job,limit,status}.rs`, `state`,
+  `sys/windows.rs`, a test line each in `budget` and `queue`, a line of
   `identity::owner`, `lib.rs` and `ci.yml`, and adds `src/memory.rs`. It does
   not touch `gate.rs` or `limit.rs`.
   - Waiting for the split is not cheaper. A trial merge into `main`
     (`git merge-tree --write-tree main origin/wip/memory-cap`) already conflicts
-    in `ci.yml`, `README.md`, `cmd/job.rs` and `tests/protocol.rs`. After the
-    split, Git will not follow code into new files, and the branch has 33 hunks
-    in the Rust files this plan moves or cuts, to port by hand.
+    in most of the files it changes, and what it changes in `cmd/status.rs` has
+    to be ported to `cmd/status/` by hand. After the split, Git will not follow
+    code into new files, and the same goes for the other Rust files that this
+    plan moves or cuts.
   - Recommended: rebase it and run its CI now. If green, land it before slices
-    2, 3, 7, 10, 11, 13, 15 and 17. If not, split first. Slices 1, 4 to 6, 8 and
-    9 go either way.
+    2, 3, 7, 11, 13, 15 and 17. If not, split first. Slices 1, 4 to 6, 8 and 9
+    go either way.
   - Its `memory.rs` is 977 production lines with a second responsibility, its
     Linux `mod group`. It should land as `memory/{mod,systemd}.rs`.
   - Its `MIN_CAP` breaks the naming rule: `MIN_MEMORY_CAP_BYTES`.
   - Its cases go to `tests/protocol/memory.rs`, its `hog` role and constants to
     `main.rs` and `roles.rs`. Its CI steps filter `--test protocol memory` and
     require exactly 2 passed, so that module holds only the cases they mean.
-- **The other planned features** follow these slices. The GPU lock and detached
-  jobs edit `cli`, `cmd/job`, `cmd/status` and the job side of `gate`; the start
-  estimates edit `state`, `status` and every event in `gate`; the build
-  directory lock edits `status` and `sys/linux`.
+- **The other planned features** follow these slices. Detached jobs edit `cli`,
+  `cmd/job`, `cmd/status` and the job side of `gate`; the start estimates edit
+  `state`, `status` and every event in `gate`; the build directory lock edits
+  `status` and `sys/linux`.
 - **Backlog fixes** in `resolve`
   ([Windows commands](../backlog/windows-command-resolution.md)) wait for its
   move, or land before it starts.

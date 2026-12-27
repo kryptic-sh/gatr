@@ -41,6 +41,7 @@ deletes its file and its line.
 ## Checks not made yet
 
 - [Benchmark gatr again, and on Windows and macOS](benchmarks-other-oses.md)
+- [Measure when a disk is busy](disk-thresholds.md)
 - [Check what no test or real run has exercised](unchecked-behaviour.md)
 - [Check on a Windows machine what CI's tests do not](windows-unchecked.md)
 

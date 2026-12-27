@@ -9,8 +9,9 @@ way.
 ## What to build
 
 - `gatr job --no-wait`: if the job would have to wait (a measurement holds the
-  lock, the budget is full, the GPU is taken), exit at once with a new status of
-  its own (`exit::BUSY`) naming what it would wait on, without queueing.
+  lock, the limit of its size is reached, the GPU is taken), exit at once with a
+  new status of its own (`exit::BUSY`) naming what it would wait on, without
+  queueing.
 - `gatr job --detach`: queue and run the job in a detached gatr process, print
   the job's id at once, and send the command's output to a log file in the state
   directory (`logs/<id>.log`). The job keeps its queue ticket and entry exactly

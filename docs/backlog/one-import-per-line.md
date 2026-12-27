@@ -3,7 +3,7 @@
 2026-12-26
 
 The owner wants every Rust repository of the organisation to have one import per
-line, so that diffs are smaller. gatr was left out until v0.3.0 was released.
+line, so that diffs are smaller.
 
 - In one push, two commits. First, a tracked alias in `.cargo/config.toml`,
   `fmtv = "fmt --all -- --config imports_layout=Vertical"`, with CI's format

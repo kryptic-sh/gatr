@@ -9,8 +9,8 @@ is [backlog work](../backlog/memory-cap-parked.md).
 
 Several agents each running a workspace build or test suite can push the machine
 into swap or the OOM killer, which kills whichever process it picks, often
-another agent's. The job budget limits how many jobs run, not how much memory
-they use.
+another agent's. The limits per size bound how many jobs run, not how much
+memory they use.
 
 ## What to build
 
