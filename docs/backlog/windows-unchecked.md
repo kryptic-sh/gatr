@@ -4,9 +4,6 @@
 
 CI's tests do not settle these on Windows:
 
-- How quickly `status` lists a new job. `gatr job` registers its entry
-  (`gate::enter_job`) before it spawns the command, so it should be at once; the
-  global agent rules say it is unmeasured.
 - The console control handler (`sys::windows::SignalGuard`): no test sends a
   Ctrl+C.
 - Whether a harness that runs commands in a job object with `KILL_ON_JOB_CLOSE`

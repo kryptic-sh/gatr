@@ -49,6 +49,7 @@ deletes its file and its line.
 
 ## CI, packaging and tests
 
+- [Update the shared actions to v0.11.1](actions-update.md)
 - [CI's verdicts can miss a skipped or failed job](ci-verdict-gaps.md)
 - [Update actions/download-artifact to v8](download-artifact-major.md) (#2)
 - [A help test misses `limit`, and `ci.yml` fails prettier](help-test-and-ci-format.md)
