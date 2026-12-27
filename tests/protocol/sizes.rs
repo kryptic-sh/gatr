@@ -326,28 +326,39 @@ fn later_jobs_start_beside_a_waiting_measurement_and_never_hold_it_back() {
     }
     let a = e.bg_job("a", "medium");
     e.wait_until("the first job runs", || e.started("a"));
+    // As a measurement that ended left it. Else the deadline is when `gate` was
+    // made, and jobs go past whoever holds it as lapsed.
+    e.set_gate_deadline(now() + 3600);
     let b = e.bg_job("b", "medium");
     e.wait_until("the second job waits", || e.logged("b", "waiting: 1 of 1"));
     let m = e.bg_gate(&["perf", "--what", "m", "--"], "m");
     e.wait_until("the measurement lets the queued job go first", || {
         e.logged("m", "1 queued job(s) go first")
     });
+    // Before more jobs wait: their looks can keep a measurement off `gate`.
+    e.gate_is_free_between_looks();
     // Of the lane the measurement waits for: behind the job queued in it.
     let c = e.bg_job("c", "medium");
     e.wait_until("a later job of the full lane waits", || {
         e.logged("c", "waiting: queued behind job ")
     });
-    // Of the free lane, again and again: each starts at once.
+    // Of the free lane, again and again: each starts at once, waiting neither
+    // in the queue nor for a place. It may run into a look of the measurement,
+    // which has `gate` for that instant, and then looks again itself.
     let large = |name: &'static str| {
         let idx = e.bg_job(name, "large");
         e.wait_until("a later job starts at once", || e.started(name));
-        assert!(!e.logged(name, "waiting: "), "{}", e.log(name));
+        let log = e.log(name);
+        let waited = log.lines().any(|line| {
+            line.contains("waiting: ") && !line.contains("waiting: perf lock is being taken")
+        });
+        assert!(!waited, "{log}");
         idx
     };
     finish(&e, large("l1"), "l1");
     finish(&e, large("l2"), "l2");
     let l3 = large("l3");
-    let json = e.status_json();
+    let json = e.status_json_with_gate_free();
     assert_eq!(json["queue"][1]["waiting_on"], json["queue"][0]["id"]);
     assert_eq!(json["queue"][2]["waiting_on"], json["queue"][0]["id"]);
 

@@ -693,6 +693,38 @@ impl Env {
         serde_json::from_str(&out).unwrap()
     }
 
+    /// Check that the measurement that waits lets go of `gate` between its
+    /// looks, so that jobs can start meanwhile. A look takes an instant and the
+    /// pause after it a whole [`POLL`], so `gate` is free most of the time; a
+    /// quarter leaves room for looks that a busy machine makes slow.
+    fn gate_is_free_between_looks(&self) {
+        const SAMPLES: usize = 60;
+        let sample = || {
+            thread::sleep(TICK);
+            self.gate_free()
+        };
+        let free = (0..SAMPLES).filter(|_| sample()).count();
+        assert!(
+            free >= SAMPLES / 4,
+            "a waiting measurement holds `gate`: free in {free} of {SAMPLES} samples"
+        );
+    }
+
+    /// [`status_json`](Self::status_json) while no measurement holds `gate`,
+    /// for a case in which one waits: it has `gate` for an instant on each of
+    /// its looks, and in that instant everybody seems to wait for it.
+    fn status_json_with_gate_free(&self) -> Value {
+        let end = Instant::now() + TIMEOUT;
+        loop {
+            let json = self.status_json();
+            if json["perf"]["state"] == "free" {
+                return json;
+            }
+            assert!(Instant::now() < end, "`gate` is never free: {json:#}");
+            thread::sleep(TICK);
+        }
+    }
+
     fn touch(&self, file: &str) {
         File::create(self.m.join(file)).unwrap();
     }
@@ -3361,18 +3393,24 @@ impl Env {
 
     /// The queue entries `status --json` lists, as (what, waiting on).
     fn queue_seen(&self) -> Vec<(String, Value)> {
-        self.status_json()["queue"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|w| {
-                (
-                    w["record"]["what"].as_str().unwrap_or_default().to_owned(),
-                    w["waiting_on"].clone(),
-                )
-            })
-            .collect()
+        queue_in(&self.status_json())
     }
+}
+
+/// The queue entries of `json`, which `status --json` printed, as (what,
+/// waiting on).
+fn queue_in(json: &Value) -> Vec<(String, Value)> {
+    json["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| {
+            (
+                w["record"]["what"].as_str().unwrap_or_default().to_owned(),
+                w["waiting_on"].clone(),
+            )
+        })
+        .collect()
 }
 
 #[test]
@@ -3601,10 +3639,11 @@ fn jobs_queued_during_a_hold_go_before_the_next_measurement_under_a_limit() {
         "the second measurement took the lock before the second job registered",
         || e.perf_json().is_some(),
     );
-    let json = e.status_json();
+    e.gate_is_free_between_looks();
+    let json = e.status_json_with_gate_free();
     let j2_id = json["queue"][0]["id"].clone();
     assert_eq!(
-        e.queue_seen(),
+        queue_in(&json),
         [("j2".to_owned(), Value::Null), ("m2".to_owned(), j2_id)],
         "the measurement does not say it waits on the job queued before it"
     );
