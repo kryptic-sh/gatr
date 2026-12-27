@@ -979,8 +979,8 @@ impl Env {
         make_fifo(&disk);
     }
 
-    /// Wait for that look, and return what to write its reading to.
-    fn blocked_look(&self) -> File {
+    /// Wait until that look reads.
+    fn blocked_look(&self) -> BlockedLook<'_> {
         let opened = RefCell::new(None);
         self.wait_until("it looks at the disk", || {
             // Fails, rather than waits, while nobody reads.
@@ -988,24 +988,72 @@ impl Env {
             *opened.borrow_mut() = disk.ok();
             opened.borrow().is_some()
         });
-        opened.into_inner().unwrap()
+        let look = BlockedLook {
+            e: self,
+            writer: opened.into_inner().unwrap(),
+        };
+        // The look may still be opening it. On macOS a signal ends an open even
+        // if somebody writes by then (`_sleep` in XNU's bsd/kern/kern_synch.c),
+        // and what the look opens next has no writer once the test is done. So
+        // fill it: there is room again only once the look has read.
+        let filler = vec![b' '; MORE_THAN_A_FIFO_HOLDS];
+        look.write(&filler);
+        self.wait_until("the look reads", || look.write(&filler).is_some());
+        look
+    }
+}
+
+/// More than any system puts in a FIFO by default: on Linux 16 pages, which can
+/// have 64 KiB.
+#[cfg(unix)]
+const MORE_THAN_A_FIFO_HOLDS: usize = 2 << 20;
+
+/// A look that reads its FIFO, and has been given only blanks so far, which count
+/// for nothing in a reading. It lasts while this is there.
+#[cfg(unix)]
+struct BlockedLook<'a> {
+    e: &'a Env,
+    writer: File,
+}
+
+#[cfg(unix)]
+impl BlockedLook<'_> {
+    /// Write what there is room for, and return how much that was; `None` for
+    /// nothing. Fails if the look has ended.
+    fn write(&self, bytes: &[u8]) -> Option<usize> {
+        use std::io::{ErrorKind, Write};
+
+        match (&self.writer).write(bytes) {
+            Ok(written) => Some(written),
+            Err(err) if err.kind() == ErrorKind::WouldBlock => None,
+            Err(err) => panic!("the look at the disk has ended without its reading: {err}"),
+        }
+    }
+
+    /// Give the look its reading, which ends it.
+    fn give(self, reading: &str) {
+        self.e.wait_until("there is room for the reading", || {
+            // So few bytes are taken whole or not at all.
+            let written = self.write(reading.as_bytes());
+            written.is_some_and(|written| {
+                assert_eq!(written, reading.len());
+                true
+            })
+        });
     }
 }
 
 #[cfg(unix)]
 #[test]
 fn the_load_at_the_start_is_the_mean_of_several_looks() {
-    use std::io::Write;
-
     let e = Env::new();
     fs::create_dir_all(e.work()).unwrap();
     e.block_look();
     let measured = e.bg_at_work(&["perf"], "measured");
-    let mut first = e.blocked_look();
+    let first = e.blocked_look();
     // For all looks but the first.
     e.set_disk(&e.work(), Some(FREE));
-    first.write_all(BUSY.as_bytes()).unwrap();
-    drop(first);
+    first.give(BUSY);
     e.wait_until("the measurement runs", || e.started("measured"));
     let start = format!("{AT_START}4.08 ms a request, 1.6 in flight (the working directory)");
     assert_eq!(e.disk_lines("measured"), [start]);
@@ -1015,20 +1063,16 @@ fn the_load_at_the_start_is_the_mean_of_several_looks() {
 #[cfg(unix)]
 #[test]
 fn a_signal_during_the_look_at_the_end_changes_no_status_and_no_job_starts_before_it() {
-    use std::io::Write;
-
     for sent in [rustix::process::Signal::INT, rustix::process::Signal::TERM] {
         let e = Env::new();
         e.set_disk(&e.work(), Some(FREE));
         let measured = e.measuring_at_work();
         e.block_look();
         e.release("measured");
-        let mut look = e.blocked_look();
+        let look = e.blocked_look();
         assert!(!e.gate_free(), "it let go of the lock before the look");
         signal(e.pid(measured), sent);
-        // Fails if the signal ended it, which its status then tells.
-        let _ = look.write_all(BUSY.as_bytes());
-        drop(look);
+        look.give(BUSY);
         assert_eq!(e.wait(measured), 0, "{sent:?}: {}", e.log("measured"));
         let end = format!("{AT_END}{BUSY_LOAD} (the working directory)");
         assert_eq!(e.disk_lines("measured").last(), Some(&end));
