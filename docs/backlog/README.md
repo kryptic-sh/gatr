@@ -7,6 +7,7 @@ deletes its file and its line.
 ## Waiting on the owner
 
 - [The lock does not reach every process on a machine](lock-reach.md)
+- [Decide whether a busy disk may hold jobs on macOS](macos-disk-hold.md)
 - [Answer the refactor plan's questions](refactor-plan-decisions.md)
 - [Three BiDi marks reach the terminal](sanitize-bidi-marks.md)
 
@@ -43,6 +44,7 @@ deletes its file and its line.
 - [Benchmark gatr again, and on Windows and macOS](benchmarks-other-oses.md)
 - [Measure when a disk is busy](disk-thresholds.md)
 - [Check what no test or real run has exercised](unchecked-behaviour.md)
+- [Check the load of a disk on a real Mac](macos-unchecked.md)
 - [Check on a Windows machine what CI's tests do not](windows-unchecked.md)
 
 ## CI, packaging and tests

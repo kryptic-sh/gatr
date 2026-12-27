@@ -90,6 +90,6 @@ checkout and first set a state directory of its own:
    `load not measured` and no error.
 
 Say what was seen, on which Windows, in
-[platforms](../platforms.md#the-disk-on-windows). If the figures agree, delete
-`COUNTERS_MAY_HOLD` in `src/disk.rs`, what asks for it, and what the docs say of
+[platforms](../platforms.md#the-disk-on-windows). If the figures agree, take
+Windows out of `ONLY_SHOWN_ON` in `src/disk.rs`, and out of what the docs say of
 "only shown".

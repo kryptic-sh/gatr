@@ -1,6 +1,6 @@
 //! macOS: background scheduling, and the processes found through libproc,
-//! for low compute mode; the filesystem the state lives on; and the machine's
-//! memory.
+//! for low compute mode; the filesystem the state lives on; the machine's
+//! memory; and a disk's counters, in `disk.rs`.
 //!
 //! Not run locally: CI's macOS runner is the only verification.
 
@@ -8,6 +8,10 @@ use std::ffi::c_void;
 use std::io;
 
 use super::ProcInfo;
+
+mod disk;
+
+pub use disk::Disk;
 
 // <sys/proc_info.h>, fixed by the Darwin ABI; libc does not export them.
 const PROC_PIDFDVNODEINFO: libc::c_int = 1;
@@ -53,13 +57,14 @@ pub fn network_fs(path: &std::path::Path) -> io::Result<Option<String>> {
     if stat.f_flags & libc::MNT_LOCAL as u32 != 0 {
         return Ok(None);
     }
-    let name: Vec<u8> = stat
-        .f_fstypename
-        .iter()
-        .take_while(|&&c| c != 0)
-        .map(|&c| c as u8)
-        .collect();
+    let name = until_nul(&stat.f_fstypename);
     Ok(Some(String::from_utf8_lossy(&name).into_owned()))
+}
+
+/// The text in a field of a C struct, without the NUL that ends it.
+fn until_nul(field: &[libc::c_char]) -> Vec<u8> {
+    let text = field.iter().take_while(|&&c| c != 0);
+    text.map(|&c| c as u8).collect()
 }
 
 /// The machine's physical memory in bytes (`hw.memsize`).

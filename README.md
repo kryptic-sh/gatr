@@ -81,8 +81,8 @@ WSL, virtual machines and containers with a home of their own have
 - **The queue is fair.** Urgent work goes first, and otherwise the sessions take
   turns, so one agent's ten jobs do not hold up another's first one
   ([order](https://github.com/kryptic-sh/gatr/blob/main/docs/sizes-and-priority.md#whose-turn-it-is)).
-- **The disk is watched.** `gatr status` shows how busy it is (Linux and
-  Windows), and a job says when little space is left. On Linux,
+- **The disk is watched.** `gatr status` shows how busy it is (on macOS only how
+  long a request takes), and a job says when little space is left. On Linux,
   `gatr limit disk on` also makes medium and large jobs wait for a while when
   the disk is busy, which is off by default
   ([busy disk](https://github.com/kryptic-sh/gatr/blob/main/docs/busy-disk.md)).
@@ -192,9 +192,8 @@ Putting `gatr` in front of a command costs about a millisecond:
 | `gatr status`, 50 jobs running | 0.5 ms |
 
 Measured with `gatr` 0.1.0 on 2026-12-07, on Linux with a Ryzen 9 9950X3D; not
-measured since. On Linux and Windows, `gatr status` now also watches the disk,
-which takes a tenth of a second, and `gatr perf` does so for about 0.6 seconds.
-The
+measured since. `gatr status` now also watches the disk, which takes a tenth of
+a second, and `gatr perf` does so for about 0.6 seconds. The
 [benchmarks](https://github.com/kryptic-sh/gatr/blob/main/docs/benchmarks.md)
 have the details.
 

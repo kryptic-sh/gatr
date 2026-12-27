@@ -13,8 +13,9 @@ while the disk is already busy, which nobody has measured yet.
 
 It works on Linux only so far. On Windows `gatr`
 [measures the load](platforms.md#the-disk-on-windows) and shows it, but no job
-waits for it until that has been checked on a real machine. On macOS it is not
-measured.
+waits for it until that has been checked on a real machine. On macOS it shows
+[the time of a request alone](platforms.md#the-disk-on-macos), which does not
+say whether a disk is busy, so no job waits there either.
 
 Whether it is on or off, `gatr status` shows the load, a job
 [says when little space is left](#low-space), and a measurement
@@ -105,7 +106,7 @@ and `gatr status` says so. There is such a file only once somebody has set it,
 and damage is not to lift a limit.
 
 On Windows and macOS no job waits for a busy disk yet, whatever is set.
-`gatr limit disk` says so when it is on, and on Windows `gatr status` does too.
+`gatr limit disk` says so when it is on, and so does `gatr status`.
 
 ## Measurements
 
@@ -123,9 +124,11 @@ gatr: disk at the end: 0.10 ms a request, 0.0 in flight (the working directory)
   first directory that is on it. One whose load is not measured is left out, and
   if none is measured, `gatr` says nothing.
 - The remark comes only at the start, if both figures of a disk are over
-  [their threshold](#when-a-disk-is-busy). Other than for a job, it does not
-  matter how many tasks wait for a disk: with the jobs ended there can be hardly
-  any, while the writes that they left behind still slow the command down.
+  [their threshold](#when-a-disk-is-busy). So it never comes on macOS, which
+  does not tell how many requests are in flight. Other than for a job, it does
+  not matter how many tasks wait for a disk: with the jobs ended there can be
+  hardly any, while the writes that they left behind still slow the command
+  down.
 - The start is the mean of five looks and takes half a second, which the
   `--expires` time includes. The end is one look, a tenth of a second, and thus
   noisier. No job starts before this look is over, so what it shows is often the

@@ -143,7 +143,7 @@ fn counters_in(answer: &DISK_PERFORMANCE) -> Option<DiskCounters> {
         read_ms: ms(answer.ReadTime)?,
         writes: answer.WriteCount.into(),
         write_ms: ms(answer.WriteTime)?,
-        in_flight: answer.QueueDepth.into(),
+        in_flight: Some(answer.QueueDepth.into()),
     })
 }
 
@@ -236,7 +236,7 @@ mod tests {
             read_ms: 1_234,
             writes: u32::MAX.into(),
             write_ms: 0,
-            in_flight: 3,
+            in_flight: Some(3),
         };
         assert_eq!(counters_in(&answer), Some(expected));
     }

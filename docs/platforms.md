@@ -96,7 +96,8 @@ from `/proc/diskstats` (`sys::linux::Disk`). Which fields it reads is said at
 
 ## macOS
 
-- The load of a disk is not measured yet, only its free space.
+- The load of a disk [is measured](#the-disk-on-macos) but for the requests in
+  flight, and holds no job back.
 - A job's processes are its `gatr job`, every process that holds its entry lock
   through a descriptor that survives `exec`, and everything they started. So a
   process outside the job that opened the entry's lock file without
@@ -116,6 +117,58 @@ from `/proc/diskstats` (`sys::linux::Disk`). Which fields it reads is said at
   process started no later than the record's `started` second. A process given
   that pid within the same second, with the file open, passes, and
   `gatr mode low-compute` changes it.
+
+### The disk on macOS
+
+`sys::macos::disk` reads what the disk's driver, an `IOBlockStorageDriver`, has
+counted, from IOKit's registry. It is only shown (`ONLY_SHOWN_ON` in
+`src/disk.rs`), and has not been checked on a real Mac yet
+([what to check](backlog/macos-unchecked.md)). What follows is from Apple's
+headers and published sources where they are linked, else reasoned.
+
+- **No requests in flight.** The
+  [statistics of the driver](https://github.com/apple-oss-distributions/IOStorageFamily/blob/main/IOBlockStorageDriver.h)
+  are operations, bytes, times, errors and retries, and nothing else there tells
+  how many requests are waiting. They cannot be worked out from the times
+  ([why](#the-disk)). So `gatr` shows the time of a request alone, and as a disk
+  is busy only if both figures are high, none is on macOS: no job could wait for
+  one, and `gatr perf` never remarks on one. If no request finished between the
+  looks, `gatr` cannot tell whether the disk is idle or stalls, and says
+  `no request finished`.
+- **The times are in nanoseconds,** by the same header, and include the time in
+  the driver's queue:
+  [the driver](https://github.com/apple-oss-distributions/IOStorageFamily/blob/main/IOBlockStorageDriver.cpp)
+  takes the time as it prepares a request (`prepareRequest`) and as that
+  completes, and converts the difference. The keys to use are `Total Time (…)`,
+  as it always adds 0 to `Latency Time (…)`.
+  [psutil](https://github.com/giampaolo/psutil/blob/master/psutil/arch/osx/disk.c)
+  reads the same keys and unit. Apple's
+  [`iostat`](https://github.com/apple-oss-distributions/system_cmds/blob/main/iostat/iostat.c)
+  works its `msps` out from the `Latency Time` keys, so it is nothing to compare
+  with. `gatr` counts whole milliseconds, so the latency can be off as on Linux.
+- **From a path to its disk:** the device that `statfs` says the filesystem is
+  mounted from, such as `/dev/disk3s5`, is found in the registry by its BSD name
+  (`IOBSDNameMatching`). From there `gatr` goes up through every parent to the
+  first driver. An APFS volume is on a disk made up for its container, whose
+  parent is the partition that holds the container, so that leads to the real
+  disk.
+- **A volume with more than one driver above it,** as APFS on a Fusion Drive
+  should have, is not measured, nor is one with none: network filesystems, RAM
+  disks of `tmpfs`, and a snapshot that is not mounted from a device.
+- **A disk image** has a driver of its own, whose counters it shows if it keeps
+  any, a RAM disk made as an image too. The requests of others to the disk that
+  holds the image are not seen.
+- **A driver that has counted no request, or requests without a time,** is not
+  measured, as its disk would look idle. Whether that of Apple Silicon's own SSD
+  counts is not known yet; nor is whether that of a virtual machine does, as
+  CI's Macs are.
+- CI's macOS job writes to its disk for some seconds and compares three figures
+  (`scripts/macos-disk-load.py`): what `gatr` shows, the driver's counters by
+  `ioreg`, and the time that the writes took by the clock. The last one shows
+  whether they are nanoseconds. Where the driver does not count, the job says
+  `NOT CHECKED`.
+- The functions of IOKit and CoreFoundation are declared in that module, so that
+  it takes no dependency.
 
 ## Windows
 
@@ -168,9 +221,9 @@ from `/proc/diskstats` (`sys::linux::Disk`). Which fields it reads is said at
 `gatr status` and at a measurement: none of this has been compared with a real
 machine's own figures yet
 ([what to check](backlog/windows-unchecked.md#the-load-of-a-disk)), and until
-then `COUNTERS_MAY_HOLD` in `src/disk.rs` keeps them from holding a job, even
-with `gatr limit disk on`. What follows is from Microsoft's documentation where
-it is linked, else reasoned.
+then `ONLY_SHOWN_ON` in `src/disk.rs` keeps them from holding a job, even with
+`gatr limit disk on`. What follows is from Microsoft's documentation where it is
+linked, else reasoned.
 
 - **From a path to its disk:** the path's volume by its GUID
   (`GetFinalPathNameByHandleW`), which sees through links, folders that a volume

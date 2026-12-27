@@ -8,6 +8,15 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- On macOS `gatr status` and `gatr perf` show the mean time of a request to the
+  disk too (`latency_ms` in `--json`), where its driver counts that. macOS does
+  not tell how many requests are in flight, so `requests_in_flight` stays null
+  there, no disk is called busy, and no job waits for one. For this both now
+  watch the disk on macOS as well: `gatr status` takes a tenth of a second
+  longer, `gatr perf` about 0.6 seconds and `gatr perf-acquire` half a second.
+
 ## [0.4.0] - 2026-12-27
 
 ### Added

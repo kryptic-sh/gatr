@@ -8,7 +8,8 @@
 //! mean number of requests in flight are over its [`Threshold`]: either alone is
 //! also high on a disk that keeps up. For a job, low pressure
 //! ([`LOW_PRESSURE_PERCENT`]) overrules both; for a measurement it does not
-//! ([`Watch::look_anew`]).
+//! ([`Watch::look_anew`]). So where the requests in flight are not measured, as on
+//! macOS, no disk is ever busy.
 
 use std::fmt;
 use std::fs;
@@ -54,10 +55,19 @@ const SPINNING_THRESHOLD: Threshold = Threshold {
     requests_in_flight: 2.0,
 };
 
-/// Whether a job may be held by what the counters of a disk say. Not on Windows:
-/// there they are only shown, until someone has compared them on a real machine
-/// with what Windows itself says (docs/backlog/windows-unchecked.md).
-pub const COUNTERS_MAY_HOLD: bool = !cfg!(windows);
+/// The system here, if the counters of a disk are only shown on it: until someone
+/// has compared them on a real machine with what the system itself says
+/// (docs/backlog/windows-unchecked.md and macos-unchecked.md).
+pub const ONLY_SHOWN_ON: Option<&str> = if cfg!(windows) {
+    Some("Windows")
+} else if cfg!(target_os = "macos") {
+    Some("macOS")
+} else {
+    None
+};
+
+/// Whether a job may be held by what the counters of a disk say.
+pub const COUNTERS_MAY_HOLD: bool = ONLY_SHOWN_ON.is_none();
 
 /// The share of the time in which some task waited for a disk below which no
 /// disk is busy for a job, whatever its load: hardly anybody waits for it.
@@ -87,11 +97,12 @@ pub struct Load {
     /// by up to about one.
     pub latency_ms: Option<f64>,
     /// How many requests were in flight: the mean of the two looks. On a light
-    /// load that is noisy, as it depends on the instants they hit.
-    pub requests_in_flight: f64,
+    /// load that is noisy, as it depends on the instants they hit. `None` when
+    /// not measured.
+    pub requests_in_flight: Option<f64>,
     /// When none finished: what those that were in flight at the first look have
     /// taken at least, which is the time between the looks. `None` when some
-    /// finished, or none was in flight then.
+    /// finished, or none is known to have been in flight then.
     pub at_least_ms: Option<f64>,
 }
 
@@ -116,19 +127,21 @@ pub struct MeanLoad {
     /// `latency_ms` counts looks in which no request finished, with the least
     /// that those in flight have taken, so it can be more.
     pub at_least: bool,
-    pub requests_in_flight: f64,
+    /// `None` when not measured.
+    pub requests_in_flight: Option<f64>,
 }
 
 impl fmt::Display for MeanLoad {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let at_least = if self.at_least { "at least " } else { "" };
         match (self.latency_ms, self.requests_in_flight) {
-            (Some(latency_ms), in_flight) => write!(
-                f,
-                "{at_least}{latency_ms:.2} ms a request, {in_flight:.1} in flight"
-            ),
-            (None, 0.0) => f.write_str("no requests"),
-            (None, in_flight) => write!(f, "no request finished, {in_flight:.1} in flight"),
+            (Some(latency_ms), _) => write!(f, "{at_least}{latency_ms:.2} ms a request")?,
+            (None, Some(0.0)) => return f.write_str("no requests"),
+            (None, _) => f.write_str("no request finished")?,
+        }
+        match self.requests_in_flight {
+            Some(in_flight) => write!(f, ", {in_flight:.1} in flight"),
+            None => Ok(()),
         }
     }
 }
@@ -462,23 +475,23 @@ fn add_load(loads: &mut Vec<(Instant, Load)>, load: Option<Load>, now: Instant) 
 fn mean_load(loads: &[(Instant, Load)]) -> Option<MeanLoad> {
     let latency_ms = |(_, load): &(Instant, Load)| load.latency_ms.or(load.at_least_ms);
     let latencies: Vec<f64> = loads.iter().filter_map(latency_ms).collect();
-    let depths: Vec<f64> = loads
-        .iter()
-        .map(|(_, load)| load.requests_in_flight)
-        .collect();
-    Some(MeanLoad {
+    let depth = |(_, load): &(Instant, Load)| load.requests_in_flight;
+    let depths: Vec<f64> = loads.iter().filter_map(depth).collect();
+    (!loads.is_empty()).then(|| MeanLoad {
         latency_ms: mean(&latencies),
         at_least: loads.iter().any(|(_, load)| load.at_least_ms.is_some()),
-        requests_in_flight: mean(&depths)?,
+        requests_in_flight: mean(&depths),
     })
 }
 
 /// The mean of `loads`, one if there is no more, if that says that the disk is
-/// busy.
+/// busy. It never does without the requests in flight.
 fn busy(loads: &[(Instant, Load)], threshold: Threshold) -> Option<MeanLoad> {
     mean_load(loads).filter(|mean| {
         mean.latency_ms.is_some_and(|ms| ms > threshold.latency_ms)
-            && mean.requests_in_flight > threshold.requests_in_flight
+            && mean
+                .requests_in_flight
+                .is_some_and(|in_flight| in_flight > threshold.requests_in_flight)
     })
 }
 
@@ -522,10 +535,12 @@ fn load_between(first: &DiskCounters, second: &DiskCounters, apart: Duration) ->
     let write_ms = second.write_ms.checked_sub(first.write_ms)?;
     let finished = reads as f64 + writes as f64;
     let spent_ms = read_ms as f64 + write_ms as f64;
+    let in_flight = first.in_flight.zip(second.in_flight);
+    let some_in_flight = first.in_flight.is_some_and(|in_flight| in_flight > 0);
     Some(Load {
         latency_ms: (finished > 0.0).then_some(spent_ms / finished),
-        requests_in_flight: (first.in_flight as f64 + second.in_flight as f64) / 2.0,
-        at_least_ms: (finished == 0.0 && first.in_flight > 0).then(|| as_ms(apart)),
+        requests_in_flight: in_flight.map(|(first, second)| (first as f64 + second as f64) / 2.0),
+        at_least_ms: (finished == 0.0 && some_in_flight).then(|| as_ms(apart)),
     })
 }
 
@@ -545,9 +560,10 @@ fn parse_test_reading(text: &str) -> Option<TestReading> {
     })
 }
 
-/// The three words of a reading in [`TEST_DISK_VAR`]. A `-` for the latency means that no
-/// request finished, one for the requests in flight too that the load is not
-/// measured, and one for the free space that it is not known.
+/// The three words of a reading in [`TEST_DISK_VAR`]. A `-` for the latency means
+/// that no request finished, one for the requests in flight that they are not
+/// measured, one for both that the load is not, and one for the free space that it
+/// is not known.
 fn parse_reading(text: &str) -> Option<Reading> {
     let mut words = text.split_whitespace();
     let [latency_ms, in_flight, space] = [words.next()?, words.next()?, words.next()?];
@@ -561,12 +577,15 @@ fn parse_reading(text: &str) -> Option<Reading> {
                 "-" => None,
                 ms => Some(parse_figure(ms)?),
             };
-            let requests_in_flight = parse_figure(in_flight)?;
+            let requests_in_flight = match in_flight {
+                "-" => None,
+                in_flight => Some(parse_figure(in_flight)?),
+            };
+            let some_in_flight = requests_in_flight.is_some_and(|in_flight| in_flight > 0.0);
             Some(Load {
                 latency_ms,
                 requests_in_flight,
-                at_least_ms: (latency_ms.is_none() && requests_in_flight > 0.0)
-                    .then(|| as_ms(LOOKS_APART)),
+                at_least_ms: (latency_ms.is_none() && some_in_flight).then(|| as_ms(LOOKS_APART)),
             })
         }
     };
@@ -604,7 +623,7 @@ mod tests {
         read_ms: 1_000,
         writes: 50,
         write_ms: 2_000,
-        in_flight: 3,
+        in_flight: Some(3),
     };
 
     #[test]
@@ -614,12 +633,12 @@ mod tests {
             read_ms: 1_100,
             writes: 60,
             write_ms: 2_300,
-            in_flight: 9,
+            in_flight: Some(9),
         };
         // 40 requests took 400 ms together.
         let expected = Load {
             latency_ms: Some(10.0),
-            requests_in_flight: 6.0,
+            requests_in_flight: Some(6.0),
             at_least_ms: None,
         };
         assert_eq!(load_between(&FIRST, &second, APART), Some(expected));
@@ -629,7 +648,10 @@ mod tests {
     /// of how many others wait.
     #[test]
     fn many_in_flight_are_counted_though_few_finish() {
-        let [first, second] = [400, 500].map(|in_flight| DiskCounters { in_flight, ..FIRST });
+        let [first, second] = [400, 500].map(|in_flight| DiskCounters {
+            in_flight: Some(in_flight),
+            ..FIRST
+        });
         for (finished, latency_ms, at_least_ms) in [(0, None, Some(120.0)), (1, Some(700.0), None)]
         {
             let second = DiskCounters {
@@ -639,7 +661,7 @@ mod tests {
             };
             let expected = Load {
                 latency_ms,
-                requests_in_flight: 450.0,
+                requests_in_flight: Some(450.0),
                 at_least_ms,
             };
             assert_eq!(load_between(&first, &second, APART), Some(expected));
@@ -653,7 +675,7 @@ mod tests {
             read_ms: 3_000,
             writes: 200,
             write_ms: 3_000,
-            in_flight: 0,
+            in_flight: Some(0),
         };
         assert!(load_between(&FIRST, &later, APART).is_some());
         for back in [
@@ -679,18 +701,56 @@ mod tests {
     #[test]
     fn a_disk_without_requests_has_no_latency_and_none_in_flight() {
         let idle = DiskCounters {
-            in_flight: 0,
+            in_flight: Some(0),
             ..FIRST
         };
         let expected = Load {
             latency_ms: None,
-            requests_in_flight: 0.0,
+            requests_in_flight: Some(0.0),
             at_least_ms: None,
         };
         assert_eq!(load_between(&idle, &idle, APART), Some(expected));
         // Those that came since have taken no known time.
         let load = load_between(&idle, &FIRST, APART);
         assert_eq!(load.unwrap().at_least_ms, None);
+    }
+
+    #[test]
+    fn a_disk_that_does_not_tell_what_is_in_flight_has_a_latency_and_is_never_busy() {
+        let first = DiskCounters {
+            in_flight: None,
+            ..FIRST
+        };
+        let second = DiskCounters {
+            writes: 60,
+            write_ms: 3_000,
+            ..first
+        };
+        let slow = load_between(&first, &second, APART).unwrap();
+        let expected = Load {
+            latency_ms: Some(100.0),
+            requests_in_flight: None,
+            at_least_ms: None,
+        };
+        assert_eq!(slow, expected);
+        // Whether it is idle or stalls is not known.
+        let none_finished = load_between(&first, &first, APART).unwrap();
+        let expected = Load {
+            latency_ms: None,
+            ..expected
+        };
+        assert_eq!(none_finished, expected);
+        let now = Instant::now();
+        for (loads, says) in [
+            (&[(now, slow)][..], "100.00 ms a request"),
+            (&[(now, none_finished)], "no request finished"),
+            (&[(now, none_finished), (now, slow)], "100.00 ms a request"),
+        ] {
+            assert_eq!(mean_load(loads).unwrap().to_string(), says);
+            for threshold in [SOLID_STATE_THRESHOLD, SPINNING_THRESHOLD] {
+                assert_eq!(busy(loads, threshold), None, "{loads:?}");
+            }
+        }
     }
 
     #[test]
@@ -715,13 +775,14 @@ mod tests {
 
     #[test]
     fn a_reading_is_set_only_by_three_numbers_or_dashes() {
-        let reading = |load: Option<(Option<f64>, f64)>, space: Option<(u64, u64)>| {
+        let reading = |load: Option<(Option<f64>, Option<f64>)>, space: Option<(u64, u64)>| {
             Some(Reading {
                 load: load.map(|(latency_ms, requests_in_flight)| Load {
                     latency_ms,
                     requests_in_flight,
-                    at_least_ms: (latency_ms.is_none() && requests_in_flight > 0.0)
-                        .then_some(100.0),
+                    at_least_ms: (latency_ms.is_none()
+                        && requests_in_flight.is_some_and(|n| n > 0.0))
+                    .then_some(100.0),
                 }),
                 space: space.map(|(free_bytes, size_bytes)| DiskSpace {
                     free_bytes,
@@ -733,14 +794,19 @@ mod tests {
         for (text, expected) in [
             (
                 "5.25 2.5 1024",
-                reading(Some((Some(5.25), 2.5)), Some((1024, 1024))),
+                reading(Some((Some(5.25), Some(2.5))), Some((1024, 1024))),
             ),
-            ("- 0 1024", reading(Some((None, 0.0)), Some((1024, 1024)))),
+            (
+                "- 0 1024",
+                reading(Some((None, Some(0.0))), Some((1024, 1024))),
+            ),
+            (
+                "5.25 - 1024",
+                reading(Some((Some(5.25), None)), Some((1024, 1024))),
+            ),
             ("- - 1024/4096", reading(None, Some((1024, 4096)))),
-            ("- 7 -", reading(Some((None, 7.0)), None)),
+            ("- 7 -", reading(Some((None, Some(7.0))), None)),
             ("- - -", reading(None, None)),
-            // A latency without the requests that had it.
-            ("5.25 - 1024", None),
             ("5.25 2.5", None),
             ("5.25 2.5 1024 1", None),
             ("5.25 2.5 -1", None),
@@ -761,7 +827,7 @@ mod tests {
 
     const BUSY: Load = Load {
         latency_ms: Some(20.0),
-        requests_in_flight: 8.0,
+        requests_in_flight: Some(8.0),
         at_least_ms: None,
     };
 
@@ -781,7 +847,7 @@ mod tests {
     fn a_disk_is_busy_only_when_both_figures_are_over_their_threshold() {
         let load = |latency_ms, requests_in_flight| Load {
             latency_ms: Some(latency_ms),
-            requests_in_flight,
+            requests_in_flight: Some(requests_in_flight),
             at_least_ms: None,
         };
         for (latency_ms, in_flight, solid_state, spinning) in [
@@ -807,7 +873,7 @@ mod tests {
     fn the_mean_of_the_looks_in_the_window_decides() {
         const IDLE: Load = Load {
             latency_ms: Some(0.1),
-            requests_in_flight: 0.0,
+            requests_in_flight: Some(0.0),
             at_least_ms: None,
         };
         assert!(is_busy(&[(0, BUSY)]), "one look is enough");
@@ -826,7 +892,7 @@ mod tests {
     fn a_disk_that_finishes_nothing_is_as_slow_as_its_oldest_requests_at_least() {
         let none_finished = |requests_in_flight, at_least_ms| Load {
             latency_ms: None,
-            requests_in_flight,
+            requests_in_flight: Some(requests_in_flight),
             at_least_ms,
         };
         assert!(is_busy(&[(0, none_finished(50.0, Some(100.0)))]));
@@ -834,7 +900,7 @@ mod tests {
         assert!(!is_busy(&[(0, none_finished(50.0, None))]));
         assert!(is_busy(&[(1, none_finished(50.0, None)), (0, BUSY)]));
         let light = Load {
-            requests_in_flight: 1.0,
+            requests_in_flight: Some(1.0),
             ..BUSY
         };
         assert!(!is_busy(&[(1, none_finished(0.0, None)), (0, light)]));
@@ -850,13 +916,15 @@ mod tests {
         assert_eq!(threshold.latency_ms, SPINNING_THRESHOLD.latency_ms);
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn a_disk_whose_counters_nobody_checked_holds_no_job_and_is_remarked_on() {
         #[cfg(target_os = "linux")]
         let disk = sys::Disk::numbered("0:0").unwrap();
         #[cfg(windows)]
         let disk = sys::Disk::numbered(u32::MAX);
+        #[cfg(target_os = "macos")]
+        let disk = sys::Disk::numbered(u64::MAX);
         let busy_with = |source| Watch {
             disks: vec![Watched {
                 directory: Directory::Working,
@@ -967,7 +1035,7 @@ mod tests {
         let load = MeanLoad {
             latency_ms: Some(0.1),
             at_least: false,
-            requests_in_flight: 0.0,
+            requests_in_flight: Some(0.0),
         };
         let loads: Vec<_> = watch.loads().collect();
         assert_eq!(loads, [(Directory::Named("here"), load)]);

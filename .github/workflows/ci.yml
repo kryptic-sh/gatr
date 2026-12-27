@@ -229,6 +229,15 @@ jobs:
           nextest-args: --no-fail-fast
           cache-on-failure: 'false'
       - *smoke
+      # gatr's figure against what ioreg shows and the clock, under a load of
+      # some seconds. Whether a runner's disk counts at all is not known: where
+      # it does not, the step passes with a warning that says NOT CHECKED.
+      - name: Compare the load of the disk here with ioreg and the clock
+        if: ${{ !cancelled() && steps.checks.outputs.setup-ok == 'true' }}
+        shell: bash
+        run: |
+          export GATR_DIR="$RUNNER_TEMP/gatr-disk"
+          python3 scripts/macos-disk-load.py target/debug/gatr
       - *leak-guard
 
   msrv:

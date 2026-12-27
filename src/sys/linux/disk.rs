@@ -156,7 +156,7 @@ fn parse_diskstats(diskstats: &str, disk: Disk) -> Option<DiskCounters> {
         read_ms: field(4)?,
         writes: field(5)?,
         write_ms: field(8)?,
-        in_flight: field(9)?,
+        in_flight: Some(field(9)?),
     })
 }
 
@@ -319,7 +319,7 @@ mod tests {
             read_ms: hundreds + 4,
             writes: hundreds + 5,
             write_ms: hundreds + 8,
-            in_flight: hundreds + 9,
+            in_flight: Some(hundreds + 9),
         };
         let sda6 = Disk { major: 8, minor: 6 };
         assert_eq!(parse_diskstats(diskstats, NVME0N1P2), Some(expected(100)));

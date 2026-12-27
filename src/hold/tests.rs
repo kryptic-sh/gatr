@@ -18,7 +18,7 @@ const BUSY: Option<Busy> = Some(Busy {
     load: MeanLoad {
         latency_ms: Some(20.0),
         at_least: false,
-        requests_in_flight: 8.0,
+        requests_in_flight: Some(8.0),
     },
 });
 

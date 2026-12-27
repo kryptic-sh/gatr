@@ -10,13 +10,13 @@ move", "Naming" and "Rust".
 
 A planned refactor goes before new work in its area, so these slices go before
 the other planned features, except [the disk](disk-load.md), which the owner put
-first on 2026-12-27: Linux ships in v0.4.0, while the check on Windows and the
-reading on macOS are in progress. v0.3.0 (job sizes, priorities, the GPU lock,
-short README) went before it by the owner's decision and rewrote the budget, the
-CPU limits, the queue and `status`. The survey, the names and the cuts below
-predate it, and some are gone or have moved: survey those files again, and where
-README is named for a setting look in `docs/`, before a slice starts. The parked
-memory cap is the open question (first decision).
+first on 2026-12-27: Linux ships in v0.4.0, while the checks on Windows and
+macOS are in progress. v0.3.0 (job sizes, priorities, the GPU lock, short
+README) went before it by the owner's decision and rewrote the budget, the CPU
+limits, the queue and `status`. The survey, the names and the cuts below predate
+it, and some are gone or have moved: survey those files again, and where README
+is named for a setting look in `docs/`, before a slice starts. The parked memory
+cap is the open question (first decision).
 
 ## Survey
 

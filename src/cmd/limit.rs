@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use super::{Status, paths};
 use crate::budget::{Machine, read_limit, running, write_limit};
 use crate::cli::{LimitArg, LimitCommand};
-use crate::disk::COUNTERS_MAY_HOLD;
+use crate::disk::ONLY_SHOWN_ON;
 use crate::exit;
 use crate::gate::scan_jobs;
 use crate::hold::DiskLimit;
@@ -42,12 +42,12 @@ fn disk_limit(want: Option<DiskLimit>) -> Result<Status, Status> {
         }
     };
     if set == DiskLimit::On {
-        if !COUNTERS_MAY_HOLD {
+        if let Some(system) = ONLY_SHOWN_ON {
             log!(
-                "on Windows a busy disk holds no job back yet, whatever is set: `gatr status` \
+                "on {system} a busy disk holds no job back yet, whatever is set: `gatr status` \
                  only shows its load"
             );
-        } else if cfg!(not(any(target_os = "linux", windows))) {
+        } else if cfg!(not(target_os = "linux")) {
             log!(
                 "a busy disk holds no job back on this system yet, whatever is set: its load is \
                  not measured"

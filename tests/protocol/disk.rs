@@ -30,6 +30,15 @@ impl Env {
 /// What the `disk` line ends in while the limit is off, as it is by default.
 const LIMIT_OFF: &str = " (limit off: it holds no job back)";
 
+/// The system here, if it only shows the load of a disk.
+const ONLY_SHOWN_ON: Option<&str> = if cfg!(windows) {
+    Some("Windows")
+} else if cfg!(target_os = "macos") {
+    Some("macOS")
+} else {
+    None
+};
+
 #[test]
 fn status_shows_the_load_and_the_free_space_of_the_disk_and_what_is_not_measured() {
     let e = Env::new();
@@ -67,6 +76,15 @@ fn status_shows_the_load_and_the_free_space_of_the_disk_and_what_is_not_measured
             Some((0, 0)),
             Some(false),
         ),
+        // As on macOS.
+        (
+            "12.345 - 0".to_owned(),
+            "disk: 12.35 ms a request, 0.0 MiB free",
+            Some(12.345),
+            None,
+            Some((0, 0)),
+            Some(false),
+        ),
         (
             "- - -".to_owned(),
             "disk: load not measured, free space not known",
@@ -97,8 +115,8 @@ fn status_shows_the_load_and_the_free_space_of_the_disk_and_what_is_not_measured
 }
 
 /// The real disk here, whatever it is: every figure is in `--json`, the
-/// free space is known, the load is that of no other system than Linux and
-/// Windows, and with the limit on the line says on Windows that it is only shown.
+/// free space is known, macOS gives no requests in flight, and with the limit on
+/// the line says on Windows and macOS that the load is only shown.
 #[test]
 fn the_disk_here_is_read_and_a_damaged_test_variable_changes_nothing() {
     let e = Env::new();
@@ -122,11 +140,13 @@ fn the_disk_here_is_read_and_a_damaged_test_variable_changes_nothing() {
         } else {
             ""
         };
-        let measured = !json["requests_in_flight"].is_null();
-        let holds = match limit {
-            "off" => LIMIT_OFF,
-            _ if cfg!(windows) && measured => " (only shown: on Windows it holds no job back yet)",
-            _ => "",
+        let measured = !line.contains("load not measured");
+        let holds = match (limit, ONLY_SHOWN_ON) {
+            ("off", _) => LIMIT_OFF.to_owned(),
+            (_, Some(system)) if measured => {
+                format!(" (only shown: on {system} it holds no job back yet)")
+            }
+            _ => String::new(),
         };
         let end = format!(" {unit} free{low}{holds}");
         assert!(line.ends_with(&end), "{line}");
@@ -135,9 +155,10 @@ fn the_disk_here_is_read_and_a_damaged_test_variable_changes_nothing() {
         for figure in ["latency_ms", "requests_in_flight"] {
             let figure = json.get(figure).expect("each figure, measured or not");
             assert!(figure.is_null() || figure.as_f64().unwrap() >= 0.0);
-            let measurable = cfg!(any(target_os = "linux", windows));
-            assert!(figure.is_null() || measurable, "{json:#}");
+            assert!(figure.is_null() || measured, "{json:#}");
         }
+        let in_flight = !json["requests_in_flight"].is_null();
+        assert_eq!(in_flight, measured && !cfg!(target_os = "macos"), "{line}");
         let ignored = "gatr: ignoring GATR_TEST_DISK=junk: not a reading of a disk\n";
         assert_eq!(said, if set.is_some() { ignored } else { "" });
     }
@@ -408,11 +429,11 @@ fn no_job_waits_for_a_disk_with_the_limit_off() {
 #[test]
 fn the_disk_limit_says_where_it_holds_no_job_back_yet_once_it_is_on() {
     let e = Env::new();
-    let says = if cfg!(windows) {
-        "on Windows a busy disk holds no job back yet"
-    } else {
-        "a busy disk holds no job back on this system yet"
-    };
+    let says = ONLY_SHOWN_ON.map_or_else(
+        || "a busy disk holds no job back on this system yet".to_owned(),
+        |system| format!("on {system} a busy disk holds no job back yet"),
+    );
+    let says = says.as_str();
     assert_eq!(e.limit("disk", &["off"]), "off");
     assert_eq!(e.limit("disk", &[]), "off");
     assert!(!e.logged("limit", says), "{}", e.log("limit"));

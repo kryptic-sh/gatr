@@ -29,10 +29,10 @@ Research of 2026-12-27, with two one-minute samples of a saturated NVMe disk:
 | ------- | ----------------------------------------- | --------------------------------------------------------------------------------- |
 | Linux   | `/proc/diskstats`, by the path's disk     | btrfs and stacked devices; none on tmpfs or a network filesystem                  |
 | Windows | `IOCTL_DISK_PERFORMANCE`                  | [the check on a real machine](../backlog/windows-unchecked.md#the-load-of-a-disk) |
-| macOS   | IOKit, `IOBlockStorageDriver` total times | whether Apple Silicon's own SSD fills them in; needs `extern`s                    |
+| macOS   | IOKit, `IOBlockStorageDriver` total times | [the check on a real Mac](../backlog/macos-unchecked.md); no requests in flight   |
 
 No new dependency: macOS needs a few declarations of our own in
-`src/sys/macos.rs`.
+`src/sys/macos/disk.rs`.
 
 ## Rules
 
@@ -78,8 +78,8 @@ No new dependency: macOS needs a few declarations of our own in
 
 1. **Read and show, Linux:** done. `gatr status` and `--json` show the latency,
    the depth and the free space of the disk it is asked on (`src/disk.rs`): the
-   whole disk, as swap on another partition slows a job too. macOS shows only
-   the free space ([what the reading leaves out](../platforms.md#the-disk)).
+   whole disk, as swap on another partition slows a job too.
+   ([What the reading leaves out](../platforms.md#the-disk).)
 2. **Hold, Linux:** done ([how it works](../busy-disk.md)), and off by default
    ([why](../design.md#why-the-hold-is-off-by-default)).
 3. **Free space, every system:** done ([low space](../busy-disk.md#low-space)).
@@ -89,9 +89,12 @@ No new dependency: macOS needs a few declarations of our own in
    - **Windows** measures and shows the load
      ([how](../platforms.md#the-disk-on-windows)). Left:
      [the check](../backlog/windows-unchecked.md#the-load-of-a-disk). If it
-     passes, delete `COUNTERS_MAY_HOLD` in `src/disk.rs` with all that asks for
-     it.
-   - **macOS** is still to do.
+     passes, take Windows out of `ONLY_SHOWN_ON` in `src/disk.rs`.
+   - **macOS** measures and shows the time of a request
+     ([how](../platforms.md#the-disk-on-macos)). It does not tell how many are
+     in flight, so it cannot hold a job by the rules above. Left:
+     [the check](../backlog/macos-unchecked.md), and the owner's decision
+     [whether it ever should](../backlog/macos-disk-hold.md).
 
 ## Tests
 

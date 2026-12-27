@@ -299,17 +299,16 @@ fn card_line(view: &CardView, report: &Report) -> String {
 /// not measured, whether the space is low, what is wrong with its limit or that
 /// it is off, and whether the load is only shown.
 fn disk_line(disk: &DiskView) -> String {
-    let load = disk.requests_in_flight.map_or_else(
-        || "load not measured".to_owned(),
-        |requests_in_flight| {
-            let load = MeanLoad {
-                latency_ms: disk.latency_ms,
-                at_least: false,
-                requests_in_flight,
-            };
-            load.to_string()
-        },
-    );
+    let load = if disk.measured {
+        let load = MeanLoad {
+            latency_ms: disk.latency_ms,
+            at_least: false,
+            requests_in_flight: disk.requests_in_flight,
+        };
+        load.to_string()
+    } else {
+        "load not measured".to_owned()
+    };
     let free = disk.free_bytes.map_or_else(
         || "free space not known".to_owned(),
         |bytes| format!("{} free", disk::human_bytes(bytes)),
@@ -326,10 +325,11 @@ fn disk_line(disk: &DiskView) -> String {
         (DiskLimit::Off, false) => " (limit off: it holds no job back)".to_owned(),
         (DiskLimit::On, false) => String::new(),
     };
-    let only_shown = if disk.only_shown && disk.limit == DiskLimit::On {
-        " (only shown: on Windows it holds no job back yet)"
-    } else {
-        ""
+    let only_shown = match disk::ONLY_SHOWN_ON {
+        Some(system) if disk.only_shown && disk.limit == DiskLimit::On => {
+            format!(" (only shown: on {system} it holds no job back yet)")
+        }
+        _ => String::new(),
     };
     format!("disk: {load}, {free}{low}{limit}{only_shown}\n")
 }

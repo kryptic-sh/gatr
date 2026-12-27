@@ -302,7 +302,8 @@ struct DiskView {
     /// The mean time a read or write took; `None` when none finished, or not
     /// measured.
     latency_ms: Option<f64>,
-    /// The requests in flight, a mean; `None` when not measured.
+    /// The requests in flight, a mean; `None` when not measured, as always on
+    /// macOS.
     requests_in_flight: Option<f64>,
     /// What this user may still write; `None` when not known.
     free_bytes: Option<u64>,
@@ -317,6 +318,10 @@ struct DiskView {
     limit: DiskLimit,
     /// As for [`LaneView::damaged`].
     damaged: bool,
+    /// Whether the load is measured, though no request may have finished. For the
+    /// text alone.
+    #[serde(skip)]
+    measured: bool,
     /// Whether the load is measured but holds no job back, whatever the limit
     /// ([`Watch::only_shows_here`]). For the text alone.
     #[serde(skip)]
@@ -333,13 +338,14 @@ fn disk_view(paths: &Paths, watch: &Watch, busy: Option<Directory>) -> DiskView 
     }
     DiskView {
         latency_ms: read.load.and_then(|load| load.latency_ms),
-        requests_in_flight: read.load.map(|load| load.requests_in_flight),
+        requests_in_flight: read.load.and_then(|load| load.requests_in_flight),
         free_bytes: read.space.map(|space| space.free_bytes),
         size_bytes: read.space.map(|space| space.size_bytes),
         low: read.space.map(disk::is_low),
         busy,
         limit,
         damaged: warning.is_some(),
+        measured: read.load.is_some(),
         only_shown: watch.only_shows_here(),
     }
 }

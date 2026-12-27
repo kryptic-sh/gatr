@@ -24,7 +24,7 @@ pub use linux::{Disk, io_pressure_percent, network_fs, total_memory};
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::{network_fs, total_memory};
+pub use macos::{Disk, network_fs, total_memory};
 
 /// Nothing tells a network filesystem apart on the other Unixes yet: no
 /// state directory there is reported as one.
@@ -48,8 +48,9 @@ pub struct DiskCounters {
     /// The writes that finished, and the time they took together.
     pub writes: u64,
     pub write_ms: u64,
-    /// The requests in flight now.
-    pub in_flight: u64,
+    /// The requests in flight now; `None` where the system does not tell, as on
+    /// macOS.
+    pub in_flight: Option<u64>,
 }
 
 /// How much of a filesystem this user can use.
@@ -70,12 +71,12 @@ pub fn io_pressure_percent() -> Option<f64> {
     None
 }
 
-/// A disk whose counters can be read: none yet on macOS and other Unixes.
-#[cfg(not(any(target_os = "linux", windows)))]
+/// A disk whose counters can be read: none yet on the other Unixes.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Disk {}
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 impl Disk {
     /// Always `None`: not measured.
     pub fn of(_path: &std::path::Path) -> Option<Self> {
