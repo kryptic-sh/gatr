@@ -16,13 +16,14 @@ and this project adheres to
   the filesystem (`size_bytes`). It watches the disk for a tenth of a second, so
   it takes that much longer. The first two are measured on Linux and Windows;
   macOS shows the free space and the size.
-- Jobs wait for a busy disk (Linux only so far; on Windows its load is shown,
-  but holds no job back yet, and `gatr status` and `gatr limit disk` say so). A
+- `gatr limit disk on` makes jobs wait for a busy disk. It is off by default, as
+  it held no job in the one measurement made so far, and works on Linux only: on
+  Windows and macOS no job waits yet, and the command says so. With it on, a
   medium or large job that could start waits while its disk is busy and another
   medium or large job runs, for 5 minutes and 30 seconds at most. It says so,
   and so does `gatr status`; in `--json` its `waits_for` is `disk`, with
-  `held_until`, and `disk` says which directory's disk is `busy`.
-  `gatr limit disk off` turns this off for the machine. How it decides is in
+  `held_until`. On or off, `disk` there has the `limit` and says which
+  directory's disk is `busy`. How it decides is in
   [Waiting for a busy disk](https://github.com/kryptic-sh/gatr/blob/main/docs/busy-disk.md).
 - A medium or large job says when it starts with little disk space left, for its
   working directory, `CARGO_TARGET_DIR` or `TMPDIR`: less than 50 GiB, or less

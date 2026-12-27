@@ -36,10 +36,10 @@ CI's tests do not settle these on Windows:
 
 2026-12-27
 
-`gatr status` shows it, but it holds no job back until this has passed on a real
-machine. Nothing here has been run yet. The code is in
-`src/sys/windows/disk.rs`, and what it assumes is in
-[platforms](../platforms.md#the-disk-on-windows). CI's Windows job prints the
+`gatr status` shows it, but it holds no job back, even with
+`gatr limit disk on`, until this has passed on a real machine. Nothing here has
+been run yet. The code is in `src/sys/windows/disk.rs`, and what it assumes is
+in [platforms](../platforms.md#the-disk-on-windows). CI's Windows job prints the
 `disk` line of its runner. Runners are elevated, so a load measured there says
 nothing about a standard user.
 
@@ -56,10 +56,11 @@ checkout and first set a state directory of its own:
    prints a volume, the same number, `spinning Some(false)` for an SSD, and
    counters. A `None`, or `not checked`, means that Windows did not tell that
    much.
-2. **Idle:** `target\debug\gatr.exe status` shows `no requests`, or a small time
-   with about 0 in flight, and `only shown`. Do not check the unit here: the
-   counters are whole milliseconds, so with few requests the time can be off by
-   up to about 1 ms.
+2. **Idle:** after `target\debug\gatr.exe limit disk on`,
+   `target\debug\gatr.exe status` shows `no requests`, or a small time with
+   about 0 in flight, and `only shown`. Do not check the unit here: the counters
+   are whole milliseconds, so with few requests the time can be off by up to
+   about 1 ms.
 3. **Under load:** in a second window, as administrator, keep the disk busy,
    with the letter of the checkout's drive:
    `1..20 | % { winsat disk -seq -write -drive c }`, stopped with Ctrl+C at the

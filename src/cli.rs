@@ -183,7 +183,7 @@ pub enum LimitCommand {
     /// Show or set how many large jobs may run at once.
     Large(LimitOpts),
     /// Show or set whether a medium or large job waits, for a limited time,
-    /// while its disk is busy and another one runs.
+    /// while its disk is busy and another one runs. Off unless turned on.
     Disk {
         /// Omit it to show what is set.
         #[arg(value_enum)]

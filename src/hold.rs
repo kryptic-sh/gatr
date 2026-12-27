@@ -36,8 +36,10 @@
 //! The rule is the same in low compute mode: there it keeps the disk usable for
 //! whoever has the machine.
 //!
-//! `gatr limit disk off` turns it off: `disk-limit` in the state directory, read
-//! and written under the `budget.lock` mutex as a lane's limit is.
+//! **Off unless turned on,** as it has shown no gain (docs/design.md, "Why the
+//! hold is off by default"): `gatr limit disk on` writes `disk-limit` in the
+//! state directory, read and written under the `budget.lock` mutex as a lane's
+//! limit is. While it is off no job looks at its disk for this.
 
 use std::fmt;
 use std::fs;
@@ -340,15 +342,15 @@ impl Holding {
 pub enum DiskLimit {
     /// Medium and large jobs wait while their disk is busy.
     On,
-    /// No job waits for a disk.
+    /// No job waits for a disk, as without a limit set.
     Off,
 }
 
 /// What applies while nothing is set.
-const DEFAULT_DISK_LIMIT: DiskLimit = DiskLimit::On;
+const DEFAULT_DISK_LIMIT: DiskLimit = DiskLimit::Off;
 
-/// What a damaged file reads as, whatever the default is: it must not lift the
-/// limit it held.
+/// What a damaged file reads as, though the default is off: there is a file only
+/// once somebody set the limit, and damage must not lift it, as for a lane's.
 const DAMAGED_DISK_LIMIT: DiskLimit = DiskLimit::On;
 
 impl fmt::Display for DiskLimit {

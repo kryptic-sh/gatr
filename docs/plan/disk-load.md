@@ -68,7 +68,8 @@ No new dependency: macOS needs a few declarations of our own in
   a card, and later ones do not pass it.
 - **A missing look** (a counter that wrapped, a disk that vanished) counts for
   nothing. Without any look in the window the job starts.
-- **A switch:** `gatr limit disk off` and `on`, beside the other limits.
+- **A switch:** `gatr limit disk on` and `off`, beside the other limits; off by
+  default.
 - **No daemon, and no lock held:** a waiter keeps its own readings. No reading
   is taken while `gate` or `budget.lock` is held, nor by a job that has to wait
   for something else anyway.
@@ -79,8 +80,8 @@ No new dependency: macOS needs a few declarations of our own in
    the depth and the free space of the disk it is asked on (`src/disk.rs`): the
    whole disk, as swap on another partition slows a job too. macOS shows only
    the free space ([what the reading leaves out](../platforms.md#the-disk)).
-2. **Hold, Linux:** done, on by default until the real run below has decided
-   ([how it works](../busy-disk.md), [why](../design.md#a-busy-disk)).
+2. **Hold, Linux:** done ([how it works](../busy-disk.md)), and off by default
+   ([why](../design.md#why-the-hold-is-off-by-default)).
 3. **Free space, every system:** done ([low space](../busy-disk.md#low-space)).
 4. **Measurements:** done ([what they say](../busy-disk.md#measurements)).
 5. **The other systems**, each checked on a real machine before it may hold a
@@ -102,11 +103,9 @@ No new dependency: macOS needs a few declarations of our own in
   small one is not, the only job is not, a hold ends by time, a measurement
   behind a held job goes on.
 - Unknown sources: every one of them ends in "not measured" and no hold.
-- A real run on this kind of incident: parallel links with and without the hold,
-  under `gatr perf`, comparing the time to finish them all.
 
 ## Weakest point
 
 That a fixed latency separates "saturated" from "busy but fine". On a slow disk
-the hold could let builds run nearly one at a time. So the readings come first,
-the real run decides, and if it shows no gain the hold stays off by default.
+the hold could let builds run nearly one at a time
+([why it is off by default](../design.md#why-the-hold-is-off-by-default)).

@@ -28,6 +28,7 @@ deletes its file and its line.
 
 ## CPU limits and low compute mode
 
+- [Small writes take seconds while several builds run](desktop-during-builds.md)
 - [Lower the GPU priority of jobs during a game](gpu-priority.md)
 - [`gatr mode normal` leaves macOS jobs in the background band](macos-background-band.md)
 

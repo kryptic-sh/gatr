@@ -159,6 +159,42 @@ and `serde_json` for the records; `rustix` on Unix; `windows-sys` on Windows;
   meanwhile. That is outside `gate` and `budget.lock`, but the job is registered
   by then, so on a mount that does not answer it keeps its place.
 
+### Why the hold is off by default
+
+Because it has shown no gain. Measured on 2026-12-27, on a Linux machine with 32
+logical CPUs and an NVMe SSD (Samsung 980 1 TB, ext4): five cold builds of a
+workspace of 526 crates, started 5 seconds apart as medium jobs, in four rounds.
+Each build writes 4.1 GB, and takes 41 s alone. Meanwhile a probe wrote 4 KiB
+with `fsync` and then slept for half a second, over and over.
+
+The whole run was one measurement under the machine's perf lock, and nothing
+inside a measurement is ever held. So the builds ran under a `gatr` with a state
+directory of its own (`GATR_DIR`), with `GATR_PERF_ID` and `GATR_JOB_ID` unset:
+for that one they were ordinary jobs.
+
+| Round | Hold | All built after | Mean per job | Probe: median | 95th percentile | Longest |
+| ----- | ---- | --------------- | ------------ | ------------- | --------------- | ------- |
+| 1     | off  | 273 s           | 194 s        | 348 ms        | 2.1 s           | 4.3 s   |
+| 2     | on   | 268 s           | 191 s        | 619 ms        | 2.7 s           | 3.8 s   |
+| 3     | on   | 255 s           | 179 s        | 297 ms        | 2.6 s           | 4.5 s   |
+| 4     | off  | 259 s           | 179 s        | 550 ms        | 3.0 s           | 5.0 s   |
+
+- **It held no job** in either round with it on, so what differs between the
+  rounds is not its doing. The disk was loaded: at one instant it had 202
+  requests in flight at 485 ms each.
+- **That it was on in rounds 2 and 3 is inferred.** The script set it with
+  `gatr limit disk` before each round, but it was read back only in the last
+  one, where it was off as set. The logs of the other rounds are gone.
+- **The likely cause** is inferred, not observed: Linux writes dirty pages back
+  up to 30 s late (`vm.dirty_expire_centisecs` is 3000), so all five had started
+  before the disk was busy.
+- **Not tested:** jobs that arrive over a longer time, the case in which the
+  hold could still help. So it stays, to be turned on.
+- **It could also do harm:** a fixed latency may not tell a saturated disk from
+  one that is busy but fine, and on a slow disk builds could then run nearly one
+  at a time.
+- What the probe felt is [open](backlog/desktop-during-builds.md).
+
 ## Graphics cards
 
 - **One card can be taken by name,** as suites that run side by side on two

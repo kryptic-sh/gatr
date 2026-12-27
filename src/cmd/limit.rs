@@ -41,11 +41,18 @@ fn disk_limit(want: Option<DiskLimit>) -> Result<Status, Status> {
             want
         }
     };
-    if set == DiskLimit::On && !COUNTERS_MAY_HOLD {
-        log!(
-            "on Windows a busy disk holds no job back yet, whatever is set: `gatr status` only \
-             shows its load"
-        );
+    if set == DiskLimit::On {
+        if !COUNTERS_MAY_HOLD {
+            log!(
+                "on Windows a busy disk holds no job back yet, whatever is set: `gatr status` \
+                 only shows its load"
+            );
+        } else if cfg!(not(any(target_os = "linux", windows))) {
+            log!(
+                "a busy disk holds no job back on this system yet, whatever is set: its load is \
+                 not measured"
+            );
+        }
     }
     print(set)
 }

@@ -37,7 +37,7 @@ fn a_job_looks_at_no_disk_that_may_not_hold_it() {
 /// follows the CPUs and the memory of the machine, down to one.
 const PLACES: u32 = 4;
 
-/// A state directory in which jobs ask to be admitted.
+/// A state directory in which jobs ask to be admitted, with the limit on.
 struct World {
     _dir: tempfile::TempDir,
     paths: Paths,
@@ -50,6 +50,7 @@ impl World {
         for lane in [Lane::Medium, Lane::Large] {
             write_limit(&paths, lane, Some(PLACES)).unwrap();
         }
+        DiskLimit::On.write(&paths).unwrap();
         Self { _dir: dir, paths }
     }
 
@@ -265,17 +266,17 @@ fn the_test_knob_takes_two_whole_numbers() {
     miri,
     ignore = "takes the blocking budget.lock flock, which Miri cannot emulate"
 )]
-fn the_disk_limit_is_on_unless_it_was_turned_off() {
+fn the_disk_limit_is_off_unless_it_was_turned_on() {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::at(dir.path().join("state"));
-    assert_eq!(DiskLimit::read_quietly(&paths), (DiskLimit::On, None));
+    assert_eq!(DiskLimit::read_quietly(&paths), (DiskLimit::Off, None));
     assert!(!paths.dir.exists(), "a look created the state");
-    for limit in [DiskLimit::Off, DiskLimit::On] {
+    for limit in [DiskLimit::On, DiskLimit::Off] {
         limit.write(&paths).unwrap();
         assert_eq!(DiskLimit::read_quietly(&paths), (limit, None));
     }
-    fs::write(&paths.disk_limit, "off\r\n").unwrap();
-    assert_eq!(DiskLimit::read_quietly(&paths), (DiskLimit::Off, None));
+    fs::write(&paths.disk_limit, "on\r\n").unwrap();
+    assert_eq!(DiskLimit::read_quietly(&paths), (DiskLimit::On, None));
     for damaged in ["", "off off\n", "Off\n", "off\n\n", "0\n"] {
         fs::write(&paths.disk_limit, damaged).unwrap();
         let (limit, warning) = DiskLimit::read_quietly(&paths);
@@ -517,6 +518,25 @@ fn a_job_that_a_queued_measurement_lets_go_first_is_not_held() {
             assert_admitted(&admission);
         }
         drop(ticket);
+    }
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "takes the blocking budget.lock flock, which Miri cannot emulate"
+)]
+fn without_a_limit_set_no_job_is_held_or_looks() {
+    let w = World::new();
+    fs::remove_file(&w.paths.disk_limit).unwrap();
+    let _running = w.running(&mut asker("running", Size::Large), 100);
+    for (name, disk) in [
+        ("busy", on_a_busy_disk(None)),
+        ("unseen", Asking::without_a_look(None)),
+    ] {
+        let mut job = asker(name, Size::Medium);
+        assert_admitted(&w.ask(&mut job, disk));
+        assert!(job.ticket.is_none(), "it queued first");
     }
 }
 

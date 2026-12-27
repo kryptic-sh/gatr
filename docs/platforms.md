@@ -39,8 +39,8 @@ Windows nor the macOS arms: only CI checks them.
 ### The disk
 
 `gatr status` shows the load of the disk it runs on, and
-[jobs wait](busy-disk.md) for a busy one, and
-[measurements say](busy-disk.md#measurements) how busy theirs are. It is read
+[measurements say](busy-disk.md#measurements) how busy theirs are. With
+`gatr limit disk on`, [jobs wait](busy-disk.md) for a busy one. The load is read
 from `/proc/diskstats` (`sys::linux::Disk`). Which fields it reads is said at
 `parse_diskstats`.
 
@@ -168,8 +168,9 @@ from `/proc/diskstats` (`sys::linux::Disk`). Which fields it reads is said at
 `gatr status` and at a measurement: none of this has been compared with a real
 machine's own figures yet
 ([what to check](backlog/windows-unchecked.md#the-load-of-a-disk)), and until
-then `COUNTERS_MAY_HOLD` in `src/disk.rs` keeps them from holding a job. What
-follows is from Microsoft's documentation where it is linked, else reasoned.
+then `COUNTERS_MAY_HOLD` in `src/disk.rs` keeps them from holding a job, even
+with `gatr limit disk on`. What follows is from Microsoft's documentation where
+it is linked, else reasoned.
 
 - **From a path to its disk:** the path's volume by its GUID
   (`GetFinalPathNameByHandleW`), which sees through links, folders that a volume

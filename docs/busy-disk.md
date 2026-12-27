@@ -1,16 +1,27 @@
 # Waiting for a busy disk
 
-Builds share a disk as well as the CPUs. When it can no longer keep up, each
-further build slows down all of them. So a medium or large job that could start
-now waits for a while if its disk is busy and another medium or large job runs.
-So far this is so on Linux only. On Windows `gatr`
+Builds share a disk as well as the CPUs, and when it can no longer keep up, each
+further build slows down all of them. `gatr` can hold jobs back then: a medium
+or large job that could start now waits for a while if its disk is busy and
+another medium or large job runs.
+
+**This is off by default**, as it held no job in the
+[one measurement](design.md#why-the-hold-is-off-by-default) made so far, with
+builds started a few seconds apart. `gatr limit disk on`
+[turns it on](#turning-it-on). It may help where jobs arrive over a longer time,
+while the disk is already busy, which nobody has measured yet.
+
+It works on Linux only so far. On Windows `gatr`
 [measures the load](platforms.md#the-disk-on-windows) and shows it, but no job
 waits for it until that has been checked on a real machine. On macOS it is not
 measured.
 
-No job waits for free space, but one [says when little is left](#low-space). A
-measurement never waits for the disk either, but
-[says how busy it is](#measurements).
+Whether it is on or off, `gatr status` shows the load, a job
+[says when little space is left](#low-space), and a measurement
+[says how busy its disks are](#measurements). No job ever waits for free space,
+and no measurement for a disk.
+
+The next three sections are about what happens while it is on.
 
 ## Which jobs wait
 
@@ -82,14 +93,19 @@ A job says once that it waits, for which directory's disk and how long at most.
 gatr: waiting: the disk of the working directory is busy (20.00 ms a request, 8.0 in flight); this job waits for it for 5m30s at most; no waiting job goes before this one
 ```
 
-## Turning it off
+## Turning it on
 
-`gatr limit disk off` turns the rule off for the whole machine, and
-`gatr limit disk on` turns it on again. Without either it is on. If the file
-that keeps this is damaged, it is on, and `gatr status` says so.
+`gatr limit disk on` turns the rule on for the whole machine, and
+`gatr limit disk off` turns it off again: jobs that it holds then start. While
+it is off, a job does not look at how busy its disk is, so that costs it no
+time, and `gatr status` says `limit off` in its `disk` line.
 
-On Windows no job waits for a busy disk yet, or even looks at it, whatever is
-set: `gatr limit disk` and `gatr status` say so.
+If the file that keeps this is damaged, the rule is on until you set it again,
+and `gatr status` says so. There is such a file only once somebody has set it,
+and damage is not to lift a limit.
+
+On Windows and macOS no job waits for a busy disk yet, whatever is set.
+`gatr limit disk` says so when it is on, and on Windows `gatr status` does too.
 
 ## Measurements
 
@@ -122,7 +138,7 @@ gatr: disk at the end: 0.10 ms a request, 0.0 in flight (the working directory)
 - `gatr perf-acquire` says the same at the start. `gatr perf-release` says
   nothing of the disk, and neither does a `gatr perf` inside a measurement.
 
-`gatr limit disk off` does not change this.
+`gatr limit disk` does not change this.
 
 ## Low space
 
@@ -141,7 +157,7 @@ hours. What counts is the space that you may still use. Nothing is said where
 that is not known, or of a filesystem that is mounted read-only, which `gatr`
 cannot tell on Windows. Small jobs, jobs
 [inside a job](locking.md#jobs-inside-jobs) and measurements say nothing either.
-This works on every system, and `gatr limit disk off` does not change it.
+This works on every system, and `gatr limit disk` does not change it.
 
 `gatr status` says `which is low` in its `disk` line, for the directory it runs
 in.
@@ -149,11 +165,12 @@ in.
 ## A mount that does not answer
 
 A medium or large job looks at the working directory and at the directories in
-`CARGO_TARGET_DIR` and `TMPDIR`: to find their disks while another such job
-runs, and for the space left as it starts. `gatr status` does so on every call.
-If one of them is on a network mount whose server is gone, that look can hang
-until the mount answers. It holds no lock then that every job needs, so other
-jobs go on. One that hangs while it waits loses its place once it
+`CARGO_TARGET_DIR` and `TMPDIR`: for the space left as it starts, and with
+`gatr limit disk on` also to find their disks while another such job runs.
+`gatr status` does so on every call. If one of them is on a network mount whose
+server is gone, that look can hang until the mount answers. It holds no lock
+then that every job needs, so other jobs go on. One that hangs while it waits
+loses its place once it
 [counts as stopped](locking.md#a-waiting-process-that-is-stopped). One that
 hangs as it starts counts as running, as it would if its command hung there. A
 measurement finds its disks before it queues, so one that hangs there holds

@@ -10,8 +10,8 @@ For users:
   statuses.
 - [Sizes and priority](sizes-and-priority.md): the limits, the CPUs and the
   parallelism of a job, and whose turn it is.
-- [Waiting for a busy disk](busy-disk.md): which jobs wait for the disk, when
-  and how long, and when `gatr` warns of low space.
+- [Waiting for a busy disk](busy-disk.md): off by default; which jobs wait for
+  the disk once it is on, when and how long, and when `gatr` warns of low space.
 - [GPU lock](gpu-lock.md): `gatr job --gpu`.
 - [Low compute mode](low-compute-mode.md): what it limits, and what running jobs
   keep.

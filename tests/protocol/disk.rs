@@ -27,6 +27,9 @@ impl Env {
     }
 }
 
+/// What the `disk` line ends in while the limit is off, as it is by default.
+const LIMIT_OFF: &str = " (limit off: it holds no job back)";
+
 #[test]
 fn status_shows_the_load_and_the_free_space_of_the_disk_and_what_is_not_measured() {
     let e = Env::new();
@@ -76,7 +79,7 @@ fn status_shows_the_load_and_the_free_space_of_the_disk_and_what_is_not_measured
         let (text, json, _) = e.disk(|cmd| {
             cmd.env(DISK, &set);
         });
-        assert_eq!(text, line);
+        assert_eq!(text, format!("{line}{LIMIT_OFF}"));
         // The third finishes nothing in the time between the looks.
         let busy = in_flight.is_some_and(|in_flight| in_flight > 2.0);
         let expected = serde_json::json!({
@@ -86,7 +89,7 @@ fn status_shows_the_load_and_the_free_space_of_the_disk_and_what_is_not_measured
             "size_bytes": space.map(|(_, size_bytes)| size_bytes),
             "low": low,
             "busy": busy.then_some("working-directory"),
-            "limit": "on",
+            "limit": "off",
             "damaged": false,
         });
         assert_eq!(json, expected);
@@ -95,11 +98,12 @@ fn status_shows_the_load_and_the_free_space_of_the_disk_and_what_is_not_measured
 
 /// The real disk here, whatever it is: every figure is in `--json`, the
 /// free space is known, the load is that of no other system than Linux and
-/// Windows, and on Windows the line says that it is only shown.
+/// Windows, and with the limit on the line says on Windows that it is only shown.
 #[test]
 fn the_disk_here_is_read_and_a_damaged_test_variable_changes_nothing() {
     let e = Env::new();
-    for set in [None, Some("junk")] {
+    for (set, limit) in [(None, "off"), (Some("junk"), "off"), (None, "on")] {
+        assert_eq!(e.limit("disk", &[limit]), limit);
         let (line, json, said) = e.disk(|cmd| {
             match set {
                 Some(set) => cmd.env(DISK, set),
@@ -118,20 +122,21 @@ fn the_disk_here_is_read_and_a_damaged_test_variable_changes_nothing() {
         } else {
             ""
         };
-        let only_shown = if cfg!(windows) && !json["requests_in_flight"].is_null() {
-            " (only shown: on Windows it holds no job back yet)"
-        } else {
-            ""
+        let measured = !json["requests_in_flight"].is_null();
+        let holds = match limit {
+            "off" => LIMIT_OFF,
+            _ if cfg!(windows) && measured => " (only shown: on Windows it holds no job back yet)",
+            _ => "",
         };
-        let end = format!(" {unit} free{low}{only_shown}");
+        let end = format!(" {unit} free{low}{holds}");
         assert!(line.ends_with(&end), "{line}");
         assert!(bytes("free_bytes") > 0, "{json:#}");
         assert!(bytes("size_bytes") >= bytes("free_bytes"), "{json:#}");
         for figure in ["latency_ms", "requests_in_flight"] {
             let figure = json.get(figure).expect("each figure, measured or not");
             assert!(figure.is_null() || figure.as_f64().unwrap() >= 0.0);
-            let measured = cfg!(any(target_os = "linux", windows));
-            assert!(figure.is_null() || measured, "{json:#}");
+            let measurable = cfg!(any(target_os = "linux", windows));
+            assert!(figure.is_null() || measurable, "{json:#}");
         }
         let ignored = "gatr: ignoring GATR_TEST_DISK=junk: not a reading of a disk\n";
         assert_eq!(said, if set.is_some() { ignored } else { "" });
@@ -148,7 +153,8 @@ fn where_there_is_no_disk_status_says_so_and_does_not_fail() {
             .env_remove("TMPDIR")
             .current_dir("/proc");
     });
-    assert_eq!(line, "disk: load not measured, free space not known");
+    let expected = format!("disk: load not measured, free space not known{LIMIT_OFF}");
+    assert_eq!(line, expected);
     let unknown = serde_json::json!({
         "latency_ms": null,
         "requests_in_flight": null,
@@ -156,7 +162,7 @@ fn where_there_is_no_disk_status_says_so_and_does_not_fail() {
         "size_bytes": null,
         "low": null,
         "busy": null,
-        "limit": "on",
+        "limit": "off",
         "damaged": false,
     });
     assert_eq!(json, unknown);
@@ -207,8 +213,15 @@ impl Env {
         self.spawn(name, self.at_work(self.gatr_helper(&args, "gate", name)))
     }
 
-    /// Start a large job, whatever the disk is like, that others run beside.
+    /// Turn the limit on, and start a large job, whatever the disk is like, that
+    /// others run beside.
     fn running_at_work(&self) -> usize {
+        assert_eq!(self.limit("disk", &["on"]), "on");
+        self.running_with_the_limit_as_it_is()
+    }
+
+    /// [`running_at_work`](Self::running_at_work), leaving the limit alone.
+    fn running_with_the_limit_as_it_is(&self) -> usize {
         self.set_disk(&self.work(), Some(BUSY));
         assert_eq!(self.limit("medium", &["4"]), "4");
         assert_eq!(self.limit("large", &["4"]), "4");
@@ -346,17 +359,38 @@ fn a_measurement_behind_a_held_job_goes_on() {
 }
 
 #[test]
+fn by_default_a_busy_disk_holds_no_job_back_and_status_says_so() {
+    let e = Env::new();
+    assert_eq!(e.limit("disk", &[]), "off");
+    let running = e.running_with_the_limit_as_it_is();
+    let next = e.bg_at_work(&["job", "--size", "large"], "next");
+    e.wait_until("the next one starts", || e.started("next"));
+    assert!(!e.logged("next", "waiting: "), "{}", e.log("next"));
+    let status = e.status_at_work(&[]);
+    let line = format!("disk: {BUSY_LOAD}, free space not known{LIMIT_OFF}\n");
+    assert!(status.contains(&line), "{status}");
+    let json = e.json_at_work();
+    assert_eq!(json["disk"]["limit"], "off", "{json:#}");
+    assert_eq!(json["disk"]["damaged"], false, "{json:#}");
+    // The load is judged all the same.
+    assert_eq!(json["disk"]["busy"], "working-directory", "{json:#}");
+    for size in ["medium", "large"] {
+        assert_eq!(json["new_job"][size]["starts_now"], true, "{json:#}");
+    }
+    finish(&e, next, "next");
+    finish(&e, running, "running");
+}
+
+#[test]
 fn no_job_waits_for_a_disk_with_the_limit_off() {
     let e = Env::new();
-    assert_eq!(e.limit("disk", &[]), "on");
     let running = e.running_at_work();
     let held = e.held_at_work("large", "held");
     assert_eq!(e.limit("disk", &["off"]), "off");
     e.wait_until("the held job starts", || e.started("held"));
     let status = e.status_at_work(&[]);
-    let line = "disk: 20.00 ms a request, 8.0 in flight, free space not known \
-                (limit off: it holds no job back)\n";
-    assert!(status.contains(line), "{status}");
+    let line = format!("disk: {BUSY_LOAD}, free space not known{LIMIT_OFF}\n");
+    assert!(status.contains(&line), "{status}");
     let json = e.json_at_work();
     assert_eq!(json["disk"]["limit"], "off", "{json:#}");
     assert_eq!(json["new_job"]["large"]["starts_now"], true, "{json:#}");
@@ -372,16 +406,20 @@ fn no_job_waits_for_a_disk_with_the_limit_off() {
 }
 
 #[test]
-fn the_disk_limit_says_on_windows_alone_that_it_holds_no_job_back_yet() {
+fn the_disk_limit_says_where_it_holds_no_job_back_yet_once_it_is_on() {
     let e = Env::new();
-    let says = "on Windows a busy disk holds no job back yet";
+    let says = if cfg!(windows) {
+        "on Windows a busy disk holds no job back yet"
+    } else {
+        "a busy disk holds no job back on this system yet"
+    };
     assert_eq!(e.limit("disk", &["off"]), "off");
     assert_eq!(e.limit("disk", &[]), "off");
     assert!(!e.logged("limit", says), "{}", e.log("limit"));
     assert_eq!(e.limit("disk", &["on"]), "on");
     assert_eq!(e.limit("disk", &[]), "on");
     let said = e.log("limit").matches(says).count();
-    assert_eq!(said, if cfg!(windows) { 2 } else { 0 });
+    assert_eq!(said, if cfg!(target_os = "linux") { 0 } else { 2 });
 }
 
 #[test]
@@ -482,6 +520,7 @@ fn a_job_waits_for_the_disks_of_the_directories_it_builds_in_too() {
 #[test]
 fn status_says_who_waits_for_the_disk_and_what_a_new_job_would_do() {
     let e = Env::new();
+    assert_eq!(e.limit("disk", &["on"]), "on");
     e.set_disk(&e.work(), Some(BUSY));
     // The same disk, with nobody beside.
     let alone = e.json_at_work()["new_job"].clone();
@@ -1041,6 +1080,25 @@ impl BlockedLook<'_> {
             })
         });
     }
+}
+
+/// The only thing it reads is the free space, once it is let in.
+#[cfg(unix)]
+#[test]
+fn by_default_a_job_does_not_look_at_its_disk_before_it_starts() {
+    let e = Env::new();
+    let running = e.running_with_the_limit_as_it_is();
+    e.block_look();
+    let next = e.bg_at_work(&["job", "--size", "large"], "next");
+    let look = e.blocked_look();
+    let status = e.status_json();
+    assert_eq!(status["jobs"].as_array().unwrap().len(), 2, "{status:#}");
+    assert_eq!(status["queue"], serde_json::json!([]), "{status:#}");
+    // Another look would find nobody to give it a reading, and never end.
+    look.give(BUSY);
+    e.wait_until("it starts", || e.started("next"));
+    finish(&e, next, "next");
+    finish(&e, running, "running");
 }
 
 #[cfg(unix)]

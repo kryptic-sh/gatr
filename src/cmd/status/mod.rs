@@ -311,7 +311,7 @@ struct DiskView {
     /// Whether little space is left ([`disk::is_low`]); `None` when not known.
     low: Option<bool>,
     /// The directory whose disk is busy for a new job, which can be another than
-    /// that of the figures; `None` when none is.
+    /// that of the figures; `None` when none is. Whatever the limit is.
     busy: Option<Directory>,
     /// Whether a busy disk holds jobs back.
     limit: DiskLimit,
