@@ -97,7 +97,11 @@ and `serde_json` for the records; `rustix` on Unix; `windows-sys` on Windows;
 
 ## A busy disk
 
-[Waiting for a busy disk](busy-disk.md) has the rule.
+[Waiting for a busy disk](busy-disk.md) has the rule. What led to it: on
+2026-12-26 five debug builds linked at once under v0.3.0, inside its limits. The
+SSD was 100% busy at about 30 MB/s, every job crawled, and more were let in. The
+disk also stayed busy after its jobs, with 7.4 GB waiting to be written at 35
+MB/s.
 
 - **The load decides, not the pressure or the utilisation.** One blocked task on
   an idle machine can dominate `/proc/pressure/io` (a stray `find /` kept it
@@ -105,7 +109,9 @@ and `serde_json` for the records; `rustix` on Unix; `windows-sys` on Windows;
   disk stayed flat (2026-12-27). Low pressure does show that hardly any task
   waits for the disk. Utilisation counts any request in flight, so it stands at
   100% on a parallel disk with room to spare.
-- **Never on a guess.** What cannot be measured keeps no job waiting.
+- **Never on a guess.** What cannot be measured keeps no job waiting. A look
+  that fails, as a counter wrapped or the disk vanished, counts for nothing, and
+  without any look in the last 10 seconds the job starts.
 - **A job goes by its own looks,** made while it waits. Declined: a daemon, or
   readings that the jobs share in a file, as every job would have to trust how
   old they are. `gatr status` has no looks of a waiting job, so that writes on

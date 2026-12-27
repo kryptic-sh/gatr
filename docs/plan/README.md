@@ -12,8 +12,7 @@ file name is its id. Open work is in the [backlog](../backlog/README.md).
 - Fair queue between jobs and measurements — done
 - Job sizes, priorities and fair turns — done
 - A GPU lock — done
-- [Watch the disk](disk-load.md) — Linux ships in v0.4.0; the checks on Windows
-  and macOS are in progress
+- Watch the disk — done
 - [A memory cap for all jobs together](memory-cap.md) — parked
 - [Refactor: modules, long functions, names and idiom](refactor.md) — planned,
   waits for the owner's go
