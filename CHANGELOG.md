@@ -8,23 +8,26 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
 ### Added
 
 - `gatr status` shows the disk of the directory it runs in, and `--json` has it
   as `disk`: the mean time of a request (`latency_ms`), how many requests are in
   flight (`requests_in_flight`), the free space (`free_bytes`) and the size of
-  the filesystem (`size_bytes`). It watches the disk for a tenth of a second, so
-  it takes that much longer. The first two are measured on Linux and Windows;
-  macOS shows the free space and the size.
+  the filesystem (`size_bytes`). The first two are measured on Linux and
+  Windows, where it watches the disk for a tenth of a second and takes that much
+  longer. macOS shows the free space and the size.
 - `gatr limit disk on` makes jobs wait for a busy disk. It is off by default, as
   it held no job in the one measurement made so far, and works on Linux only: on
   Windows and macOS no job waits yet, and the command says so. With it on, a
   medium or large job that could start waits while its disk is busy and another
   medium or large job runs, for 5 minutes and 30 seconds at most. It says so,
   and so does `gatr status`; in `--json` its `waits_for` is `disk`, with
-  `held_until`. On or off, `disk` there has the `limit` and says which
-  directory's disk is `busy`. How it decides is in
-  [Waiting for a busy disk](https://github.com/kryptic-sh/gatr/blob/main/docs/busy-disk.md).
+  `held_until`. On or off, `disk` there has the `limit`, and on Linux says which
+  directory's disk is `busy`. Jobs started by an older copy of `gatr` do not
+  wait for the disk, so upgrade every copy on the machine. How it decides is in
+  [Waiting for a busy disk](https://github.com/kryptic-sh/gatr/blob/v0.4.0/docs/busy-disk.md).
 - A medium or large job says when it starts with little disk space left, for its
   working directory, `CARGO_TARGET_DIR` or `TMPDIR`: less than 50 GiB, or less
   than 5% of the filesystem if that is lower. It runs all the same.
@@ -33,8 +36,18 @@ and this project adheres to
   before it starts the command and when that has ended, and remarks at the start
   if one is so busy that the numbers may suffer. The writes of earlier jobs can
   go on for minutes after them. It does not wait for the disk, and the exit
-  status is still the command's, but each `gatr perf` takes about 0.6 seconds
-  longer. `gatr perf-acquire` says it at the start too.
+  status is still the command's, but where the load is measured each `gatr perf`
+  takes about 0.6 seconds longer. `gatr perf-acquire` says it at the start too,
+  and takes half a second longer there.
+
+### Changed
+
+- `gatr status`, medium and large jobs, `gatr perf` and `gatr perf-acquire` now
+  look at the working directory and at the directories in `CARGO_TARGET_DIR` and
+  `TMPDIR`. If one of them is on a network mount whose server does not answer,
+  they can hang until it does. A job that hangs there as it starts counts as
+  running, so it keeps its place
+  ([A mount that does not answer](https://github.com/kryptic-sh/gatr/blob/v0.4.0/docs/busy-disk.md#a-mount-that-does-not-answer)).
 
 ## [0.3.1] - 2026-12-27
 
@@ -441,7 +454,8 @@ wrapper `agent-lock.ps1` with one native binary for Linux, macOS and Windows.
     keep niceness 19 (Unix), the background band (macOS) and the parallelism
     caps already in their environment until they end.
 
-[Unreleased]: https://github.com/kryptic-sh/gatr/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/kryptic-sh/gatr/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/kryptic-sh/gatr/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/kryptic-sh/gatr/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/kryptic-sh/gatr/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/kryptic-sh/gatr/compare/v0.1.2...v0.2.0
