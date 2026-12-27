@@ -284,6 +284,9 @@ No test can stop a process or switch the mode in these instants:
 - The CI run of a release's bump commit skips the AUR, Homebrew and Scoop dry
   runs, as there is no release for them to read yet, so their first run against
   a new version is the real one.
+- The publish secrets stay with the organisation, so that each is rotated in one
+  place for every repository (the owner, 2026-12-26). The jobs that use them
+  stay behind the `v*` policy of the `release` environment.
 - Verify an AUR update by `git ls-remote` or a clone of
   `https://aur.archlinux.org/gatr-bin.git`, not by the web page or the RPC,
   which lag behind the git repository (seen on the first push and on 0.1.1).
